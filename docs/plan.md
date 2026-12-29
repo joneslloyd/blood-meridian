@@ -47,6 +47,7 @@ Each item is done when the harness shows no differences for it:
 | SEC1 | Security housekeeping from an outside scan. Done: `SECURITY.md` (private reporting enabled, unaudited crypto, FFI/libc, process probes). Remaining: (2) pin the Blood toolchain in `package.blood`; (3) run the `which claude` lookup in `transport_claude_cli.blood` as an argument list, not `/bin/sh -c`. | P4, P1b. | todo |
 | H2 | Harness scenarios for P5, P6, P7, P1b and plugins, extracted from upstream's tests and E2E procedures. | H1. | running |
 | BM1 | Memory and startup benchmark: both implementations, same sandbox and workload, footprint idle, under load, and after. | H1. | running |
+| R1 | Put the benchmark results front and centre in the README, directly under the banner: Meridian against Blood Meridian on idle and peak memory, startup time and size on disk, measured with `tools/bench/` on the same workload, with the method linked. Only full, like-for-like numbers, never the partial pre-P4 ones. | BM1, P4. | todo |
 | P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7, PL1. | todo |
 
 ## Phase 3: later
