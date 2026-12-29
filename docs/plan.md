@@ -41,7 +41,8 @@ Each item is done when the harness shows no differences for it:
 | T4a | Telemetry data, pricing, and the telemetry JSON and `/metrics` APIs, as pure logic. | C1. | done |
 | T4b | Server-rendered dashboard pages, as pure rendering. | C1. | running |
 | P7 | Telemetry and dashboard wiring into the server. | P4, P7a, T4a, T4b. | todo |
-| P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7. | todo |
+| PL1 | Plugin loading (`plugins.json`) and a native Blood rewrite of `@rynfar/meridian-plugin-opencode-scrub`, byte for byte against the original. | T1. | running |
+| P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7, PL1. | todo |
 
 ## Phase 3: later
 
@@ -51,5 +52,5 @@ These items wait for phase 2:
 | --- | --- | --- | --- |
 | L1 | Antigravity backend. | P8. | todo |
 | L2 | ChatGPT backend. | P8. | todo |
-| L3 | Plugins. | P8. | todo |
+| L3 | A sidecar process (Bun or Node) that hosts arbitrary JavaScript plugins with no native rewrite, started only when `plugins.json` lists one. | P8, PL1. | todo |
 | L4 | Scheduled upstream tracking: diff new Meridian releases, re-extract fixtures, list port work. | H1. | done |
