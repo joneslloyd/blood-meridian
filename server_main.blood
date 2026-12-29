@@ -73,7 +73,7 @@ pub fn bind_server(addr: u32, port: u16, idle_timeout_seconds: i64) -> (http.Bou
 
 /// Serves until shutdown and answers the process exit code.
 pub fn serve(cfg: blood_meridian.config.Config) -> u8 needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.os.Libc, std.sys.Random
 } {
     for w in cfg.warnings {
         err(w)
@@ -116,6 +116,7 @@ pub fn serve(cfg: blood_meridian.config.Config) -> u8 needs {
     }
     let silent = server_cfg.silent
     let idle_s = server_cfg.idle_timeout_seconds ?? 120
+    let pool_size = turn_pool_size(server_cfg.max_concurrent, http.WorkerPool.max_workers())
     let (server, handle) = try {
         bind_server(addr, port, idle_s)?
     } catch {
@@ -161,22 +162,59 @@ pub fn serve(cfg: blood_meridian.config.Config) -> u8 needs {
             out(l)
         }
     }
-    let failure: Option<str> = scope {
-        let watcher = fork {
-            watch_signals(state, handle)
-        }
-        let served: Option<str> = try {
-            provide { http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, Meridian(state, ctx), Lifecycle(state, server_cfg.silent) } {
-                server.run()?
+    let rt = turn_runtime(cfg, ctx, executable)
+    let _ = load_plugin_transforms(cfg, server_cfg.silent)
+    let failure: Option<str> = provide { blood_meridian.session.SessionEnv.Live } {
+        let lifecycle = std.sync.Shared.new_mutex<blood_meridian.session.Lifecycle>(blood_meridian.session.Lifecycle.open(blood_meridian.session.LifecycleSettings.from_config(rt.session_dir, cfg.session), blood_meridian.session.LockContext.capture(rt.host_id_pin)))
+        let memo = std.sync.Shared.new_mutex<ProcessMemo>(ProcessMemo { bench: blood_meridian.models.ExtendedContextBench.new(), warnings: blood_meridian.models.TierWarnings.new(), plugin_stats: blood_meridian.plugins.PluginStatsTable.new() })
+        let jobs = std.sync.Channel.new<TurnJob>(0)
+        let pool = turn_worker_pool(pool_size)
+        // Forked runners cannot reach the process environment service;
+        // they read a snapshot taken at start, as Meridian's own reads do.
+        let env_snapshot = std.sys.Env.snapshot()
+        let result: Option<str> = scope {
+            let watcher = fork {
+                watch_signals(state, handle)
             }
-            .None
-        } catch {
-            std.sys.IoError { kind, path } => .Some("$path: $kind"),
-            e => .Some("route conflict: $e"),
+            let probe = fork {
+                probe_auth_status(rt, state)
+            }
+            let pool_task = fork {
+                provide { http.SseHub.None, MessagesWorker(state, ctx, jobs) } {
+                    pool.run()
+                }
+            }
+            let runners = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..pool_size {
+                runners.push_linear(fork {
+                    provide { std.sys.Env.Fixed(env_snapshot.clone()) } {
+                        run_turn_runner(rt, state, lifecycle, memo, handle, jobs)
+                    }
+                })
+            }
+            let served: Option<str> = try {
+                provide { http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None, Meridian(state, ctx, jobs), Lifecycle(state, server_cfg.silent) } {
+                    server.run()?
+                }
+                .None
+            } catch {
+                std.sys.IoError { kind, path } => .Some("$path: $kind"),
+                e => .Some("route conflict: $e"),
+            }
+            std.sync.Shared.with_mutex(state) { mut s => s.stopped = true }
+            pool.close()
+            std.sync.Channel.close(jobs)
+            watcher.join_ok()
+            probe.join_ok()
+            pool_task.join_ok()
+            runners.drain_with { move t => t.join_ok() }
+            served
         }
-        std.sync.Shared.with_mutex(state) { mut s => s.stopped = true }
-        watcher.join_ok()
-        served
+        pool.release()
+        std.sync.Channel.close_drain(move jobs) { move j => drop_turn_job(move j) }
+        std.sync.Shared.release_mutex(move memo)
+        std.sync.Shared.release_mutex(move lifecycle)
+        result
     }
     let code = std.sync.Shared.with_mutex(state) { s => s.exit_code ?? 0 }
     handle.release()
@@ -186,4 +224,64 @@ pub fn serve(cfg: blood_meridian.config.Config) -> u8 needs {
         return 1
     }
     code
+}
+
+/// What every turn runner reads (messages_route_turn.blood).
+pub fn turn_runtime(cfg: blood_meridian.config.Config, ctx: Context, executable: Option<ExecutableInfo>) -> TurnRuntime needs { std.sys.Env, std.sys.Fs } {
+    let env = blood_meridian.config.io_env()
+    let plan = blood_meridian.config.io_session_dir(cfg.paths)
+    let host_pin = cfg.server.host_id_pin.clone()
+    let cwd = std.sys.Fs.resolve(".") ?? (env.raw("PWD") ?? "/")
+    let features_text = blood_meridian.config.io_read_text(cfg.paths.sdk_features_file)
+    TurnRuntime {
+        ctx: ctx.clone(),
+        env: env.clone(),
+        env_pairs: std.sys.Env.vars(),
+        cwd,
+        home: blood_meridian.config.io_home(env),
+        session_dir: plan.dir.clone(),
+        store: blood_meridian.session.StoreConfig.from_config(plan, cfg.session, host_pin.clone()),
+        turns: blood_meridian.session.TurnCoordinator.from_config(plan.dir, cfg.session),
+        host_id_pin: host_pin,
+        claude_executable: if executable is .Some(e) { e.path.clone() } else { "claude" },
+        adapter_env: blood_meridian.adapters.AdapterEnv.from_config(env, blood_meridian.config.io_read_text(cfg.paths.adapter_instances_file)),
+        features: blood_meridian.adapters.parse_feature_config(features_text) ?? blood_meridian.adapters.obj([]),
+        flags: cfg.request.clone(),
+        model_env: blood_meridian.models.ModelEnv.from_env(env),
+        is_root: (env.raw("USER") ?? "") == "root",
+        plugin_dir: std.path.join(cfg.paths.config_dir, "plugins"),
+        plugin_config: std.path.join(cfg.paths.config_dir, "plugins.json"),
+    }
+}
+
+/// `initPluginsAsync()`: loads `plugins.json` and the plugin directory and
+/// answers the active transforms. TODO(L3b): the JavaScript plugin host.
+pub fn load_plugin_transforms(cfg: blood_meridian.config.Config, silent: bool) -> Vec<blood_meridian.adapters.Transform> needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = std.path.join(cfg.paths.config_dir, "plugins")
+    let config = std.path.join(cfg.paths.config_dir, "plugins.json")
+    match blood_meridian.plugins.load_plugins_io(dir, config, cfg.paths.home) {
+        .Ok(load) => {
+            if blood_meridian.plugins.plugins_loaded_line(load.plugins) is .Some(l) {
+                plog_all(silent, [l])
+            }
+            blood_meridian.plugins.active_transforms(load.plugins)
+        },
+        .Err(e) => {
+            plog_all(silent, [blood_meridian.plugins.plugin_loading_failed_line(e)])
+            []
+        },
+    }
+}
+
+/// The startup `claude auth status` (`getInstanceAuthStatus` for the
+/// default profile): its `subscriptionType` decides `/v1/models`' 1M windows.
+/// TODO(P6): per-profile status, the 60 s cache and `/health`'s auth block.
+pub fn probe_auth_status(rt: TurnRuntime, state: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Process, std.sys.Clock } {
+    let parent = blood_meridian.transport.JsEnv.from_pairs(rt.env_pairs)
+    let check = blood_meridian.transport.run_auth_status_check(.Ok(rt.claude_executable.clone()), parent, .None)
+    if check is .Answered(v) {
+        let (_logged, sub, _email) = blood_meridian.transport.auth_status_fields(v)
+        std.sync.Shared.with_mutex(state) { mut s => s.subscription = sub }
+    }
+    std.sync.Shared.with_mutex(state) { mut s => s.auth_probed = true }
 }

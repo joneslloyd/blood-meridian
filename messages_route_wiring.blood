@@ -1,0 +1,256 @@
+namespace blood_meridian.server
+
+// How a `/v1/messages` turn runs beside the reactor. A turn blocks for as
+// long as the CLI runs, so it never runs on the reactor thread:
+//
+// - `/v1/messages` and `/messages` are `BodyPlan.Worker` routes. The reactor
+//   hands the buffered request to `http.WorkerPool`, whose `MessagesWorker`
+//   answers every route as `Meridian.handle` would, and for a turn queues a
+//   `TurnJob` for the runner pool and waits for its `TurnDecision`.
+// - A runner thread (`run_turn_runner`) runs the whole turn. A non-streaming
+//   turn decides once, with the complete reply, which the worker returns as
+//   `Outcome.Reply`, so the connection keeps alive as Node's does. A
+//   streaming turn decides as soon as upstream would return its SSE
+//   `Response`: the worker answers `Outcome.Pull`, and the runner appends
+//   frames to `State.streams` and wakes the reactor, whose `Exchange.pull`
+//   drains them.
+//
+// Known difference from Node, from the `http` package: an `Outcome.Pull`
+// response always carries `Connection: close` (Node sends `keep-alive`), so
+// a client cannot reuse the connection after a stream. Requests whose path
+// the `http` router does not match as `/v1/messages` (dot segments, escapes)
+// still reach `Meridian.handle` and run their turn inline on the reactor.
+
+/// How many worker and runner threads serve turns. Meridian admits
+/// `max_concurrent` SDK queries at once (`MERIDIAN_MAX_CONCURRENT`, default
+/// 10) and queues the rest; a queued or lock-waiting turn holds a thread
+/// here, so both pools get twice the admission limit (20 by default), so a
+/// full set of running turns never waits behind queued ones. `cap` is
+/// `http.WorkerPool.max_workers()` (three quarters of the task pool's
+/// carrier limit, about 190 on a typical host).
+pub fn turn_pool_size(max_concurrent: i64, cap: u64) -> u64 {
+    let limit: u64 = if max_concurrent > 0 { max_concurrent.to_u64() } else { 10 }
+    std.num.min(limit * 2, cap)
+}
+
+test "turn pools are twice the admission limit, capped" {
+    assert turn_pool_size(10, 190) == 20
+    assert turn_pool_size(500, 190) == 190
+    assert turn_pool_size(0, 190) == 20
+}
+
+/// The `http` route ids of the worker routes.
+pub const ROUTE_ID_MESSAGES: u32 = 1
+pub const ROUTE_ID_MESSAGES_ALIAS: u32 = 2
+/// `/v1/models` waits for the startup auth probe (`getInstanceAuthStatus`),
+/// so it runs on a worker too.
+pub const ROUTE_ID_MODELS: u32 = 3
+
+/// What a runner answers the worker waiting on a turn.
+pub enum TurnDecision {
+    /// A complete reply (JSON, or an error before streaming began).
+    Reply(Reply)
+    /// Stream: answer `Outcome.Pull` for `flight` with these headers.
+    Stream { flight: u64, headers: Vec<(str, str)> }
+}
+
+/// One turn handed to a runner.
+pub linear struct TurnJob {
+    pub exchange: u64
+    pub req: Incoming
+    pub decision: std.sync.Sink<TurnDecision>
+}
+
+/// A streaming response's pending bytes, shared by its runner and `pull`.
+@derive(Eq, Show)
+pub struct StreamBuf {
+    pub bytes: Vec<u8> = []
+    pub done: bool = false
+    /// The client went away: the runner stops writing.
+    pub gone: bool = false
+}
+
+/// Appends `frame` to stream `flight`. Answers `false` once the client is gone.
+pub fn push_stream_bytes(state: std.sync.Shared<std.sync.Mutex<State>>, flight: u64, frame: str) -> bool {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        match s.streams.lookup(flight) {
+            .None => false,
+            .Some(b) => {
+                if b.gone {
+                    false
+                } else {
+                    let next = b
+                    for x in std.bytes.of_str(frame) {
+                        next.bytes.push(x)
+                    }
+                    s.streams.insert(flight, next)
+                    true
+                }
+            },
+        }
+    }
+}
+
+/// Marks stream `flight` finished; `pull` ends it once drained.
+pub fn finish_stream(state: std.sync.Shared<std.sync.Mutex<State>>, flight: u64) {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        if s.streams.lookup(flight) is .Some(b) {
+            let next = b
+            next.done = true
+            s.streams.insert(flight, next)
+        }
+    }
+}
+
+/// `Exchange.pull` for a stream: drains what the runner wrote.
+pub fn pull_stream(state: std.sync.Shared<std.sync.Mutex<State>>, flight: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        match s.streams.lookup(flight) {
+            .None => http.PullStep.Done,
+            .Some(b) => {
+                let next = b
+                if !next.bytes.is_empty() {
+                    out.push_bytes(next.bytes.view_of())
+                    next.bytes = []
+                }
+                let done = next.done
+                if done {
+                    let _ = s.streams.remove(flight)
+                    http.PullStep.Done
+                } else {
+                    s.streams.insert(flight, next)
+                    if out.len() > 0 { http.PullStep.More } else { http.PullStep.Wait }
+                }
+            },
+        }
+    }
+}
+
+/// The client of stream `flight` went away.
+pub fn abandon_stream(mut s: State, flight: u64) {
+    if s.streams.lookup(flight) is .Some(b) {
+        let next = b
+        next.gone = true
+        next.bytes = []
+        if next.done {
+            let _ = s.streams.remove(flight)
+        } else {
+            s.streams.insert(flight, next)
+        }
+    }
+}
+
+/// The `Outcome` for a runner's decision.
+pub fn outcome_of(move d: TurnDecision, keep_alive_seconds: i64, closing: bool) -> http.Outcome {
+    match move d {
+        .Reply(r) => .Reply(response_of(with_cors(move r), keep_alive_seconds, closing)),
+        .Stream { flight, headers } => {
+            let head = http.ResponseHead.new(200)
+            head = head.with_added_header("access-control-allow-origin", "*") ?? http.ResponseHead.new(200)
+            for h in headers {
+                head = head.with_added_header(h.0, h.1) ?? http.ResponseHead.new(200)
+            }
+            .Pull { head, flight: http.FlightId.new(flight) }
+        },
+    }
+}
+
+/// Queues a turn and waits for its decision.
+pub fn submit_turn(jobs: std.sync.Channel<TurnJob>, exchange: u64, move req: Incoming) -> TurnDecision {
+    let ch = std.sync.Channel.new<TurnDecision>(1)
+    let job = TurnJob { exchange, req, decision: ch.sink() }
+    let sent = jobs.send(move job)
+    let decision: TurnDecision = match move sent {
+        .Ok(_) => ch.recv() ?? TurnDecision.Reply(Reply.json(503, blood_meridian.errors.anthropic_error_body("overloaded_error", blood_meridian.errors.DRAIN_MESSAGE, ""))),
+        .Err(e) => {
+            match move e {
+                .Full { item } => drop_turn_job(move item),
+                .Closed { item } => drop_turn_job(move item),
+            }
+            TurnDecision.Reply(Reply.json(503, blood_meridian.errors.anthropic_error_body("overloaded_error", blood_meridian.errors.DRAIN_MESSAGE, "")))
+        },
+    }
+    std.sync.Channel.release(move ch)
+    decision
+}
+
+/// Routes one request the way `Meridian.handle` does, answering a turn's
+/// decision for `/v1/messages`.
+pub fn answer_request(state: std.sync.Shared<std.sync.Mutex<State>>, ctx: Context, jobs: std.sync.Channel<TurnJob>, exchange: u64, incoming: Incoming) -> http.Outcome needs { std.sys.Clock, std.sys.Stdio } {
+    let closing = std.text.lower(incoming.header("connection") ?? "").contains("close")
+    if incoming.method == "GET" && url_pathname(incoming.raw_path) == "/v1/models" {
+        // Up to AUTH_STATUS_WAIT_MS for the startup probe.
+        for _ in 0..500 {
+            let probed = std.sync.Shared.with_mutex(state) { s => s.auth_probed }
+            if probed {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    let now = wall_ms()
+    let a: Answer = std.sync.Shared.with_mutex(state) { mut s =>
+        let model = is_model_request_path(incoming.raw_path)
+        if model && s.idle is .Some(_) {
+            let i = std.mem.take(mut s.idle)
+            if i is .Some(idle) {
+                let touched = idle
+                touched.touch(now)
+                s.idle = .Some(touched)
+            }
+        }
+        route_request(ctx, mut s, incoming, now)
+    }
+    plog_all(ctx.silent, a.logs)
+    if a.turn {
+        let d = submit_turn(jobs, exchange, incoming.clone())
+        return outcome_of(move d, ctx.keep_alive_seconds, closing)
+    }
+    .Reply(response_of(a.reply, ctx.keep_alive_seconds, closing))
+}
+
+/// The worker side of the `/v1/messages` routes.
+pub layer MessagesWorker(state: std.sync.Shared<std.sync.Mutex<State>>, ctx: Context, jobs: std.sync.Channel<TurnJob>): http.WorkerHandler needs { std.sys.Clock, std.sys.Stdio } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        answer_request(state, ctx, jobs, meta.request_id, incoming_of(req))
+    }
+}
+
+/// A runner thread: runs turns until the job channel closes.
+pub fn run_turn_runner(rt: TurnRuntime, state: std.sync.Shared<std.sync.Mutex<State>>, lifecycle: std.sync.Shared<std.sync.Mutex<blood_meridian.session.Lifecycle>>, memo: std.sync.Shared<std.sync.Mutex<ProcessMemo>>, handle: http.ServerHandle, jobs: std.sync.Channel<TurnJob>) needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.tasks.Tasks
+} {
+    let lock_ctx = blood_meridian.session.LockContext.capture(rt.host_id_pin)
+    let plugin_transforms: Vec<blood_meridian.adapters.Transform> = match blood_meridian.plugins.load_plugins_io(rt.plugin_dir, rt.plugin_config, rt.home) {
+        .Ok(load) => blood_meridian.plugins.active_transforms(load.plugins),
+        .Err(_) => [],
+    }
+    loop {
+        let job = jobs.recv() catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        run_turn(rt, state, lifecycle, memo, handle, mut lock_ctx, plugin_transforms, move job)
+    }
+}
+
+/// Drops a job no runner took, releasing its decision sink.
+pub fn drop_turn_job(move j: TurnJob) {
+    let TurnJob { exchange: _, req: _, decision } = move j
+    decision.release()
+}
+
+/// `a ?? b` over two optional values.
+pub fn opt_or(move a: Option<str>, move b: Option<str>) -> Option<str> {
+    if a.is_some() { a } else { b }
+}
+
+/// The worker pool for `size` workers (one if the host refuses that many).
+pub fn turn_worker_pool(size: u64) -> http.WorkerPool needs { std.tasks.Tasks } {
+    loop (n: u64 = size) {
+        let r = try http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 4096, retry_after_secs: .None }, workers: n })
+        match move r {
+            .Ok(p) => break p,
+            .Err(_) => continue(1),
+        }
+    }
+}

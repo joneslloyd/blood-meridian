@@ -17,8 +17,15 @@ pub fn command_task(c: blood_meridian.config.Command) -> str {
     }
 }
 
+/// The hidden argument that runs the fenced session-GC deletion child
+/// (`GcDeleter.Child`); upstream runs a `node --eval` script instead.
+pub const GC_CHILD_ARG: str = "__meridian-session-gc-child"
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if std.sys.Env.arg(0) == .Some(GC_CHILD_ARG) {
+            return blood_meridian.session.session_gc_child_run()
+        }
         let cfg = blood_meridian.config.load()
         match cfg.command {
             .Serve => blood_meridian.server.serve(cfg),

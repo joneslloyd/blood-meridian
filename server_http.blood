@@ -53,6 +53,12 @@ pub struct State {
     pub stopped: bool = false
     /// Control operations in progress (`pendingControlOperations`).
     pub pending_control: u64 = 0
+    /// Streaming `/v1/messages` responses, by flight (messages_route_wiring.blood).
+    pub streams: Map<u64, StreamBuf> = Map.new()
+    /// `claude auth status`'s `subscriptionType`, once the startup probe answered.
+    pub subscription: Option<str> = .None
+    /// Whether the startup `claude auth status` has answered (or failed).
+    pub auth_probed: bool = false
 }
 
 /// `getInFlightCount()`.
@@ -250,6 +256,8 @@ pub fn todo_reply(method: str, pattern: str, task: str) -> Reply {
 pub struct Answer {
     pub reply: Reply
     pub logs: Vec<str> = []
+    /// A `/v1/messages` turn: the caller runs it outside the state lock.
+    pub turn: bool = false
 }
 
 priv fn answer(move r: Reply) -> Answer {
@@ -279,7 +287,10 @@ pub fn route_request(ctx: Context, mut state: State, req: Incoming, now_ms: i64)
     }
     let m = match_route(req.method, path)
     let a = dispatch(ctx, mut state, req, path, pathname, m, now_ms)
-    let Answer { reply, logs } = move a
+    if a.turn {
+        return a
+    }
+    let Answer { reply, logs, turn: _ } = move a
     if middleware_no_store(path) && reply.header("cache-control").is_none() {
         reply = reply.set_first("cache-control", "no-store")
     }
@@ -337,6 +348,7 @@ priv fn dispatch(ctx: Context, mut state: State, req: Incoming, path: str, pathn
             let outcome = if ctx.cache_keepalive_client { "untracked" } else { "disabled" }
             answer(Reply.json(200, "{\"session\":${json_str(key)},\"outcome\":\"$outcome\"}"))
         },
+        .Messages | .MessagesAlias => Answer { reply: Reply.json(200, ""), turn: true },
         .Inflight => {
             if !peer_is_loopback(ctx, req) {
                 return answer(forbidden("/inflight"))
@@ -384,7 +396,7 @@ priv fn dispatch(ctx: Context, mut state: State, req: Incoming, path: str, pathn
             // TODO(P6): the active profile's subscription type, which decides
             // legacy Opus 4.6's 1M window.
             let windows = blood_meridian.models.ContextWindows {
-                extended_context_included: blood_meridian.models.subscription_includes_extended_context(.None),
+                extended_context_included: blood_meridian.models.subscription_includes_extended_context(state.subscription),
                 disable_1m_context: ctx.disable_1m_context,
             }
             let secs = (now_ms / 1000).to_u64()

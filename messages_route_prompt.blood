@@ -1,0 +1,391 @@
+namespace blood_meridian.server
+
+// Prompt rendering for a turn: server.ts's `flattenUserContent`, replay.ts's
+// `flattenAssistantContent`, `coalesceTrailingSystemReminders` and
+// `replayToolResultHeader`, sanitize.ts's `sanitizeTextContent` and
+// `sanitizeAssistantText`, cwd.ts's `resolveSdkWorkingDirectory` and
+// toolChanges.ts's `effectiveClientTools`.
+
+priv const ORCHESTRATION_TAGS: [str; 11] = ["env", "system_information", "current_working_directory", "operating_system", "default_shell", "home_directory", "task_metadata", "tool_exec", "tool_output", "directories", "available_skills"]
+
+priv const NON_XML_PATTERNS: [str; 4] = [
+    "<!--\\s*OMO_INTERNAL_INITIATOR\\s*-->",
+    "\\[SYSTEM DIRECTIVE: OH-MY-OPENCODE[^\\]]*\\]",
+    "⚙\\s*background_output\\s*\\[task_id=[^\\]]*\\]\\n?",
+    "\\n?---\\nFiles changed:[^\\n]*(?:\\n(?:  [-•*] [^\\n]*))*\\n?",
+]
+
+/// `s.replace(/pattern/g, "")`.
+pub fn rx_remove_all(pattern: str, ignore_case: bool, s: str) -> str {
+    let flags = blood_meridian.errors.RxFlags { ignore_case }
+    let .Some(m) = blood_meridian.errors.rx_compile(pattern, flags) else { return s.clone() }
+    let hay = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        if at > hay.len() {
+            break
+        }
+        let .Some(caps) = m.captures_at(hay, at) else { break }
+        let .Some(slot) = caps.get_view(0) else { break }
+        let .Some(span) = slot else { break }
+        out.push_bytes(hay.view_of()[at..span.lo])
+        if span.hi == span.lo {
+            if span.lo < hay.len() {
+                out.push_byte(hay[span.lo])
+            }
+            at = span.lo + 1
+        } else {
+            at = span.hi
+        }
+    }
+    if at < hay.len() {
+        out.push_bytes(hay.view_of()[at..])
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn tag_paired(tag: str) -> str {
+    "<$tag\\b[^>]*(?<!\\/)>[\\s\\S]*?<\\/$tag>"
+}
+
+priv fn tag_self_closing(tag: str) -> str {
+    "<$tag\\b[^>]*\\/>"
+}
+
+priv fn collapse_blank_runs(s: str) -> str {
+    rx_remove_all_with(s)
+}
+
+/// `.replace(/\n{3,}/g, "\n\n")`.
+priv fn rx_remove_all_with(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let run: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\n' {
+            run += 1
+            continue
+        }
+        if run > 0 {
+            let n = if run >= 3 { 2u64 } else { run }
+            for _ in 0..n {
+                out.push_byte('\n')
+            }
+            run = 0
+        }
+        out.push_byte(c)
+    }
+    if run > 0 {
+        let n = if run >= 3 { 2u64 } else { run }
+        for _ in 0..n {
+            out.push_byte('\n')
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// `sanitizeTextContent(text, opts)`.
+pub fn sanitize_text_content(text: str, strip_system_reminder: bool, strip_thinking: bool) -> str {
+    let result = text.clone()
+    for tag in ORCHESTRATION_TAGS {
+        result = rx_remove_all(tag_paired(tag), true, result)
+    }
+    for tag in ORCHESTRATION_TAGS {
+        result = rx_remove_all(tag_self_closing(tag), true, result)
+    }
+    for p in NON_XML_PATTERNS {
+        result = rx_remove_all(p, p.starts_with("<!--") || p.starts_with("\\[SYSTEM"), result)
+    }
+    if strip_system_reminder {
+        result = rx_remove_all(tag_paired("system-reminder"), true, result)
+        result = rx_remove_all(tag_self_closing("system-reminder"), true, result)
+    }
+    if strip_thinking {
+        result = rx_remove_all(tag_paired("thinking"), true, result)
+        result = rx_remove_all(tag_self_closing("thinking"), true, result)
+    }
+    blood_meridian.adapters.js_trim(collapse_blank_runs(result))
+}
+
+/// `sanitizeAssistantText(text)`.
+pub fn sanitize_assistant_text(text: str) -> str {
+    let result = text.clone()
+    for p in NON_XML_PATTERNS {
+        result = rx_remove_all(p, p.starts_with("<!--") || p.starts_with("\\[SYSTEM"), result)
+    }
+    blood_meridian.adapters.js_trim(collapse_blank_runs(result))
+}
+
+/// The options `sanitizeOpts` carries.
+@derive(Copy, Eq, Show)
+pub struct SanitizeOptions {
+    pub strip_system_reminder: bool = false
+    pub strip_thinking: bool = false
+}
+
+/// `replayToolResultHeader(block, info)`.
+pub fn replay_tool_result_header(block: std.json.Value, info: Option<blood_meridian.adapters.ToolCallInfo>) -> str {
+    let attribution = if info is .Some(i) { "${blood_meridian.adapters.describe_tool_call(i)}\n" } else { "" }
+    let id = blood_meridian.adapters.prop(block, "tool_use_id") ?? std.json.Value.Null
+    let is_error = blood_meridian.adapters.prop(block, "is_error") ?? std.json.Value.Bool { value: false }
+    let rec = blood_meridian.adapters.obj([("tool_use_id", id), ("is_error", is_error)])
+    "${attribution}Recorded tool result: ${blood_meridian.adapters.js_stringify(rec)}"
+}
+
+/// One user block as `flattenUserContentParts` renders it.
+priv fn render_user_block(b: std.json.Value, opts: SanitizeOptions, index: Map<str, blood_meridian.adapters.ToolCallInfo>, render: Option<str>) -> str {
+    let t = blood_meridian.adapters.str_prop(b, "type") ?? ""
+    if t == "text" {
+        let text = blood_meridian.adapters.str_prop(b, "text") ?? ""
+        if text.is_empty() {
+            return ""
+        }
+        return sanitize_text_content(text, opts.strip_system_reminder, opts.strip_thinking)
+    }
+    if t == "tool_result" {
+        let id = blood_meridian.adapters.str_prop(b, "tool_use_id") ?? ""
+        let info = index.lookup(id)
+        let label = replay_tool_result_header(b, info)
+        let flat: str = ""
+        if blood_meridian.adapters.prop(b, "content") is .Some(inner) {
+            if inner.as_str() is .Some(s) {
+                flat = s
+            } else if inner.is_array() {
+                let parts: Vec<str> = []
+                for ib in blood_meridian.adapters.items_of(inner) {
+                    let it = blood_meridian.adapters.str_prop(ib, "type") ?? ""
+                    if it == "text" {
+                        let tx = blood_meridian.adapters.str_prop(ib, "text") ?? ""
+                        if !tx.is_empty() {
+                            parts.push(tx)
+                        }
+                    } else if it == "tool_reference" {
+                        if blood_meridian.adapters.str_prop(ib, "tool_name") is .Some(n) {
+                            let shown = if render is .Some(prefix) { render_tool_name(prefix, n) } else { n }
+                            parts.push("[Tool reference: $shown]")
+                        }
+                    }
+                }
+                flat = std.text.join(parts, "\n")
+            }
+        }
+        if !label.is_empty() {
+            return if flat.is_empty() { label } else { "$label:\n$flat" }
+        }
+        return flat
+    }
+    if t == "image" {
+        return "[Image attached]"
+    }
+    if t == "document" {
+        return "[Document attached]"
+    }
+    if t == "file" {
+        return "[File attached]"
+    }
+    ""
+}
+
+/// `createPassthroughReplayToolNameRenderer`'s output for a client tool: its
+/// name as the SDK registered it under `prefix` (`mcp__<server>__`).
+pub fn render_tool_name(prefix: str, name: str) -> str {
+    "$prefix$name"
+}
+
+/// `flattenUserContent(content, sanitizeOpts, toolIndex, renderToolName)`.
+/// `render` is the passthrough MCP prefix when replay renames tools.
+pub fn flatten_user_content(content: Option<std.json.Value>, opts: SanitizeOptions, index: Map<str, blood_meridian.adapters.ToolCallInfo>, render: Option<str>) -> str {
+    let .Some(c) = content else { return "" }
+    if c.as_str() is .Some(s) {
+        return sanitize_text_content(s, opts.strip_system_reminder, opts.strip_thinking)
+    }
+    if !c.is_array() {
+        return blood_meridian.adapters.js_string_of(.Some(c.clone()))
+    }
+    let parts: Vec<str> = []
+    for b in blood_meridian.adapters.items_of(c) {
+        let t = render_user_block(b, opts, index, render)
+        if !t.is_empty() {
+            parts.push(t)
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// `flattenAssistantContent(content, renderToolName)`.
+pub fn flatten_assistant_content(content: Option<std.json.Value>, render: Option<str>) -> str {
+    let .Some(c) = content else { return "" }
+    if c.as_str() is .Some(s) {
+        return sanitize_assistant_text(s)
+    }
+    if !c.is_array() {
+        return blood_meridian.adapters.js_string_of(.Some(c.clone()))
+    }
+    let parts: Vec<str> = []
+    for b in blood_meridian.adapters.items_of(c) {
+        if !blood_meridian.adapters.is_record(b) {
+            continue
+        }
+        let t = blood_meridian.adapters.str_prop(b, "type") ?? ""
+        let line: str = ""
+        if t == "text" {
+            if blood_meridian.adapters.str_prop(b, "text") is .Some(tx) {
+                line = sanitize_assistant_text(tx)
+            }
+        } else if t == "tool_use" {
+            let name: std.json.Value = blood_meridian.adapters.prop(b, "name") ?? std.json.Value.Null
+            if render is .Some(prefix) && name.as_str() is .Some(n) {
+                name = blood_meridian.adapters.jstr(render_tool_name(prefix, n))
+            }
+            let entries: Vec<(str, std.json.Value)> = []
+            if blood_meridian.adapters.prop(b, "id") is .Some(id) {
+                entries.push(("id", id))
+            }
+            if !(name is .Null) || blood_meridian.adapters.prop(b, "name").is_some() {
+                entries.push(("name", name))
+            }
+            if blood_meridian.adapters.prop(b, "input") is .Some(input) {
+                entries.push(("input", input))
+            }
+            line = "Previously called tool: ${blood_meridian.adapters.js_stringify(blood_meridian.adapters.obj(entries))}"
+        }
+        if !line.is_empty() {
+            parts.push(line)
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// `coalesceTrailingSystemReminders(messages)`.
+pub fn coalesce_trailing_system_reminders(messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let n = messages.len()
+    if n == 0 {
+        return messages.clone()
+    }
+    let boundary: u64 = n
+    loop {
+        if boundary == 0 {
+            break
+        }
+        if blood_meridian.adapters.prop_is(messages[boundary - 1], "role", "system") {
+            boundary -= 1
+        } else {
+            break
+        }
+    }
+    if boundary == 0 || boundary == n || !blood_meridian.adapters.prop_is(messages[boundary - 1], "role", "user") {
+        return messages.clone()
+    }
+    let b = boundary - 1
+    let all_text = true
+    for i in b..n {
+        let c = blood_meridian.adapters.prop(messages[i], "content")
+        let ok = if c is .Some(v) { v.as_str().is_some() || v.is_array() } else { false }
+        if !ok {
+            return messages.clone()
+        }
+        if !(if c is .Some(v) { v.as_str().is_some() } else { false }) {
+            all_text = false
+        }
+    }
+    let content: std.json.Value = if all_text {
+        let parts: Vec<str> = []
+        for i in b..n {
+            parts.push(blood_meridian.adapters.str_prop(messages[i], "content") ?? "")
+        }
+        blood_meridian.adapters.jstr(std.text.join(parts, "\n\n"))
+    } else {
+        let blocks: Vec<std.json.Value> = []
+        for i in b..n {
+            let c = blood_meridian.adapters.prop(messages[i], "content") ?? std.json.Value.Null
+            if c.as_str() is .Some(s) {
+                blocks.push(blood_meridian.adapters.obj([("type", blood_meridian.adapters.jstr("text")), ("text", blood_meridian.adapters.jstr(s))]))
+            } else {
+                for x in blood_meridian.adapters.items_of(c) {
+                    blocks.push(x.clone())
+                }
+            }
+        }
+        blood_meridian.adapters.jlist(move blocks)
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..b {
+        out.push(messages[i].clone())
+    }
+    out.push(blood_meridian.adapters.with_prop(messages[b], "content", content))
+    out
+}
+
+/// `hasMultimodalContent(content)`.
+pub fn has_multimodal_content(content: Option<std.json.Value>) -> bool {
+    let .Some(c) = content else { return false }
+    if !c.is_array() {
+        return false
+    }
+    for b in blood_meridian.adapters.items_of(c) {
+        if !blood_meridian.adapters.is_record(b) {
+            continue
+        }
+        let t = blood_meridian.adapters.str_prop(b, "type") ?? ""
+        for m in blood_meridian.adapters.MULTIMODAL_TYPES {
+            if t == m {
+                return true
+            }
+        }
+        if t == "tool_result" && has_multimodal_content(blood_meridian.adapters.prop(b, "content")) {
+            return true
+        }
+    }
+    false
+}
+
+/// `resolveSdkWorkingDirectory({ envOverride, adapterCwd, fallback })`:
+/// `(workingDirectory, claimedWorkingDirectory, fellBack)`.
+pub fn resolve_sdk_working_directory(env_override: Option<str>, adapter_cwd: Option<str>, fallback: str) -> (str, str, bool) needs { std.sys.Fs } {
+    let pick: str = if env_override is .Some(e) && !e.is_empty() {
+        e
+    } else if adapter_cwd is .Some(a) && !a.is_empty() {
+        a
+    } else {
+        fallback.clone()
+    }
+    let claimed = path_resolve(pick, fallback)
+    let fb = path_resolve(fallback, fallback)
+    if std.sys.Fs.exists(claimed) ?? false {
+        return (claimed.clone(), claimed, false)
+    }
+    (fb, claimed, true)
+}
+
+/// `path.resolve(p)` against `cwd`.
+pub fn path_resolve(p: str, cwd: str) -> str {
+    let joined = if p.starts_with("/") { p.clone() } else { "$cwd/$p" }
+    let n = std.path.normalize(joined)
+    if n.len() > 1 && n.ends_with("/") { n[0..n.len() - 1].clone() } else { n }
+}
+
+/// `effectiveClientTools(tools, messages)`, for the cases with no
+/// mid-conversation tool change (the common one): the tools as given.
+/// TODO(P4): fold `tool_addition` / `tool_removal` system blocks
+/// (toolChanges.ts) when a client sends them.
+pub fn effective_client_tools(tools: Vec<std.json.Value>, _messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    tools.clone()
+}
+
+test "sanitize strips orchestration tags and collapses blank runs" {
+    assert sanitize_text_content("a<env>x</env>\n\n\n\nb", false, false) == "a\n\nb"
+    assert sanitize_text_content("<ENV attr=1/>hi", false, false) == "hi"
+    assert sanitize_text_content("keep <thinking>t</thinking>", false, false) == "keep <thinking>t</thinking>"
+}
+
+test "assistant content renders calls as records" {
+    let c = blood_meridian.adapters.js_parse("[{\"type\":\"text\",\"text\":\"I'll read that file.\"},{\"type\":\"tool_use\",\"id\":\"toolu_abc\",\"name\":\"Read\",\"input\":{\"file_path\":\"package.json\"}}]")
+    assert flatten_assistant_content(c, .None) == "I'll read that file.\nPreviously called tool: {\"id\":\"toolu_abc\",\"name\":\"Read\",\"input\":{\"file_path\":\"package.json\"}}"
+}
+
+test "null members survive without_prop and with_prop" {
+    let v = blood_meridian.adapters.js_parse("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null}}") ?? std.json.Value.Null
+    assert blood_meridian.adapters.js_stringify(blood_meridian.adapters.without_prop(blood_meridian.adapters.prop(v, "delta") ?? std.json.Value.Null, "x")) == "{\"stop_reason\":\"tool_use\",\"stop_sequence\":null}"
+    assert blood_meridian.adapters.js_stringify(blood_meridian.adapters.strip_non_standard_stream_fields(v)) == "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null}}"
+}

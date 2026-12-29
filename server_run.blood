@@ -3,14 +3,21 @@ namespace blood_meridian.server
 // Wiring: the `http.Exchange` and `http.Ticker` layers, the signal watcher
 // thread, binding, and the process exit code.
 
-priv const WATCHED_HEADERS: [str; 10] = ["connection", "accept", "access-control-request-headers", "x-api-key", "authorization", "origin", "forwarded", "x-forwarded-for", "x-real-ip", "content-length"]
-
-/// The request as route logic sees it.
+/// The request as route logic sees it: every header, lower-cased, in order.
 pub fn incoming_of(req: http.Request) -> Incoming {
     let headers: Vec<(str, str)> = []
-    for name in WATCHED_HEADERS {
-        if req.header(name) is .Some(v) {
-            headers.push((name.clone(), v.clone()))
+    let rx: [u8] = req.rx.view_of()
+    let off = req.head.headers.off.to_u64()
+    let len = req.head.headers.len.to_u64()
+    if off + len <= rx.len() {
+        let block = std.text.from_utf8_lossy(rx[off..off + len])
+        for line in block.split("\r\n") {
+            let .Some(colon) = blood_meridian.adapters.index_of(line, ":") else { continue }
+            let name = std.text.lower(blood_meridian.adapters.js_trim(line[0..colon].clone()))
+            if name.is_empty() {
+                continue
+            }
+            headers.push((name, blood_meridian.adapters.js_trim(line[colon + 1..].clone())))
         }
     }
     Incoming {
@@ -66,28 +73,20 @@ pub fn plog_all(silent: bool, lines: [str]) needs { std.sys.Stdio } {
 }
 
 /// The HTTP side.
-pub layer Meridian(state: std.sync.Shared<std.sync.Mutex<State>>, ctx: Context): http.Exchange needs { std.sys.Clock, std.sys.Stdio } {
-    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+pub layer Meridian(state: std.sync.Shared<std.sync.Mutex<State>>, ctx: Context, jobs: std.sync.Channel<TurnJob>): http.Exchange needs { std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/v1/messages", ROUTE_ID_MESSAGES, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/messages", ROUTE_ID_MESSAGES_ALIAS, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/v1/models", ROUTE_ID_MODELS, http.BodyPlan.Worker {})?
+    }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let incoming = incoming_of(req)
-        let closing = std.text.lower(incoming.header("connection") ?? "").contains("close")
-        let now = wall_ms()
-        let a: Answer = std.sync.Shared.with_mutex(state) { mut s =>
-            let model = is_model_request_path(incoming.raw_path)
-            if model && s.idle is .Some(_) {
-                let i = std.mem.take(mut s.idle)
-                if i is .Some(idle) {
-                    let touched = idle
-                    touched.touch(now)
-                    s.idle = .Some(touched)
-                }
-            }
-            route_request(ctx, mut s, incoming, now)
-        }
-        plog_all(ctx.silent, a.logs)
-        let _ = meta.request_id
-        .Reply(response_of(a.reply, ctx.keep_alive_seconds, closing))
+        answer_request(state, ctx, jobs, meta.request_id, incoming_of(req))
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let _ = meta
+        pull_stream(state, flight.raw(), mut out)
     }
 
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
@@ -100,6 +99,7 @@ pub layer Meridian(state: std.sync.Shared<std.sync.Mutex<State>>, ctx: Context):
             return
         }
         std.sync.Shared.with_mutex(state) { mut s =>
+            abandon_stream(mut s, meta.request_id)
             s.turns.client_gone(mut s.tree, meta.request_id, cause)
             ()
         }

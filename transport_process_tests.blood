@@ -59,7 +59,7 @@ priv fn run_fake(plan: QueryPlan, react: React) -> Vec<TransportEvent> needs { s
     let got: Vec<TransportEvent> = []
     scope {
         let task = fork {
-            provide { TransportWake.Quiet } {
+            provide { TransportWake.Quiet, SpawnGate.Direct } {
                 run_query(plan, commands, events, RunnerSettings {})
             }
         }

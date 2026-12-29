@@ -1,0 +1,486 @@
+namespace blood_meridian.server
+
+// One turn end to end on a runner thread: admission, the turn lease, the
+// managed transcript target, the attempts with their retries, the answer,
+// and the session mapping's publication.
+
+priv fn decide(sink: std.sync.Sink<TurnDecision>, move d: TurnDecision) {
+    let _ = sink.send(move d)
+}
+
+priv fn lc_err(e: blood_meridian.session.LifecycleError) -> str {
+    e.why.clone()
+}
+
+/// The non-streaming body (server.ts:7579).
+pub fn message_body(plan: TurnPlan, out: TurnOutput, now_ms: i64) -> str {
+    let blocks = out.blocks.clone()
+    let has_tool_use = false
+    for b in blocks {
+        if blood_meridian.adapters.prop_is(b, "type", "tool_use") {
+            has_tool_use = true
+        }
+    }
+    let heuristic = if has_tool_use { "tool_use" } else { "end_turn" }
+    let stop: str = match out.stop_reason {
+        .Some(s) => if s != "end_turn" && s != "tool_use" { s } else { heuristic },
+        .None => heuristic,
+    }
+    if blocks.is_empty() {
+        blocks.push(blood_meridian.adapters.obj([("type", blood_meridian.adapters.jstr("text")), ("text", blood_meridian.adapters.jstr("I can help with that. Could you provide more details about what you'd like me to do?"))]))
+    }
+    let usage = out.usage.clone() ?? blood_meridian.adapters.obj([])
+    let u: Vec<(str, std.json.Value)> = [
+        ("input_tokens", blood_meridian.adapters.prop(usage, "input_tokens") ?? std.json.Value.from_f64(0.0)),
+        ("output_tokens", blood_meridian.adapters.prop(usage, "output_tokens") ?? std.json.Value.from_f64(0.0)),
+    ]
+    if blood_meridian.adapters.prop(usage, "cache_read_input_tokens") is .Some(v) {
+        u.push(("cache_read_input_tokens", v))
+    }
+    if blood_meridian.adapters.prop(usage, "cache_creation_input_tokens") is .Some(v) {
+        u.push(("cache_creation_input_tokens", v))
+    }
+    let entries: Vec<(str, std.json.Value)> = [
+        ("id", blood_meridian.adapters.jstr("msg_$now_ms")),
+        ("type", blood_meridian.adapters.jstr("message")),
+        ("role", blood_meridian.adapters.jstr("assistant")),
+        ("content", blood_meridian.adapters.jlist(move blocks)),
+    ]
+    if blood_meridian.adapters.prop(plan.body, "model") is .Some(m) {
+        entries.push(("model", m))
+    }
+    entries.push(("stop_reason", blood_meridian.adapters.jstr(stop)))
+    entries.push(("usage", blood_meridian.adapters.obj(u)))
+    blood_meridian.adapters.js_stringify(blood_meridian.adapters.obj(entries))
+}
+
+/// Publishes the session mapping for the finished turn (`storeSession`
+/// inside `publishPinnedTranscript`). Answers an error to report.
+pub fn publish_turn(plan: TurnPlan, out: TurnOutput, target: blood_meridian.session.TranscriptLocator, rt: TurnRuntime, lifecycle: std.sync.Shared<std.sync.Mutex<blood_meridian.session.Lifecycle>>) -> Option<str> needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env
+} {
+    let .Some(current) = out.current_session_id else { return .None }
+    let .Some(key) = plan.mapping_key else { return .None }
+    let lm = blood_meridian.session.lineage_messages(plan.lineage_messages)
+    let uuids = blood_meridian.session.reconcile_returned_session_uuids(out.sdk_uuids, plan.reply_position, out.client_assistant_uuid, plan.resume_session_id, .Some(current.clone()))
+    let usage: Option<blood_meridian.session.Json> = match out.usage {
+        .Some(u) => .Some(blood_meridian.session.json_from_std(u)),
+        .None => .None,
+    }
+    let expected: blood_meridian.session.Patch<str> = match plan.expected_generation {
+        .Some(g) => .Set(g.clone()),
+        .None => .Keep,
+    }
+    let args = blood_meridian.session.StoreSessionArgs {
+        key: key.clone(),
+        claude_session_id: current.clone(),
+        message_count: .Some(plan.lineage_messages.len().to_f64()),
+        lineage_hash: .Some(blood_meridian.session.compute_lineage_hash(lm)),
+        message_hashes: .Some(blood_meridian.session.compute_message_hashes(lm)),
+        sdk_message_uuids: .Some(uuids),
+        context_usage: usage,
+        message_block_hashes: .Some(blood_meridian.session.compute_message_block_hashes(lm)),
+        passthrough_tool_call_assistant_uuid: .Clear,
+        passthrough_tool_call_ids: .Clear,
+        current_transcript: .Some(target.clone()),
+        source_transcript: plan.source.clone(),
+        expected_generation: expected,
+        client_lineage_hash: .Clear,
+        resume_context_hash: match plan.resume_context_hash { .Some(h) => .Set(h.clone()), .None => .Clear },
+    }
+    let store_cfg = rt.store.clone()
+    let r: Result<bool, str> = try {
+        std.sync.Shared.with_mutex(lifecycle) { mut lc => lc.commit_fork(target)? }
+        let (stored, _generation) = std.sync.Shared.with_mutex(lifecycle) { mut lc =>
+            lc.publish_pinned_transcript(target, false) {
+                let st = blood_meridian.session.JsonStore.open(store_cfg.clone())
+                st.store_shared_session(args.clone())?
+            }?
+        }
+        .Ok(stored.is_some())
+    } catch {
+        blood_meridian.session.LifecycleError { why, .. } => .Err(why.clone()),
+        blood_meridian.session.StoreError { why } => .Err(why.clone()),
+        blood_meridian.session.StoreLockTimeout { .. } => .Err("session store lock timed out"),
+        blood_meridian.session.StoreInputError { .. } => .Err("session store refused the mapping"),
+        blood_meridian.session.SlotExhausted { .. } => .Err("session store slot exhausted"),
+    }
+    match r {
+        .Ok(true) => .None,
+        .Ok(false) => if plan.profile_session_id.is_some() { .Some("Shared session mapping changed before publication") } else { .None },
+        .Err(e) => .Some(e.clone()),
+    }
+}
+
+/// Evicts the turn's mapping (a passthrough tool turn the next request
+/// replays).
+pub fn evict_turn_mapping(plan: TurnPlan, rt: TurnRuntime) needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env
+} {
+    if plan.is_independent {
+        return
+    }
+    let .Some(key) = plan.mapping_key else { return }
+    let st = blood_meridian.session.JsonStore.open(rt.store.clone())
+    let _ = st.evict_shared_session(key, plan.expected_generation) ?? false
+}
+
+/// Runs one `/v1/messages` turn.
+pub fn run_turn(rt: TurnRuntime, state: std.sync.Shared<std.sync.Mutex<State>>, lifecycle: std.sync.Shared<std.sync.Mutex<blood_meridian.session.Lifecycle>>, memo: std.sync.Shared<std.sync.Mutex<ProcessMemo>>, handle: http.ServerHandle, mut lock_ctx: blood_meridian.session.LockContext, plugin_transforms: Vec<blood_meridian.adapters.Transform>, move job: TurnJob) needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.tasks.Tasks
+} {
+    let TurnJob { exchange, req, decision } = move job
+    let request_id: str = req.header("x-request-id") ?? "req_${blood_meridian.session.SessionEnv.uuid()}"
+    let text = std.text.from_utf8_lossy(req.body.view_of())
+    let .Some(body) = blood_meridian.adapters.js_parse(text) else {
+        decide(decision, .Reply(error_reply(400, "invalid_request_error", "Request body must be valid JSON")))
+        decision.release()
+        return
+    }
+    let h = adapter_headers(req)
+    let adapter = blood_meridian.adapters.detect_adapter(h, rt.adapter_env)
+    let has_messages = body_messages(body).is_some()
+    let agent_session_id: Option<str> = if has_messages { adapter.session_id(h, body) } else { .None }
+    let auxiliary = agent_session_id.is_some() && adapter.is_auxiliary_request(h, body) == .Some(true)
+    let parent_key: Option<str> = if agent_session_id.is_some() { adapter.parent_session_id(h, body) } else { .None }
+    let now = wall_ms()
+    let turn_id = std.sync.Shared.with_mutex(state) { mut s =>
+        s.turns.begin(mut s.inflight, mut s.tree, exchange, request_id, agent_session_id, parent_key, InflightUpstream.Claude, now)
+    }
+    let lease: Option<blood_meridian.session.TurnLease> = .None
+    if agent_session_id is .Some(sid) && !auxiliary {
+        let acquired: Result<blood_meridian.session.TurnLease, Reply> = try {
+            .Ok(rt.turns.acquire(mut lock_ctx, "session:$sid", .None) { => std.sync.Shared.with_mutex(state) { s => s.turns.is_aborted(turn_id) } }?)
+        } catch {
+            blood_meridian.session.TurnAcquireTimeout { .. } => .Err(Reply.json(529, blood_meridian.errors.anthropic_error_body("overloaded_error", "Timed out waiting for another process to finish this session turn", "")).set("Retry-After", "${blood_meridian.errors.OVERLOADED_RETRY_AFTER_SECONDS}")),
+            blood_meridian.session.TurnLockError { cancelled, why } => if cancelled { .Err(cancelled_reply(.Anthropic)) } else { .Err(error_reply(500, "api_error", why)) },
+            blood_meridian.session.TurnOwnershipError { .. } => .Err(error_reply(500, "api_error", "session turn ownership was lost")),
+        }
+        match move acquired {
+            .Ok(l) => lease = .Some(l),
+            .Err(r) => {
+                decide(decision, .Reply(r))
+                decision.release()
+                std.sync.Shared.with_mutex(state) { mut s => s.turns.finish(mut s.inflight, mut s.tree, turn_id) }
+                return
+            },
+        }
+    }
+    let logs: Vec<str> = []
+    let prepared = prepare_turn(rt, memo, plugin_transforms, request_id, req, body, auxiliary, mut logs)
+    plog_all(rt.ctx.silent, logs)
+    match move prepared {
+        .Done(r) => decide(decision, .Reply(r)),
+        .Ready(plan) => execute_turn(rt, state, lifecycle, memo, handle, lock_ctx, move plan, exchange, turn_id, mut lease, decision),
+    }
+    decision.release()
+    if move lease is .Some(l) {
+        blood_meridian.session.release_turn_lease(mut lock_ctx, move l) ?? ()
+    }
+    std.sync.Shared.with_mutex(state) { mut s => s.turns.finish(mut s.inflight, mut s.tree, turn_id) }
+}
+
+priv fn prepare_target(plan: TurnPlan, lifecycle: std.sync.Shared<std.sync.Mutex<blood_meridian.session.Lifecycle>>, rt: TurnRuntime) -> Result<(Option<blood_meridian.session.TranscriptLocator>, blood_meridian.session.TranscriptLocator, Option<str>), str> needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env
+} {
+    let store_cfg = rt.store.clone()
+    let expected = plan.expected_generation.clone()
+    let r = try {
+        let source: Option<blood_meridian.session.TranscriptLocator> = .None
+        if plan.source is .Some(src) {
+            if !plan.is_independent && plan.mapping_key is .Some(key) {
+                let sid = src.session_id.clone()
+                let (attached, _g) = std.sync.Shared.with_mutex(lifecycle) { mut lc =>
+                    lc.publish_pinned_transcript(src, true) {
+                        let st = blood_meridian.session.JsonStore.open(store_cfg.clone())
+                        st.attach_shared_transcript_locator(key, sid, src, expected)?
+                    }?
+                }
+                if attached.is_none() {
+                    return .Err("Session mapping changed before managed fork preparation; retry the turn")
+                }
+                expected = attached
+            }
+            source = .Some(std.sync.Shared.with_mutex(lifecycle) { mut lc => lc.register_live_transcript(src)? })
+        }
+        let target = std.sync.Shared.with_mutex(lifecycle) { mut lc => lc.prepare_fork(plan.target, true)? }
+        .Ok((source, target, expected))
+    } catch {
+        blood_meridian.session.LifecycleError { why, .. } => .Err(why.clone()),
+        blood_meridian.session.StoreError { why } => .Err(why.clone()),
+        blood_meridian.session.StoreLockTimeout { .. } => .Err("session store lock timed out"),
+        blood_meridian.session.StoreInputError { .. } => .Err("session store refused the mapping"),
+        blood_meridian.session.SlotExhausted { .. } => .Err("session store slot exhausted"),
+    }
+    r
+}
+
+priv fn abandon_target(lifecycle: std.sync.Shared<std.sync.Mutex<blood_meridian.session.Lifecycle>>, target: blood_meridian.session.TranscriptLocator) needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env
+} {
+    let _ = try {
+        std.sync.Shared.with_mutex(lifecycle) { mut lc => lc.abandon_fork(target)? }
+        true
+    } catch {
+        blood_meridian.session.LifecycleError { .. } => false,
+    }
+}
+
+/// The error answer for a failed turn (server.ts:10796).
+pub fn failure_reply(err: str, model: str, aborted: bool, now_ms: i64) -> (blood_meridian.errors.ClassifiedError, Option<u64>) {
+    let c: blood_meridian.errors.ClassifiedError = if aborted {
+        blood_meridian.errors.ClassifiedError { status: 499, r#type: "request_cancelled", message: "The request was cancelled" }
+    } else {
+        blood_meridian.errors.classify_error(err, .Some(model.clone()))
+    }
+    // TODO(P6): `observedResetAtMs` from the profile's usage windows.
+    let ra = blood_meridian.errors.retry_after_seconds(blood_meridian.errors.RetryAfterInput { status: c.status, error_message: .Some(err.clone()), now_ms })
+    (c, ra)
+}
+
+priv fn execute_turn(rt: TurnRuntime, state: std.sync.Shared<std.sync.Mutex<State>>, lifecycle: std.sync.Shared<std.sync.Mutex<blood_meridian.session.Lifecycle>>, memo: std.sync.Shared<std.sync.Mutex<ProcessMemo>>, handle: http.ServerHandle, lock_ctx: blood_meridian.session.LockContext, move plan: TurnPlan, exchange: u64, turn_id: u64, mut lease: Option<blood_meridian.session.TurnLease>, decision: std.sync.Sink<TurnDecision>) needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.tasks.Tasks
+} {
+    execute_turn_inner(rt, state, lifecycle, memo, handle, lock_ctx, move plan, exchange, turn_id, mut lease, decision)
+    unpin_turn(memo, turn_id)
+    sweep_session_gc(rt, lifecycle, memo)
+}
+
+priv fn execute_turn_inner(rt: TurnRuntime, state: std.sync.Shared<std.sync.Mutex<State>>, lifecycle: std.sync.Shared<std.sync.Mutex<blood_meridian.session.Lifecycle>>, memo: std.sync.Shared<std.sync.Mutex<ProcessMemo>>, handle: http.ServerHandle, lock_ctx: blood_meridian.session.LockContext, move plan: TurnPlan, exchange: u64, turn_id: u64, mut lease: Option<blood_meridian.session.TurnLease>, decision: std.sync.Sink<TurnDecision>) needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.tasks.Tasks
+} {
+    let prepared = prepare_target(plan, lifecycle, rt)
+    let (source, target, expected) = match prepared {
+        .Ok(t) => t,
+        .Err(e) => {
+            let (c, ra) = failure_reply(e, plan.model, false, wall_ms())
+            let r = Reply.json(c.status, blood_meridian.errors.classified_error_body(c, ra))
+            for hd in blood_meridian.errors.retry_after_headers(ra) {
+                r = r.set(hd.0, hd.1)
+            }
+            decide(decision, .Reply(r))
+            return
+        },
+    }
+    if source is .Some(src) {
+        pin_turn(memo, turn_id, src.clone())
+    }
+    pin_turn(memo, turn_id, target.clone())
+    let plan = TurnPlan { source, target: target.clone(), expected_generation: expected, ..plan }
+    let out = TurnOutput {}
+    if plan.stream {
+        std.sync.Shared.with_mutex(state) { mut s => s.streams.insert(exchange, StreamBuf {}) }
+        out.flight = .Some(exchange)
+        decide(decision, .Stream { flight: exchange, headers: [("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache")] })
+    }
+    let switches = blood_meridian.transport.ProcessSwitches.from_config(rt.flags, rt.env, rt.is_root)
+    let host = lock_ctx.host.clone()
+    let retries: u64 = 0
+    let base_delay: u64 = std.num.parse_u64(rt.env.alias("RATE_LIMIT_BASE_DELAY_MS") ?? "") ?? 1000
+    let prompt = plan.prompt.clone()
+    let resume_fallback_done = false
+    let final_error: Option<str> = .None
+    let stderr_all: Vec<str> = []
+    let first = true
+    loop {
+        if !first {
+            // A retry writes a fresh transcript of its own
+            // (`rotateManagedCreationTarget`).
+            abandon_target(lifecycle, plan.target)
+            let next = blood_meridian.session.TranscriptLocator { session_id: blood_meridian.session.SessionEnv.uuid(), config_dir: plan.config_dir.clone(), project_dir: .Some(plan.working_directory.clone()) }
+            let fresh = try {
+                std.sync.Shared.with_mutex(lifecycle) { mut lc => lc.prepare_fork(next, true)? }
+            } catch {
+                blood_meridian.session.LifecycleError { .. } => next.clone(),
+            }
+            pin_turn(memo, turn_id, fresh.clone())
+            let ctx2 = blood_meridian.transport.QueryContext { fork_session_id: .Some(fresh.session_id.clone()), ..plan.ctx }
+            plan = TurnPlan { target: fresh, ctx: ctx2, ..plan }
+            let keep_flight = out.flight
+            out = TurnOutput { flight: keep_flight }
+        }
+        first = false
+        out.sdk_uuids = []
+        if plan.is_resume && plan.cached is .Some(c) && plan.verdict is .Some(v) {
+            out.sdk_uuids = blood_meridian.session.inherit_sdk_uuids(c, v, blood_meridian.session.lineage_messages(plan.lineage_messages))
+        }
+        while out.sdk_uuids.len() < plan.reply_position {
+            out.sdk_uuids.push(.None)
+        }
+        let opts = blood_meridian.transport.build_query_options(plan.ctx, switches) catch {
+            blood_meridian.transport.ThinkingIncompatible { message } => {
+                final_error = .Some(message.clone())
+                break
+            },
+        }
+        let locators: Vec<blood_meridian.session.TranscriptLocator> = []
+        if plan.source is .Some(s) {
+            locators.push(s.clone())
+        }
+        locators.push(plan.target.clone())
+        let end = run_attempt(plan, opts, prompt.clone(), locators, exchange, turn_id, rt, state, lifecycle, memo, handle, host, mut lease, mut out)
+        for s in end.stderr {
+            stderr_all.push(s.clone())
+        }
+        let .Some(err) = end.error else {
+            final_error = .None
+            break
+        }
+        if out.yielded_content {
+            final_error = .Some(err)
+            break
+        }
+        if plan.is_resume && !resume_fallback_done && (err.contains("No conversation found") || err.contains("--resume")) {
+            // TODO(P4): `classifyResumeRefusal` retries for a busy session.
+            resume_fallback_done = true
+            evict_turn_mapping(plan, rt)
+            let ctx2 = blood_meridian.transport.QueryContext { resume_session_id: .None, ..plan.ctx }
+            plan = TurnPlan { is_resume: false, resume_session_id: .None, source: .None, ctx: ctx2, ..plan }
+            prompt = plan.fresh_prompt.clone()
+            continue
+        }
+        if blood_meridian.errors.is_rate_limit_error(err) && retries < 2 {
+            retries += 1
+            let delay = base_delay * (1 << (retries - 1))
+            plog_all(rt.ctx.silent, ["[PROXY] ${plan.request_id} rate-limited on ${plan.model}, retry $retries/2 in ${delay}ms"])
+            std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+            continue
+        }
+        final_error = .Some(err)
+        break
+    }
+    let aborted = std.sync.Shared.with_mutex(state) { s => s.turns.is_aborted(turn_id) }
+    let now = wall_ms()
+    if final_error is .Some(e) {
+        let msg = e.clone()
+        let stderr_text = blood_meridian.adapters.js_trim(std.text.join(stderr_all, "\n"))
+        if !stderr_text.is_empty() && !msg.contains(stderr_text) {
+            msg.push("\nSubprocess stderr: $stderr_text")
+        }
+        abandon_target(lifecycle, plan.target)
+        if plan.is_resume && !plan.is_independent {
+            evict_turn_mapping(plan, rt)
+        }
+        let (c, ra) = failure_reply(msg, plan.model, aborted, now)
+        if plan.stream {
+            let .Some(f) = out.flight else { return }
+            let _ = push_stream_bytes(state, f, blood_meridian.errors.classified_error_sse_frame(c, ra))
+            finish_stream(state, f)
+            handle.wake()
+        } else {
+            let r = Reply.json(c.status, blood_meridian.errors.classified_error_body(c, ra))
+            for hd in blood_meridian.errors.retry_after_headers(ra) {
+                r = r.set(hd.0, hd.1)
+            }
+            decide(decision, .Reply(r))
+        }
+        return
+    }
+    if plan.passthrough {
+        let caps_ids: Vec<str> = []
+        let _ = caps_ids
+    }
+    let checkpoint_turn = false
+    if plan.passthrough {
+        for b in out.blocks {
+            if blood_meridian.adapters.prop_is(b, "type", "tool_use") {
+                checkpoint_turn = true
+            }
+        }
+        if plan.stream && !out.streamed_tool_ids.is_empty() {
+            checkpoint_turn = true
+        }
+    }
+    // Publication: a passthrough tool-call turn without a settled checkpoint
+    // invalidates the mapping instead (TODO(P4): early-stop checkpoints).
+    let publish_error: Option<str> = .None
+    if out.current_session_id.is_some() && !plan.is_independent {
+        if checkpoint_turn {
+            evict_turn_mapping(plan, rt)
+            abandon_target(lifecycle, plan.target)
+        } else {
+            publish_error = publish_turn(plan, out, plan.target, rt, lifecycle)
+        }
+    } else {
+        abandon_target(lifecycle, plan.target)
+    }
+    if plan.stream {
+        let .Some(f) = out.flight else { return }
+        // `sendTerminalDelta`: a turn that streamed client tool calls ends
+        // `tool_use` whatever the SDK's own delta said.
+        if plan.passthrough && !out.streamed_tool_ids.is_empty() && out.message_start_emitted {
+            let usage = out.usage.clone() ?? blood_meridian.adapters.obj([])
+            let output_tokens = blood_meridian.adapters.prop(usage, "output_tokens") ?? std.json.Value.from_f64(0.0)
+            let delta = blood_meridian.adapters.obj([
+                ("type", blood_meridian.adapters.jstr("message_delta")),
+                ("delta", blood_meridian.adapters.obj([("stop_reason", blood_meridian.adapters.jstr("tool_use")), ("stop_sequence", std.json.Value.Null)])),
+                ("usage", blood_meridian.adapters.obj([("output_tokens", output_tokens)])),
+            ])
+            let _ = push_stream_bytes(state, f, "event: message_delta\ndata: ${blood_meridian.adapters.js_stringify(delta)}\n\n")
+        } else if out.pending_delta is .Some(d) {
+            let _ = push_stream_bytes(state, f, d)
+        }
+        let _ = push_stream_bytes(state, f, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        finish_stream(state, f)
+        handle.wake()
+        return
+    }
+    if publish_error is .Some(e) {
+        let (c, ra) = failure_reply(e, plan.model, false, now)
+        decide(decision, .Reply(Reply.json(c.status, blood_meridian.errors.classified_error_body(c, ra))))
+        return
+    }
+    let sid = out.current_session_id.clone() ?? plan.resume_session_id.clone() ?? "session_$now"
+    decide(decision, .Reply(Reply.json(200, message_body(plan, out, now)).set("X-Claude-Session-ID", sid)))
+}
+
+/// `pinActiveSessionGcLocators(...)` for turn `turn_id`.
+pub fn pin_turn(memo: std.sync.Shared<std.sync.Mutex<ProcessMemo>>, turn_id: u64, l: blood_meridian.session.TranscriptLocator) {
+    std.sync.Shared.with_mutex(memo) { mut m => m.gc_pins.push((turn_id, l.clone())) }
+}
+
+/// Releases turn `turn_id`'s pins.
+pub fn unpin_turn(memo: std.sync.Shared<std.sync.Mutex<ProcessMemo>>, turn_id: u64) {
+    std.sync.Shared.with_mutex(memo) { mut m => m.gc_pins.retain { p => p.0 != turn_id } }
+}
+
+/// `sweepSessionGc()`: one GC run over the store's pins and the running
+/// turns', deleting through the fenced child (this binary with
+/// `GC_CHILD_ARG`). A sweep already running absorbs this one.
+pub fn sweep_session_gc(rt: TurnRuntime, lifecycle: std.sync.Shared<std.sync.Mutex<blood_meridian.session.Lifecycle>>, memo: std.sync.Shared<std.sync.Mutex<ProcessMemo>>) needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env
+} {
+    let claimed = std.sync.Shared.with_mutex(memo) { mut m =>
+        if m.gc_running { false } else { m.gc_running = true; true }
+    }
+    if !claimed {
+        return
+    }
+    let pins: Vec<blood_meridian.session.TranscriptLocator> = std.sync.Shared.with_mutex(memo) { m =>
+        let out: Vec<blood_meridian.session.TranscriptLocator> = []
+        for p in m.gc_pins {
+            out.push(p.1.clone())
+        }
+        out
+    }
+    let st = blood_meridian.session.JsonStore.open(rt.store.clone())
+    let snapshot: Option<blood_meridian.session.StoreDocument> = try { .Some(st.snapshot()?) } catch { blood_meridian.session.StoreError { .. } => .None }
+    if snapshot is .Some(doc) {
+        for p in blood_meridian.session.transcript_pins(doc) {
+            pins.push(p.clone())
+        }
+        let exe = std.sys.Process.self_path() ?? "meridian"
+        let result: Option<blood_meridian.session.GcResult> = try {
+            .Some(std.sync.Shared.with_mutex(lifecycle) { mut lc => lc.run_gc(pins, blood_meridian.session.GcDeleter.Child { executable: exe, args: [blood_meridian.GC_CHILD_ARG] })? })
+        } catch {
+            blood_meridian.session.LifecycleError { why, .. } => {
+                plog_all(rt.ctx.silent, ["[PROXY] session GC postponed: $why"])
+                .None
+            },
+        }
+        if result is .Some(r) && r.failed > 0 {
+            plog_all(rt.ctx.silent, ["[PROXY] session GC deferred ${r.failed} failed deletion(s); retry is scheduled"])
+        }
+    }
+    std.sync.Shared.with_mutex(memo) { mut m => m.gc_running = false }
+}

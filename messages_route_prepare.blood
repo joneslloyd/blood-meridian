@@ -1,0 +1,374 @@
+namespace blood_meridian.server
+
+// handleMessages up to the query (server.ts:3683-6100), for the default
+// profile.
+
+/// Prepares one turn. `logs` collects the `[PROXY]` lines to print.
+pub fn prepare_turn(rt: TurnRuntime, memo: std.sync.Shared<std.sync.Mutex<ProcessMemo>>, plugin_transforms: Vec<blood_meridian.adapters.Transform>, request_id: str, req: Incoming, body: std.json.Value, auxiliary: bool, mut logs: Vec<str>) -> Prepared needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock
+} {
+    let h = adapter_headers(req)
+    let adapter = blood_meridian.adapters.detect_adapter(h, rt.adapter_env)
+    let base = adapter.behavior_name()
+    // TODO(P6): `x-meridian-profile` pins and an unknown pin's 404.
+    let .Some(all_messages) = body_messages(body) else {
+        return .Done(error_reply(400, "invalid_request_error", "messages: Field required"))
+    }
+    if all_messages.is_empty() {
+        return .Done(error_reply(400, "invalid_request_error", "messages: Cannot be empty — at least one message is required"))
+    }
+    let lineage_messages: Vec<std.json.Value> = adapter.canonicalize_messages_for_lineage(all_messages) ?? all_messages.clone()
+    let reply_position = lineage_messages.len()
+    let tools_value: std.json.Value = blood_meridian.adapters.prop(body, "tools") ?? std.json.Value.Null
+    let server_tools = blood_meridian.adapters.detect_server_tools(tools_value)
+    if !server_tools.is_empty() {
+        return .Done(error_reply(400, "invalid_request_error", blood_meridian.adapters.server_tool_error_message(server_tools)))
+    }
+    // TODO(P4): `parseOutputFormat(body.output_config, body.tools)` and
+    // structured output.
+    // TODO(P6): pooled and priority routing, sticky routing.
+    let subscription: Option<str> = std.sync.Shared.with_mutex(memo) { m => m.subscription.clone() }
+    let _ = subscription
+    let request_source: Option<str> = match req.header("x-meridian-source") {
+        .Some(s) => if s.is_empty() { .None } else { .Some(blood_meridian.adapters.js_slice16_prefix(s, 64)) },
+        .None => .None,
+    }
+    let declared_mode: Option<str> = opt_or(adapter.agent_mode(h), if base == "polytoken" { Option<str>.None } else { req.header("x-opencode-agent-mode") })
+    let is_subagent = declared_mode == .Some("subagent") || (if request_source is .Some(s) { s.starts_with("subagent-") } else { false })
+    let agent_mode: Option<str> = if is_subagent { .Some("subagent") } else { declared_mode }
+    let requested_model: str = blood_meridian.adapters.str_prop(body, "model") ?? "sonnet"
+    let bench_key = adapter.session_id(h, body)
+    let bench_parent = adapter.bench_parent_session_id(h, body)
+    let now_ms = wall_ms().to_u64()
+    let mapping = std.sync.Shared.with_mutex(memo) { mut m =>
+        blood_meridian.models.map_model_to_claude_model(requested_model, agent_mode, blood_meridian.models.BenchScope { session_key: bench_key, parent_session_key: bench_parent }, rt.model_env, mut m.bench, mut m.warnings, now_ms)
+    }
+    if mapping.warning is .Some(w) {
+        logs.push(w)
+    }
+    let model = mapping.model.as_str()
+    let env_overrides = blood_meridian.transport.JsEnv.new()
+    if blood_meridian.models.explicit_model_pin(requested_model) is .Some(pin) {
+        for p in pin {
+            env_overrides.set_str(p.0, p.1)
+        }
+    }
+    // TODO(P4): `x-meridian-cache-ttl` and the auxiliary 5-minute pin.
+    let extracted_client_cwd = adapter.extract_client_working_directory(body)
+    let adapter_cwd: Option<str> = opt_or(adapter.extract_working_directory(body, rt.adapter_env), extracted_client_cwd.clone())
+    let workdir_override: Option<str> = opt_or(rt.env.raw("MERIDIAN_WORKDIR"), rt.env.raw("CLAUDE_PROXY_WORKDIR"))
+    let (working_directory, claimed, fell_back) = resolve_sdk_working_directory(workdir_override, adapter_cwd, rt.cwd)
+    let _ = fell_back
+    let client_working_directory: str = if extracted_client_cwd is .Some(e) && !e.is_empty() { e.clone() } else { claimed.clone() }
+    let may_differ = adapter.client_environment_may_differ_from_proxy()
+    let prompt_client_cwd: Option<str> = if extracted_client_cwd is .Some(e) && !e.is_empty() { .Some(e.clone()) } else if may_differ { .None } else { .Some(claimed.clone()) }
+    let sdk_has_run = std.sync.Shared.with_mutex(memo) { m => m.sdk_has_run }
+    let parent = blood_meridian.transport.parent_env(blood_meridian.transport.JsEnv.from_pairs(rt.env_pairs), sdk_has_run)
+    let clean = blood_meridian.transport.clean_env(parent)
+    let defaults = blood_meridian.transport.JsEnv.from_pairs(blood_meridian.models.resolve_sdk_model_defaults(rt.model_env))
+    // TODO(P6): the resolved profile's env (CLAUDE_CONFIG_DIR, tokens).
+    let profile_env = blood_meridian.transport.profile_env(defaults, clean, blood_meridian.transport.JsEnv.new())
+    let system_context = blood_meridian.adapters.extract_system_text(blood_meridian.adapters.prop(body, "system"))
+    let failures: Vec<blood_meridian.adapters.HookFailure> = []
+    let tools_list: Option<Vec<std.json.Value>> = if tools_value.is_array() { .Some(blood_meridian.adapters.items_of(tools_value)) } else { .None }
+    let rctx = blood_meridian.adapters.create_request_context(blood_meridian.adapters.RequestParams {
+        adapter: base.clone(),
+        body: body.clone(),
+        headers: h.clone(),
+        model: model.clone(),
+        messages: all_messages.clone(),
+        system_context: .Some(system_context.clone()),
+        tools: tools_list,
+        stream: blood_meridian.adapters.prop_true(body, "stream"),
+        working_directory: working_directory.clone(),
+        env: rt.adapter_env.clone(),
+    })
+    let transforms = blood_meridian.adapters.build_pipeline(blood_meridian.adapters.get_adapter_transforms(base), plugin_transforms)
+    let pipeline = std.sync.Shared.with_mutex(memo) { mut m =>
+        blood_meridian.plugins.run_request_hook_metered(transforms, move rctx, base, mut m.plugin_stats, mut failures)
+    }
+    for f in failures {
+        logs.push(f.log_line())
+    }
+    let execution_messages = pipeline.messages.clone()
+    let execution_changed = false
+    let stream: bool = pipeline.prefers_streaming ?? blood_meridian.adapters.prop_true(body, "stream")
+    let effort = normalize_effort(blood_meridian.adapters.prop(body, "effort"))
+    let thinking: Option<blood_meridian.transport.Thinking> = if blood_meridian.adapters.prop(body, "thinking") is .Some(t) { thinking_of(t) } else { .None }
+    if base != "polytoken" {
+        if req.header("x-opencode-effort") is .Some(e) && !e.is_empty() {
+            effort = normalize_effort(.Some(blood_meridian.adapters.jstr(e)))
+        }
+        if req.header("x-opencode-thinking") is .Some(t) {
+            match blood_meridian.adapters.js_parse(t) {
+                .Some(v) => thinking = thinking_of(v),
+                .None => logs.push("[PROXY] $request_id ignoring malformed x-opencode-thinking header"),
+            }
+        }
+    }
+    let features = blood_meridian.adapters.resolve_request_features(adapter, rt.features, request_source)
+    if effort.is_none() && !(if thinking is .Some(t) { t.kind == .Disabled } else { false }) {
+        if feature_str(features, "defaultEffort") is .Some(d) {
+            effort = normalize_effort(.Some(blood_meridian.adapters.jstr(d)))
+            if effort is .Some(e) {
+                logs.push("[PROXY] $request_id effort=$e applied from per-adapter default")
+            }
+        }
+    }
+    if blood_meridian.adapters.thinking_explicitly_disabled(adapter, rt.features) {
+        thinking = .Some(blood_meridian.transport.Thinking { kind: .Disabled })
+        effort = .None
+        logs.push("[PROXY] $request_id thinking disabled (per-adapter setting)")
+    } else if thinking.is_none() {
+        let t = feature_str(features, "thinking") ?? ""
+        if t == "adaptive" {
+            thinking = .Some(blood_meridian.transport.Thinking { kind: .Adaptive })
+        } else if t == "enabled" {
+            thinking = .Some(blood_meridian.transport.Thinking { kind: .Enabled })
+        }
+    }
+    let thinking_passthrough = feature_bool(features, "thinkingPassthrough") ?? false
+    thinking = blood_meridian.transport.passthrough_thinking(thinking, thinking_passthrough)
+    let qctx_probe = blood_meridian.transport.QueryContext { model: model.clone(), working_directory: working_directory.clone(), claude_executable: rt.claude_executable.clone(), clean_env: profile_env.clone(), env_overrides: env_overrides.clone() }
+    let resolved_thinking_model: Option<str> = if model == "opus" || model == "opus[1m]" || model == "sonnet" || model == "sonnet[1m]" || model == "haiku" { .Some(blood_meridian.transport.resolved_model(qctx_probe)) } else { .None }
+    if blood_meridian.transport.thinking_compatibility_error(resolved_thinking_model, thinking) is .Some(msg) {
+        return .Done(error_reply(400, "invalid_request_error", msg))
+    }
+    let config_dir = transcript_config_dir(profile_env, rt.home)
+
+    // Session identity and lineage.
+    let agent_session_id = adapter.session_id(h, body)
+    let profile_session_id = agent_session_id.clone()
+    let profile_scoped_cwd: Option<str> = .Some(client_working_directory.clone())
+    let last = all_messages[all_messages.len() - 1].clone()
+    let last_is_tool_result = false
+    if blood_meridian.adapters.prop(last, "content") is .Some(c) && c.is_array() {
+        for b in blood_meridian.adapters.items_of(c) {
+            if blood_meridian.adapters.prop_is(b, "type", "tool_result") {
+                last_is_tool_result = true
+            }
+        }
+    }
+    let owns_tool_loop = base == "claude-code" || (req.header("user-agent") ?? "").starts_with("claude-cli/")
+    let client_driven_loop = !owns_tool_loop && agent_session_id.is_none() && last_is_tool_result
+    let fingerprint = blood_meridian.adapters.conversation_fingerprint(lineage_messages, profile_scoped_cwd)
+    let durable_key: Option<str> = if profile_session_id is .Some(k) { .Some(k.clone()) } else if fingerprint.is_empty() { .None } else { .Some(fingerprint.clone()) }
+    let cause = independent_request_cause(agent_session_id.is_some(), if request_source is .Some(s) { s.starts_with("fork-") } else { false }, is_subagent, client_driven_loop, durable_key.is_some(), auxiliary)
+    if cause == .Some("headerless-tool-result") {
+        // TODO(P4): warnHeaderlessToolLoopOnce, once per process.
+    }
+    let passthrough = if base == "polytoken" { true } else { adapter.instance_passthrough ?? pipeline.passthrough ?? blood_meridian.adapters.resolve_passthrough(rt.adapter_env, false) }
+    let compaction_survival = rt.env.raw("MERIDIAN_COMPACTION_SURVIVAL") == .Some("1")
+    let lineage = diverged_lineage("independent-request")
+    let expected_generation: Option<str> = .None
+    if cause.is_none() {
+        let (l, _k, g) = lookup_lineage(rt.store, profile_session_id, lineage_messages, profile_scoped_cwd, compaction_survival)
+        lineage = l
+        expected_generation = g
+    } else if durable_key is .Some(k) {
+        let (_l, _k2, g) = lookup_lineage(rt.store, .Some(k.clone()), [], .None, false)
+        expected_generation = g
+    }
+    if lineage.kind == "undo" && base == "opencode" && agent_session_id.is_none() {
+        lineage = diverged_lineage("missing-session-header")
+    }
+    let is_resume = lineage.kind == "continuation" || lineage.kind == "compaction"
+    // TODO(P4): undo forks (`resumeSessionAt`); an undo replays fresh here.
+    if lineage.kind == "undo" {
+        lineage = diverged_lineage("undo-gap")
+    }
+    let cached: Option<blood_meridian.session.SessionState> = lineage.session.clone()
+    let resume_session_id: Option<str> = if is_resume { if cached is .Some(s) { .Some(s.claude_session_id.clone()) } else { .None } } else { .None }
+    let resume_context_hash: Option<str> = .None
+    if cached is .Some(s) && is_resume && s.lineage_hash.is_empty() {
+        is_resume = false
+        resume_session_id = .None
+        logs.push("[PROXY] $request_id session.execution_replay reason=unproved_sdk_prefix")
+    }
+
+    let lineage_type: str = if lineage.kind == "diverged" && cached.is_none() { "new" } else { lineage.kind.clone() }
+    let divergence = format_divergence(lineage, cause)
+    let line = "$request_id adapter=${adapter.name}"
+    if request_source is .Some(s) {
+        line.push(" source=$s")
+    }
+    line.push(" model=$model stream=$stream tools=${if tools_value.is_array() { tools_value.len() } else { 0 }} lineage=$lineage_type session=")
+    line.push(if resume_session_id is .Some(r) { r[0..std.num.min(8u64, r.len())].clone() } else { "new" })
+    if divergence is .Some(d) {
+        line.push(" diverged=$d")
+    }
+    if agent_mode is .Some(a) {
+        line.push(" agent=$a")
+    }
+    let (active, limit, queued) = (0u64, 0u64, 0u64)
+    let _ = (active, limit, queued)
+    logs.push("[PROXY] $line msgCount=${all_messages.len()} msgs=${message_summary(all_messages)}")
+
+    // The prompt.
+    let opts = SanitizeOptions { strip_system_reminder: pipeline.leaks_cwd_via_system_reminder, strip_thinking: rt.env.alias("STRIP_THINKING") == .Some("1") }
+    let messages_to_convert: Vec<std.json.Value> = execution_messages.clone()
+    if is_resume {
+        if lineage.resume_from is .Some(from) && from < all_messages.len() {
+            if lineage.resume_content_from is .Some(cf) && blood_meridian.adapters.prop(all_messages[from], "content") is .Some(bc) && bc.is_array() {
+                let items = blood_meridian.adapters.items_of(bc)
+                let tail: Vec<std.json.Value> = []
+                for i in cf..items.len() {
+                    tail.push(items[i].clone())
+                }
+                messages_to_convert = [blood_meridian.adapters.with_prop(all_messages[from], "content", blood_meridian.adapters.jlist(move tail))]
+                for i in from + 1..all_messages.len() {
+                    messages_to_convert.push(all_messages[i].clone())
+                }
+            } else {
+                messages_to_convert = []
+                for i in from..all_messages.len() {
+                    messages_to_convert.push(all_messages[i].clone())
+                }
+            }
+        } else {
+            messages_to_convert = last_user_messages(all_messages)
+        }
+    }
+    let request_tools: Vec<std.json.Value> = if tools_value.is_array() { blood_meridian.adapters.items_of(tools_value) } else { [] }
+    request_tools = effective_client_tools(request_tools, all_messages)
+    let advisor_model = blood_meridian.adapters.extract_advisor_model(blood_meridian.adapters.jlist(request_tools.clone()))
+    if advisor_model.is_some() {
+        request_tools = blood_meridian.adapters.strip_advisor_tools(request_tools)
+    }
+    let mcp_name = adapter.passthrough_mcp_name()
+    let client_tool_prefix = "mcp__${mcp_name}__"
+    let render: Option<str> = if passthrough { .Some(client_tool_prefix.clone()) } else { .None }
+    let prompt = build_prompt(messages_to_convert, is_resume, execution_messages, opts, render)
+    let fresh_prompt = build_prompt(execution_messages, false, execution_messages, opts, render)
+
+    // Setting sources, tools and hooks.
+    let claude_md = feature_str(features, "claudeMd") ?? ""
+    let setting_sources: Vec<str> = if rt.env.alias("LOAD_CONTEXT") is .Some(v) && (v == "1" || v == "true") || claude_md == "full" {
+        ["user", "project"]
+    } else if claude_md == "project" {
+        ["project"]
+    } else {
+        pipeline.setting_sources.clone() ?? []
+    }
+    let passthrough_mcp: Option<blood_meridian.transport.PassthroughMcp> = .None
+    if passthrough && !request_tools.is_empty() {
+        let names: Vec<str> = []
+        for t in request_tools {
+            if blood_meridian.adapters.str_prop(t, "name") is .Some(n) {
+                names.push("$client_tool_prefix$n")
+            }
+        }
+        // TODO(P4): automatic tool deferral (`resolveAutoDeferDecision`).
+        passthrough_mcp = .Some(blood_meridian.transport.PassthroughMcp { server_name: mcp_name.clone(), tool_names: names })
+    }
+    let hooks: Option<Vec<blood_meridian.transport.HookEvent>> = .Some([])
+    if passthrough {
+        hooks = .Some([blood_meridian.transport.HookEvent { event: "PreToolUse", matchers: [blood_meridian.transport.HookMatcher { matcher: .Some(""), hooks: [blood_meridian.transport.HookRef.Client(HOOK_PASSTHROUGH_PRE_TOOL)] }] }])
+    } else if pipeline.sdk_hooks is .Some(_) {
+        hooks = .Some([blood_meridian.transport.HookEvent { event: "PreToolUse", matchers: [blood_meridian.transport.HookMatcher { matcher: .Some("Task"), hooks: [blood_meridian.transport.HookRef.Client(HOOK_TASK_REWRITE)] }] }])
+    }
+    // TODO(P4): the file-change `PostToolUse` hook (`createFileChangeHook`).
+    let tool_choice = blood_meridian.adapters.prop(body, "tool_choice")
+    let force_single = if tool_choice is .Some(tc) { blood_meridian.adapters.prop_is(tc, "type", "tool") || blood_meridian.adapters.prop_true(tc, "disable_parallel_tool_use") } else { false }
+
+    // The managed target: a fresh session, or a fork of the resumed one.
+    let target = blood_meridian.session.TranscriptLocator { session_id: blood_meridian.session.SessionEnv.uuid(), config_dir: config_dir.clone(), project_dir: .Some(working_directory.clone()) }
+    let source: Option<blood_meridian.session.TranscriptLocator> = .None
+    if resume_session_id is .Some(rid) {
+        source = .Some(if lineage.transcript is .Some(t) && t.session_id == rid { t.clone() } else { blood_meridian.session.TranscriptLocator { session_id: rid.clone(), config_dir: config_dir.clone(), project_dir: .Some(working_directory.clone()) } })
+    }
+    let max_out: Option<f64> = .None
+    if rt.env.alias("ENFORCE_MAX_TOKENS") is .Some(v) && (v == "1" || v == "true") {
+        if blood_meridian.adapters.prop(body, "max_tokens") is .Some(mt) && mt.as_f64() is .Some(n) && n > 0.0 {
+            max_out = .Some(n.floor())
+        }
+    }
+    let additional: Vec<str> = []
+    if feature_str(features, "additionalDirectories") is .Some(d) {
+        for part in d.split(",") {
+            let t = blood_meridian.adapters.js_trim(part)
+            if !t.is_empty() {
+                additional.push(t)
+            }
+        }
+    }
+    let qctx = blood_meridian.transport.QueryContext {
+        model: model.clone(),
+        working_directory: working_directory.clone(),
+        client_working_directory: prompt_client_cwd,
+        client_environment_may_differ_from_proxy: may_differ,
+        system_context: pipeline.system_context.clone() ?? system_context,
+        claude_executable: rt.claude_executable.clone(),
+        passthrough,
+        stream,
+        sdk_agents: pipeline.sdk_agents.to_json(),
+        passthrough_mcp,
+        clean_env: profile_env,
+        env_overrides,
+        has_deferred_tools: false,
+        early_stop: .Some(passthrough && rt.env.alias("PASSTHROUGH_EARLY_STOP") != .Some("0")),
+        has_forwarded_tool_use: true,
+        resume_session_id: resume_session_id.clone(),
+        fork_session_id: .Some(target.session_id.clone()),
+        sdk_hooks: hooks,
+        blocked_tools: pipeline.blocked_tools.clone(),
+        incompatible_tools: pipeline.incompatible_tools.clone(),
+        mcp_server_name: adapter.mcp_server_name(),
+        allowed_mcp_tools: pipeline.allowed_mcp_tools.clone(),
+        effort,
+        thinking,
+        setting_sources: .Some(setting_sources),
+        code_system_prompt: feature_bool(features, "codeSystemPrompt"),
+        client_system_prompt: if feature_bool(features, "clientSystemPrompt") == .Some(false) { .Some(false) } else { .None },
+        memory: feature_bool(features, "memory"),
+        dreaming: feature_bool(features, "dreaming"),
+        shared_memory: feature_bool(features, "sharedMemory") ?? false,
+        web_fetch_preflight: feature_bool(features, "webFetchPreflight"),
+        claude_ai_connectors: feature_bool(features, "claudeAiConnectors"),
+        max_budget_usd: feature_num(features, "maxBudgetUsd"),
+        max_output_tokens: max_out,
+        fallback_model: feature_str(features, "fallbackModel"),
+        sdk_debug: feature_bool(features, "sdkDebug") ?? false,
+        additional_directories: additional,
+        advisor_model,
+    }
+    .Ready(TurnPlan {
+        request_id: request_id.clone(),
+        adapter,
+        body: body.clone(),
+        stream,
+        passthrough,
+        model,
+        request_model: requested_model,
+        ctx: qctx,
+        prompt,
+        fresh_prompt,
+        lineage_messages,
+        reply_position,
+        mapping_key: durable_key,
+        profile_session_id,
+        profile_scoped_cwd,
+        expected_generation,
+        is_independent: cause.is_some(),
+        is_resume,
+        resume_session_id,
+        cached,
+        verdict: lineage.verdict.clone(),
+        config_dir,
+        working_directory,
+        source,
+        target,
+        client_tool_prefix,
+        supports_thinking: pipeline.supports_thinking,
+        thinking_passthrough,
+        hides_internal_tools: pipeline.hides_internal_tools ?? false,
+        request_tools,
+        resume_context_hash,
+        execution_changed,
+        force_single_tool_use: force_single,
+    })
+}
+
+/// Hook ids the turn's `ControlHandler` answers.
+pub const HOOK_PASSTHROUGH_PRE_TOOL: u64 = 0
+pub const HOOK_TASK_REWRITE: u64 = 1

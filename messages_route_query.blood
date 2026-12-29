@@ -1,0 +1,552 @@
+namespace blood_meridian.server
+
+// Running a prepared turn: `runSdkQueryAttempt` / `runGatedSdkQuery`
+// (server.ts:1551-1701), the non-streaming collector (server.ts:6296-7600)
+// and the streaming translator (server.ts:7600-10790), then publication of
+// the session mapping.
+
+/// What the turn's hooks and the passthrough MCP server record.
+pub struct TurnCaptures {
+    /// Client tool calls the `PreToolUse` hook captured and blocked.
+    pub tool_uses: Vec<(str, str, std.json.Value)> = []
+    pub signatures: Vec<str> = []
+    pub dropped: Vec<str> = []
+}
+
+/// `PASSTHROUGH_DENY_REASON` (passthroughTools.ts).
+pub const PASSTHROUGH_DENY_REASON: str = "This tool call has been forwarded to the client for execution. Its result will arrive in the next turn. Do not call additional tools and do not generate further text — end your turn now."
+
+/// The turn's answers to the CLI's control requests.
+pub layer TurnControl(caps: std.sync.Shared<std.sync.Mutex<TurnCaptures>>, prefix: str, tools: Vec<std.json.Value>, task_agents: Vec<str>): blood_meridian.transport.ControlHandler {
+    fn hook_callback(call: blood_meridian.transport.HookCall) -> Result<Option<std.json.Value>, str> {
+        let id: u64 = match call.binding.hook {
+            .Client(n) => n,
+            _ => return .Ok(.None),
+        }
+        let input = call.input
+        if id == HOOK_TASK_REWRITE {
+            let tool_input = blood_meridian.adapters.prop(input, "tool_input") ?? std.json.Value.Null
+            let rewritten = blood_meridian.adapters.SdkHooks { task_agent_names: task_agents.clone() }.rewrite_task_input(tool_input)
+            return .Ok(.Some(blood_meridian.adapters.obj([("hookSpecificOutput", blood_meridian.adapters.obj([("hookEventName", blood_meridian.adapters.jstr("PreToolUse")), ("updatedInput", rewritten)]))])))
+        }
+        let tool_name = blood_meridian.adapters.str_prop(input, "tool_name") ?? ""
+        if tool_name == "ToolSearch" || tool_name == "StructuredOutput" {
+            return .Ok(.Some(blood_meridian.adapters.obj([])))
+        }
+        let name = resolve_client_tool_name(tool_name, prefix)
+        let tool_input = blood_meridian.adapters.prop(input, "tool_input") ?? std.json.Value.Null
+        let use_id = blood_meridian.adapters.str_prop(input, "tool_use_id") ?? ""
+        let signature = "$name:${blood_meridian.adapters.js_stringify(tool_input)}"
+        let duplicate = std.sync.Shared.with_mutex(caps) { mut c =>
+            if c.signatures.contains(signature) {
+                c.dropped.push(use_id.clone())
+                true
+            } else {
+                c.signatures.push(signature.clone())
+                c.tool_uses.push((use_id.clone(), name.clone(), tool_input.clone()))
+                false
+            }
+        }
+        let reason: str = if duplicate {
+            "This tool call has already been handled by the client-facing turn — do not repeat it. Do not call additional tools and do not generate further text — end your turn now."
+        } else {
+            PASSTHROUGH_DENY_REASON
+        }
+        .Ok(.Some(blood_meridian.adapters.obj([("decision", blood_meridian.adapters.jstr("block")), ("reason", blood_meridian.adapters.jstr(reason))])))
+    }
+
+    fn is_forwarded_tool_use(tool_use_id: str) -> bool {
+        std.sync.Shared.with_mutex(caps) { c =>
+            let hit = false
+            for t in c.tool_uses {
+                if t.0 == tool_use_id {
+                    hit = true
+                }
+            }
+            hit
+        }
+    }
+
+    fn mcp_request(server: str, message: std.json.Value) -> Result<std.json.Value, str> {
+        mcp_answer(server, message, tools)
+    }
+
+    fn mcp_notification(_server: str, _message: std.json.Value) {}
+}
+
+/// The in-process MCP server's answer to one JSON-RPC request: the
+/// passthrough server lists the client's tools; calls never run here (the
+/// `PreToolUse` hook blocks them first).
+/// TODO(P4): Meridian's internal-mode file tools (src/mcpTools.ts) and
+/// deferred tool search.
+pub fn mcp_answer(server: str, message: std.json.Value, tools: Vec<std.json.Value>) -> Result<std.json.Value, str> {
+    let id = blood_meridian.adapters.prop(message, "id") ?? std.json.Value.Null
+    let method = blood_meridian.adapters.str_prop(message, "method") ?? ""
+    let result: std.json.Value = if method == "initialize" {
+        blood_meridian.adapters.obj([
+            ("protocolVersion", blood_meridian.adapters.prop(blood_meridian.adapters.prop(message, "params") ?? std.json.Value.Null, "protocolVersion") ?? blood_meridian.adapters.jstr("2025-06-18")),
+            ("capabilities", blood_meridian.adapters.obj([("tools", blood_meridian.adapters.obj([]))])),
+            ("serverInfo", blood_meridian.adapters.obj([("name", blood_meridian.adapters.jstr(server)), ("version", blood_meridian.adapters.jstr("1.0.0"))])),
+        ])
+    } else if method == "tools/list" {
+        let list: Vec<std.json.Value> = []
+        for t in tools {
+            let entries: Vec<(str, std.json.Value)> = [("name", blood_meridian.adapters.prop(t, "name") ?? std.json.Value.Null)]
+            if blood_meridian.adapters.prop(t, "description") is .Some(d) {
+                entries.push(("description", d))
+            }
+            entries.push(("inputSchema", blood_meridian.adapters.prop(t, "input_schema") ?? blood_meridian.adapters.obj([("type", blood_meridian.adapters.jstr("object"))])))
+            list.push(blood_meridian.adapters.obj(entries))
+        }
+        blood_meridian.adapters.obj([("tools", blood_meridian.adapters.jlist(move list))])
+    } else if method == "tools/call" {
+        blood_meridian.adapters.obj([("content", blood_meridian.adapters.jlist([blood_meridian.adapters.obj([("type", blood_meridian.adapters.jstr("text")), ("text", blood_meridian.adapters.jstr(PASSTHROUGH_DENY_REASON))])])), ("isError", std.json.Value.Bool { value: true })])
+    } else {
+        return .Ok(blood_meridian.adapters.obj([("jsonrpc", blood_meridian.adapters.jstr("2.0")), ("id", id), ("error", blood_meridian.adapters.obj([("code", std.json.Value.from_f64(-32601.0)), ("message", blood_meridian.adapters.jstr("Method not found"))]))]))
+    }
+    .Ok(blood_meridian.adapters.obj([("jsonrpc", blood_meridian.adapters.jstr("2.0")), ("id", id), ("result", result)]))
+}
+
+/// Wakes the reactor when a stream has output.
+pub layer ReactorWake(handle: http.ServerHandle): blood_meridian.transport.TransportWake {
+    fn wake() {
+        handle.wake()
+    }
+}
+
+/// The SDK process gate for one spawn (P1c): the wrapper, the writer lease's
+/// executor, and the gate script.
+pub layer TurnGate(gate: blood_meridian.session.SdkGate, host: blood_meridian.session.HostIdentity, lifecycle: std.sync.Shared<std.sync.Mutex<blood_meridian.session.Lifecycle>>, lease: Option<blood_meridian.session.ActiveTranscriptLease>): blood_meridian.transport.SpawnGate needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env
+} {
+    fn wrapper() -> Option<Vec<str>> {
+        .Some(gate.wrapper_argv())
+    }
+
+    fn armed(pid: u32) -> Result<(), str> {
+        let .Some(executor) = blood_meridian.session.capture_gate_executor(host, pid.to_u64()) else {
+            return .Err("cannot capture SDK writer process incarnation")
+        }
+        let .Some(l) = lease else { return .Ok(()) }
+        let attached = try {
+            std.sync.Shared.with_mutex(lifecycle) { mut lc => lc.attach_active_transcript_executor(l, executor, true)? }
+            .Ok(())
+        } catch {
+            blood_meridian.session.LifecycleError { why, .. } => .Err(why.clone()),
+        }
+        attached
+    }
+
+    fn publish(spec: blood_meridian.transport.SpawnSpec) -> Result<(), str> {
+        let pairs: Vec<(str, str)> = []
+        for i in 0..spec.env.names.len() {
+            if spec.env.values[i] is .Some(v) {
+                pairs.push((spec.env.names[i].clone(), v.clone()))
+            }
+        }
+        let script = blood_meridian.session.posix_gate_script(spec.command, spec.args, pairs, spec.cwd)
+        let pid = std.sys.Process.pid()
+        gate.publish(script, pid.to_u64()) catch {
+            std.sys.IoError { path, kind } => return .Err("gate publication failed: $path: $kind"),
+        }
+        .Ok(())
+    }
+}
+
+/// The non-streaming response and the session facts both modes gather.
+pub struct TurnOutput {
+    pub blocks: Vec<std.json.Value> = []
+    pub usage: Option<std.json.Value> = .None
+    pub stop_reason: Option<str> = .None
+    pub current_session_id: Option<str> = .None
+    pub sdk_uuids: Vec<Option<str>> = []
+    pub client_assistant_uuid: Option<str> = .None
+    pub saw_result: bool = false
+    pub saw_result_error: bool = false
+    pub assistant_messages: u64 = 0
+    pub passthrough_turn_message_id: Option<str> = .None
+    pub yielded_content: bool = false
+    /// Streaming: the flight, the SDK-to-client block indices, the held
+    /// `message_delta`, and the tool calls the client has seen.
+    pub flight: Option<u64> = .None
+    pub message_start_emitted: bool = false
+    pub skip_indices: Vec<u64> = []
+    pub index_map: Vec<(u64, u64)> = []
+    pub next_index: u64 = 0
+    pub pending_delta: Option<str> = .None
+    pub streamed_tool_ids: Vec<str> = []
+    pub stop_stream: bool = false
+    pub client_gone: bool = false
+}
+
+/// `{ ...a, ...b }` over two usage objects.
+pub fn merge_usage(a: Option<std.json.Value>, b: std.json.Value) -> std.json.Value {
+    match a {
+        .Some(x) => blood_meridian.adapters.js_spread(x, b),
+        .None => blood_meridian.adapters.js_spread(blood_meridian.adapters.obj([]), b),
+    }
+}
+
+priv fn sse_frame(event: str, data: std.json.Value) -> str {
+    "event: $event\ndata: ${blood_meridian.adapters.js_stringify(data)}\n\n"
+}
+
+priv fn emit(state: std.sync.Shared<std.sync.Mutex<State>>, mut out: TurnOutput, frame: str) {
+    let .Some(f) = out.flight else { return }
+    if !push_stream_bytes(state, f, frame) {
+        out.client_gone = true
+    }
+}
+
+priv fn index_of(out: TurnOutput, sdk: u64) -> Option<u64> {
+    for p in out.index_map {
+        if p.0 == sdk {
+            return .Some(p.1)
+        }
+    }
+    .None
+}
+
+/// One SDK message, as both modes observe it.
+pub fn observe_message(plan: TurnPlan, state: std.sync.Shared<std.sync.Mutex<State>>, mut out: TurnOutput, m: blood_meridian.transport.SdkMessage) {
+    if m.session_id is .Some(sid) && !sid.is_empty() {
+        out.current_session_id = .Some(plan.target.session_id.clone())
+        let _ = sid
+    }
+    match m.kind {
+        .Assistant => observe_assistant(plan, mut out, m),
+        .Result => {
+            out.saw_result = true
+            if blood_meridian.adapters.prop_true(m.raw, "is_error") {
+                out.saw_result_error = true
+            }
+            if blood_meridian.adapters.prop(m.raw, "usage") is .Some(u) {
+                out.usage = .Some(merge_usage(out.usage, u))
+            }
+        },
+        .StreamEvent => {
+            if out.flight.is_some() {
+                observe_stream_event(plan, state, mut out, m)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn observe_assistant(plan: TurnPlan, mut out: TurnOutput, m: blood_meridian.transport.SdkMessage) {
+    if !blood_meridian.adapters.prop(m.raw, "error").is_none() {
+        return
+    }
+    out.yielded_content = true
+    let .Some(msg) = m.inner_message() else { return }
+    out.assistant_messages += 1
+    let has_visible_tool_use = false
+    for b in out.blocks {
+        if blood_meridian.adapters.prop_is(b, "type", "tool_use") {
+            has_visible_tool_use = true
+        }
+    }
+    has_visible_tool_use = plan.passthrough && has_visible_tool_use
+    let message_id = blood_meridian.adapters.str_prop(msg, "id")
+    let same = if message_id is .Some(id) && !id.is_empty() { out.passthrough_turn_message_id == .Some(id.clone()) } else { false }
+    let turn2 = has_visible_tool_use && !same
+    if !has_visible_tool_use || same {
+        if m.uuid is .Some(u) {
+            out.sdk_uuids = blood_meridian.session.with_client_assistant_uuid(out.sdk_uuids, plan.reply_position, .Some(u.clone()))
+            out.client_assistant_uuid = .Some(u.clone())
+        }
+    }
+    if !turn2 && out.flight.is_none() {
+        if blood_meridian.adapters.prop(msg, "content") is .Some(c) {
+            for b in blood_meridian.adapters.items_of(c) {
+                let t = blood_meridian.adapters.str_prop(b, "type") ?? ""
+                if t == "tool_use" && blood_meridian.adapters.str_prop(b, "name") == .Some("ToolSearch") {
+                    continue
+                }
+                if plan.hides_internal_tools && (t == "tool_use" || ((t == "thinking" || t == "redacted_thinking") && !plan.thinking_passthrough)) {
+                    continue
+                }
+                if plan.passthrough && !plan.supports_thinking && !plan.thinking_passthrough && (t == "thinking" || t == "redacted_thinking") {
+                    continue
+                }
+                let block = b.clone()
+                if plan.passthrough && t == "tool_use" && blood_meridian.adapters.str_prop(b, "name") is .Some(n) {
+                    block = blood_meridian.adapters.with_prop(block, "name", blood_meridian.adapters.jstr(resolve_client_tool_name(n, plan.client_tool_prefix)))
+                }
+                out.blocks.push(block)
+            }
+        }
+    }
+    if blood_meridian.adapters.prop(msg, "usage") is .Some(u) {
+        out.usage = .Some(merge_usage(out.usage, u))
+    }
+    if plan.passthrough && !has_visible_tool_use {
+        let any = false
+        for b in out.blocks {
+            if blood_meridian.adapters.prop_is(b, "type", "tool_use") {
+                any = true
+            }
+        }
+        if any && message_id is .Some(id) && !id.is_empty() {
+            out.passthrough_turn_message_id = .Some(id.clone())
+        }
+    }
+    if !turn2 && blood_meridian.adapters.str_prop(msg, "stop_reason") is .Some(s) {
+        out.stop_reason = .Some(s)
+    }
+}
+
+priv fn observe_stream_event(plan: TurnPlan, state: std.sync.Shared<std.sync.Mutex<State>>, mut out: TurnOutput, m: blood_meridian.transport.SdkMessage) {
+    if out.stop_stream {
+        return
+    }
+    let .Some(event) = m.stream_event() else { return }
+    let t = blood_meridian.adapters.str_prop(event, "type") ?? ""
+    let idx: Option<u64> = if blood_meridian.adapters.prop(event, "index") is .Some(i) { i.as_u64() } else { .None }
+    if t == "message_start" {
+        out.skip_indices = []
+        out.index_map = []
+        if blood_meridian.adapters.prop(event, "message") is .Some(msg) && blood_meridian.adapters.prop(msg, "usage") is .Some(u) {
+            out.usage = .Some(merge_usage(out.usage, u))
+        }
+        if out.message_start_emitted {
+            if plan.passthrough && !out.streamed_tool_ids.is_empty() {
+                out.stop_stream = true
+            }
+            return
+        }
+        out.message_start_emitted = true
+    }
+    if t == "message_stop" {
+        return
+    }
+    let ev = event.clone()
+    if t == "content_block_start" {
+        let block = blood_meridian.adapters.prop(event, "content_block") ?? std.json.Value.Null
+        let bt = blood_meridian.adapters.str_prop(block, "type") ?? ""
+        let skip = false
+        if plan.hides_internal_tools && (bt == "tool_use" || ((bt == "thinking" || bt == "redacted_thinking") && !plan.thinking_passthrough)) {
+            skip = true
+        }
+        if plan.passthrough && !plan.supports_thinking && !plan.thinking_passthrough && (bt == "thinking" || bt == "redacted_thinking") {
+            skip = true
+        }
+        if !skip && bt == "tool_use" && blood_meridian.adapters.str_prop(block, "name") is .Some(n) {
+            let id = blood_meridian.adapters.str_prop(block, "id")
+            if n == "ToolSearch" {
+                skip = true
+            } else if plan.passthrough && n.starts_with(plan.client_tool_prefix) {
+                ev = blood_meridian.adapters.with_prop(ev, "content_block", blood_meridian.adapters.with_prop(block, "name", blood_meridian.adapters.jstr(resolve_client_tool_name(n, plan.client_tool_prefix))))
+                if id is .Some(i) {
+                    out.streamed_tool_ids.push(i)
+                }
+            } else if n.starts_with("mcp__") {
+                skip = true
+            } else if plan.passthrough && id is .Some(i) {
+                out.streamed_tool_ids.push(i)
+            }
+        }
+        if skip {
+            if idx is .Some(i) {
+                out.skip_indices.push(i)
+            }
+            return
+        }
+        if idx is .Some(i) {
+            out.index_map.push((i, out.next_index))
+            out.next_index += 1
+        }
+    }
+    if idx is .Some(i) && out.skip_indices.contains(i) {
+        return
+    }
+    if idx is .Some(i) && index_of(out, i) is .Some(ci) {
+        ev = blood_meridian.adapters.with_prop(ev, "index", std.json.Value.from_f64(ci.to_f64()))
+    }
+    if t == "message_delta" {
+        if blood_meridian.adapters.prop(event, "usage") is .Some(u) {
+            out.usage = .Some(merge_usage(out.usage, u))
+        }
+        let stop = blood_meridian.adapters.prop(event, "delta") ?? std.json.Value.Null
+        if blood_meridian.adapters.str_prop(stop, "stop_reason") == .Some("tool_use") && !out.skip_indices.is_empty() {
+            return
+        }
+    }
+    let clean = blood_meridian.adapters.strip_non_standard_stream_fields(ev)
+    let frame = sse_frame(t, clean)
+    if t == "message_delta" {
+        out.pending_delta = .Some(frame)
+    } else {
+        emit(state, mut out, frame)
+    }
+}
+
+/// How one SDK attempt ended.
+pub struct AttemptEnd {
+    pub error: Option<str> = .None
+    pub stderr: Vec<str> = []
+    pub joined: bool = true
+}
+
+/// One gated SDK query (`runSdkQueryAttempt` / `runGatedSdkQuery`): an SDK
+/// permit, the writer lease on `locators`, the process gate, the query, and
+/// the join. Every message goes to `observe_message`.
+pub fn run_attempt(
+    plan: TurnPlan,
+    sdk_opts: blood_meridian.transport.SdkOptions,
+    prompt: blood_meridian.transport.PromptInput,
+    locators: Vec<blood_meridian.session.TranscriptLocator>,
+    exchange: u64,
+    turn_id: u64,
+    rt: TurnRuntime,
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    lifecycle: std.sync.Shared<std.sync.Mutex<blood_meridian.session.Lifecycle>>,
+    memo: std.sync.Shared<std.sync.Mutex<ProcessMemo>>,
+    handle: http.ServerHandle,
+    host: blood_meridian.session.HostIdentity,
+    mut lease_turn: Option<blood_meridian.session.TurnLease>,
+    mut out: TurnOutput,
+) -> AttemptEnd needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.tasks.Tasks
+} {
+    // The SDK permit (`sdkSemaphore.acquire`), waited for by polling.
+    let granted = std.sync.Shared.with_mutex(state) { mut s => s.sdk.acquire(exchange) }
+    while !granted {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let aborted = std.sync.Shared.with_mutex(state) { s => s.turns.is_aborted(turn_id) }
+        if aborted {
+            std.sync.Shared.with_mutex(state) { mut s => s.sdk.cancel(exchange) }
+            return AttemptEnd { error: .Some(blood_meridian.transport.ABORTED_MESSAGE) }
+        }
+        granted = std.sync.Shared.with_mutex(state) { mut s =>
+            // `release` grants waiters in queue order; a granted id has left
+            // the queue.
+            !s.sdk.waiters.contains(exchange)
+        }
+    }
+    let end = run_gated(plan, sdk_opts, prompt, locators, turn_id, rt, state, lifecycle, memo, handle, host, mut lease_turn, mut out)
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let _woken = s.sdk.release()
+    }
+    end
+}
+
+priv fn run_gated(
+    plan: TurnPlan,
+    sdk_opts: blood_meridian.transport.SdkOptions,
+    prompt: blood_meridian.transport.PromptInput,
+    locators: Vec<blood_meridian.session.TranscriptLocator>,
+    turn_id: u64,
+    rt: TurnRuntime,
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    lifecycle: std.sync.Shared<std.sync.Mutex<blood_meridian.session.Lifecycle>>,
+    memo: std.sync.Shared<std.sync.Mutex<ProcessMemo>>,
+    handle: http.ServerHandle,
+    host: blood_meridian.session.HostIdentity,
+    mut lease_turn: Option<blood_meridian.session.TurnLease>,
+    mut out: TurnOutput,
+) -> AttemptEnd needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.tasks.Tasks
+} {
+    let leased: Result<Option<blood_meridian.session.ActiveTranscriptLease>, str> = try {
+        for l in locators {
+            std.sync.Shared.with_mutex(lifecycle) { mut lc => lc.ensure_transcript_journaled(l)? }
+        }
+        if locators.is_empty() {
+            .Ok(.None)
+        } else {
+            .Ok(.Some(std.sync.Shared.with_mutex(lifecycle) { mut lc => lc.acquire_active_transcript_lease(locators)? }))
+        }
+    } catch {
+        blood_meridian.session.LifecycleError { why, .. } => .Err(why.clone()),
+    }
+    let lease: Option<blood_meridian.session.ActiveTranscriptLease> = match leased {
+        .Ok(l) => l,
+        .Err(e) => return AttemptEnd { error: .Some(e) },
+    }
+    let gate_root = std.path.join(rt.session_dir, "sdk-process-gates")
+    let pid = std.sys.Process.pid().to_u64()
+    let gate = blood_meridian.session.SdkGate.prepare(gate_root, pid) catch {
+        std.sys.IoError { path, kind } => return AttemptEnd { error: .Some("cannot prepare SDK process gate: $path: $kind") },
+    }
+    let plan_q = blood_meridian.transport.plan_query(sdk_opts, prompt.clone()) catch {
+        r => return AttemptEnd { error: .Some(r.message()) },
+    }
+    std.sync.Shared.with_mutex(memo) { mut m => m.sdk_has_run = true }
+    let caps = std.sync.Shared.new_mutex<TurnCaptures>(TurnCaptures {})
+    let commands = std.sync.Channel.new<blood_meridian.transport.TransportCommand>(0)
+    let events = std.sync.Channel.new<blood_meridian.transport.TransportEvent>(0)
+    let finish = blood_meridian.transport.TransportFinish {}
+    let stderr: Vec<str> = []
+    let task_agents: Vec<str> = []
+    scope {
+        let runner = fork {
+            provide { ReactorWake(handle), TurnGate(gate, host, lifecycle, lease), TurnControl(caps, plan.client_tool_prefix, plan.request_tools, task_agents) } {
+                blood_meridian.transport.run_query(plan_q, commands, events, blood_meridian.transport.RunnerSettings {})
+            }
+        }
+        let closed = false
+        loop {
+            let got = events.recv_timeout(500_000_000)
+            match move got {
+                .Ok(ev) => {
+                    match move ev {
+                        .Message(m) => {
+                            observe_message(plan, state, mut out, m)
+                            if (out.stop_stream || out.client_gone) && !closed {
+                                let _ = commands.send(.Close)
+                                closed = true
+                            }
+                        },
+                        .Stderr(s) => {
+                            stderr.push(blood_meridian.adapters.js_trim(s))
+                        },
+                        .Finished(f) => {
+                            finish = f
+                            break
+                        },
+                        _ => {},
+                    }
+                },
+                .Err(_) => {},
+            }
+            let aborted = std.sync.Shared.with_mutex(state) { s => s.turns.is_aborted(turn_id) }
+            if aborted && !closed {
+                let _ = commands.send(.Abort)
+                closed = true
+            }
+            let taken = std.mem.take(mut lease_turn)
+            match move taken {
+                .Some(tl) => {
+                    let beat = tl
+                    let now = wall_ms().to_f64()
+                    if beat.heartbeat_due(now) {
+                        beat.heartbeat(now)
+                    }
+                    lease_turn = .Some(beat)
+                },
+                .None => {},
+            }
+        }
+        runner.join_ok()
+    }
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+    std.sync.Shared.release_mutex(move caps)
+    gate.cleanup()
+    if lease is .Some(l) {
+        if finish.joined {
+            let _ = try {
+                std.sync.Shared.with_mutex(lifecycle) { mut lc => lc.release_joined_transcript_lease(l)? }
+                true
+            } catch {
+                blood_meridian.session.LifecycleError { .. } => false,
+            }
+        }
+    }
+    let error = finish.error.clone()
+    if out.stop_stream && !finish.aborted {
+        error = .None
+    }
+    AttemptEnd { error, stderr, joined: finish.joined }
+}

@@ -56,6 +56,33 @@ pub layer TransportWake.Quiet: TransportWake {
     fn wake() {}
 }
 
+/// Meridian's SDK process gate around the spawn (`createSdkProcessGate`).
+/// When `wrapper` answers an argv, that harmless wrapper is spawned instead
+/// of the CLI (inheriting this process's environment); `armed` receives its
+/// pid and must attach it to the writer lease before `publish` writes the
+/// gate that makes the wrapper `exec` the CLI. Failing either kills the
+/// wrapper and ends the query with that error.
+pub service SpawnGate default SpawnGate.Direct {
+    fn wrapper() -> Option<Vec<str>>;
+    fn armed(pid: u32) -> Result<(), str>;
+    fn publish(spec: SpawnSpec) -> Result<(), str>;
+}
+
+/// No gate: the CLI is spawned directly with the SDK's environment.
+pub layer SpawnGate.Direct: SpawnGate {
+    fn wrapper() -> Option<Vec<str>> {
+        .None
+    }
+
+    fn armed(_pid: u32) -> Result<(), str> {
+        .Ok(())
+    }
+
+    fn publish(_spec: SpawnSpec) -> Result<(), str> {
+        .Ok(())
+    }
+}
+
 /// What the consumer can ask of a running query.
 pub enum TransportCommand {
     /// Send a control request (`interrupt`, `set_model`, ...); answered by
@@ -135,8 +162,36 @@ priv fn spawn_failure(command: str, err: std.sys.IoError) -> (ProcessEnd, Option
 
 /// Runs one query to its end. Publishes `Spawned`, then messages and replies,
 /// and always ends with `Finished`.
-pub fn run_query(plan: QueryPlan, commands: std.sync.Channel<TransportCommand>, events: std.sync.Channel<TransportEvent>, settings: RunnerSettings) needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, ControlHandler, TransportWake } {
+pub fn run_query(plan: QueryPlan, commands: std.sync.Channel<TransportCommand>, events: std.sync.Channel<TransportEvent>, settings: RunnerSettings) needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, ControlHandler, TransportWake, SpawnGate } {
     let spec = plan.spawn.clone()
+    if SpawnGate.wrapper() is .Some(wargv) {
+        let wcmd = std.sys.argv_command(wargv)
+        let wopts = std.sys.SpawnOptions.piped()
+        wopts.own_group = false
+        let wspawned = try std.sys.spawn_io(wcmd, wopts)
+        match move wspawned {
+            .Err(err) => {
+                publish(events, .Finished(TransportFinish { end: .NotStarted, error: .Some("Failed to spawn Claude Code process: ${err.kind.message()}"), joined: true }))
+            },
+            .Ok(child) => {
+                let pid = child.pid()
+                let ready: Result<(), str> = match SpawnGate.armed(pid) {
+                    .Ok(_) => SpawnGate.publish(spec),
+                    .Err(e) => .Err(e),
+                }
+                if ready is .Err(why) {
+                    std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL) ?? ()
+                    let _ = child.wait_within(2_000_000_000) ?? .None
+                    child.abort()
+                    publish(events, .Finished(TransportFinish { end: .NotStarted, error: .Some(why.clone()), joined: true }))
+                    return
+                }
+                let finish = drive(move child, plan, commands, events, settings)
+                publish(events, .Finished(finish))
+            },
+        }
+        return
+    }
     if !spec.cwd.is_empty() && !(std.sys.Fs.exists(spec.cwd) ?? false) {
         publish(events, .Finished(TransportFinish { end: .Code(72), error: process_exit_error(.Code(72)), joined: true }))
         return

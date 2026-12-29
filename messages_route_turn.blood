@@ -1,0 +1,350 @@
+namespace blood_meridian.server
+
+// One `/v1/messages` turn on the default Claude backend: server.ts's
+// `handleWithQueue` and `handleMessages`, run on a runner thread
+// (messages_route_wiring.blood). This file prepares the turn: body checks,
+// adapter and model, environment, transforms, lineage against the session
+// store, the prompt, and the managed transcript target. Running the CLI and
+// answering are in messages_route_query.blood.
+//
+// Ported: the default profile, JSON bookkeeping, fresh replay, header and
+// fingerprint resume (managed forks), passthrough and internal tool modes,
+// streaming and non-streaming answers, rate-limit retries, turn locks.
+// Deferred, each named where it would run (TODO(P4) unless another task owns
+// it): pooled/priority routing, sticky routing and `x-meridian-profile` pins
+// (P6), OAuth token refresh and usage (P6), `x-meridian-cache-ttl`, beta
+// filtering of `anthropic-beta`, structured output (`output_config`),
+// tool-result caps and replay trimming for very long histories, undo and
+// passthrough checkpoint resume, auxiliary forks, interrupted turns,
+// compaction notes, file-change summaries, telemetry rows (P7), and the
+// prompt-cache keepalive.
+
+/// What every runner reads and nothing writes.
+pub struct TurnRuntime {
+    pub ctx: Context
+    pub env: blood_meridian.config.Env
+    /// `process.env`, in its order.
+    pub env_pairs: Vec<(str, str)>
+    /// `process.cwd()`.
+    pub cwd: str
+    pub home: str
+    pub session_dir: str
+    pub store: blood_meridian.session.StoreConfig
+    pub turns: blood_meridian.session.TurnCoordinator
+    pub host_id_pin: Option<str>
+    pub claude_executable: str
+    pub adapter_env: blood_meridian.adapters.AdapterEnv
+    /// sdk-features.json, parsed (`{}` when absent).
+    pub features: std.json.Value
+    pub flags: blood_meridian.config.RequestFlags
+    pub model_env: blood_meridian.models.ModelEnv
+    pub is_root: bool
+    /// `pluginDir` and `pluginConfigPath`. Transforms hold function
+    /// pointers, which cannot cross threads, so each runner loads them.
+    pub plugin_dir: str
+    pub plugin_config: str
+}
+
+/// Process memory upstream keeps in module state.
+pub struct ProcessMemo {
+    pub bench: blood_meridian.models.ExtendedContextBench
+    pub warnings: blood_meridian.models.TierWarnings
+    /// Whether any `query()` has run (`CLAUDE_AGENT_SDK_VERSION` leaks then).
+    pub sdk_has_run: bool = false
+    /// `claude auth status`'s `subscriptionType` for the default profile.
+    pub subscription: Option<str> = .None
+    /// Plugin hook statistics (`trackPlugins`).
+    pub plugin_stats: blood_meridian.plugins.PluginStatsTable
+    /// `activeSessionGcPins`: transcripts running turns hold, by turn.
+    pub gc_pins: Vec<(u64, blood_meridian.session.TranscriptLocator)> = []
+    /// A sweep is running (`sessionGcRunning`).
+    pub gc_running: bool = false
+}
+
+/// A request's headers as adapters read them.
+pub fn adapter_headers(req: Incoming) -> blood_meridian.adapters.Headers {
+    let h = blood_meridian.adapters.Headers.new()
+    for p in req.headers {
+        if h.get(p.0).is_none() {
+            h.set(p.0, p.1)
+        }
+    }
+    h
+}
+
+/// `{ type: "error", error: { type, message } }` at `status`.
+pub fn error_reply(status: u16, t: str, message: str) -> Reply {
+    Reply.json(status, blood_meridian.errors.anthropic_error_body(t, message, ""))
+}
+
+/// The message array of a body, when it is one.
+pub fn body_messages(body: std.json.Value) -> Option<Vec<std.json.Value>> {
+    let .Some(m) = blood_meridian.adapters.prop(body, "messages") else { return .None }
+    if !m.is_array() {
+        return .None
+    }
+    .Some(blood_meridian.adapters.items_of(m))
+}
+
+/// The `msgs=` summary of the request line.
+pub fn message_summary(messages: Vec<std.json.Value>) -> str {
+    let parts: Vec<str> = []
+    for m in messages {
+        let role = blood_meridian.adapters.str_prop(m, "role") ?? "undefined"
+        let kinds: str = "string"
+        if blood_meridian.adapters.prop(m, "content") is .Some(c) && c.is_array() {
+            let ts: Vec<str> = []
+            for b in blood_meridian.adapters.items_of(c) {
+                ts.push(blood_meridian.adapters.str_prop(b, "type") ?? "undefined")
+            }
+            kinds = std.text.join(ts, ",")
+        }
+        parts.push("$role[$kinds]")
+    }
+    std.text.join(parts, " → ")
+}
+
+/// `normalizeEffort(value)`: one of Claude's effort levels, else none.
+pub fn normalize_effort(v: Option<std.json.Value>) -> Option<str> {
+    let .Some(x) = v else { return .None }
+    let .Some(s) = x.as_str() else { return .None }
+    let l = blood_meridian.adapters.js_lower(blood_meridian.adapters.js_trim(s))
+    for e in blood_meridian.adapters.VALID_EFFORTS {
+        if l == e {
+            return .Some(l)
+        }
+    }
+    .None
+}
+
+/// A JSON `thinking` object as the transport's `Thinking`.
+pub fn thinking_of(v: std.json.Value) -> Option<blood_meridian.transport.Thinking> {
+    let .Some(t) = blood_meridian.adapters.str_prop(v, "type") else { return .None }
+    let kind: blood_meridian.transport.ThinkingType = if t == "adaptive" { .Adaptive } else if t == "enabled" { .Enabled } else if t == "disabled" { .Disabled } else { return .None }
+    let budget: Option<f64> = if blood_meridian.adapters.prop(v, "budget_tokens") is .Some(b) { b.as_f64() } else { .None }
+    .Some(blood_meridian.transport.Thinking { kind, budget_tokens: budget, display: blood_meridian.adapters.str_prop(v, "display") })
+}
+
+/// `independentRequestCause(input)`.
+priv fn independent_request_cause(has_session_key: bool, fork_source: bool, is_subagent: bool, client_driven_loop: bool, has_durable_key: bool, is_auxiliary: bool) -> Option<str> {
+    if is_auxiliary { return .Some("auxiliary-request") }
+    if !has_session_key && fork_source { return .Some("fork-source") }
+    if !has_session_key && is_subagent { return .Some("subagent") }
+    if client_driven_loop { return .Some("headerless-tool-result") }
+    if !has_durable_key { return .Some("no-cache-identity") }
+    .None
+}
+
+/// The lineage a turn resolved, flattened for the turn's use.
+pub struct TurnLineage {
+    /// `continuation`, `compaction`, `undo` or `diverged`.
+    pub kind: str
+    pub reason: Option<str> = .None
+    pub detail: Option<str> = .None
+    pub session: Option<blood_meridian.session.SessionState> = .None
+    /// The stored mapping's transcript locator, when it has one.
+    pub transcript: Option<blood_meridian.session.TranscriptLocator> = .None
+    pub resume_from: Option<u64> = .None
+    pub resume_content_from: Option<u64> = .None
+    pub verdict: Option<blood_meridian.session.LineageVerdict> = .None
+}
+
+/// `formatDivergence(result, cause)`.
+pub fn format_divergence(l: TurnLineage, cause: Option<str>) -> Option<str> {
+    if l.kind != "diverged" {
+        return .None
+    }
+    let reason = l.reason.clone() ?? ""
+    if reason == "independent-request" && cause is .Some(c) {
+        return .Some("$reason:$c")
+    }
+    if l.detail is .Some(d) {
+        return .Some("$reason:$d")
+    }
+    .Some(reason)
+}
+
+priv fn diverged_lineage(reason: str) -> TurnLineage {
+    TurnLineage { kind: "diverged", reason: .Some(reason.clone()) }
+}
+
+/// `lookupSession(key, messages, cwd)` over the shared store: a header key,
+/// else the conversation fingerprint.
+pub fn lookup_lineage(store: blood_meridian.session.StoreConfig, key: Option<str>, messages: Vec<std.json.Value>, cwd: Option<str>, compaction_survival: bool) -> (TurnLineage, Option<str>, Option<str>) needs { blood_meridian.session.SessionEnv, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let k: str = if key is .Some(s) && !s.is_empty() { s.clone() } else { blood_meridian.adapters.conversation_fingerprint(messages, cwd) }
+    if k.is_empty() {
+        return (diverged_lineage("not-found"), .None, .None)
+    }
+    let st = blood_meridian.session.JsonStore.open(store.clone())
+    let found = st.lookup_shared_session(k) catch {
+        blood_meridian.session.StoreError { .. } => return (diverged_lineage("not-found"), .Some(k), .None),
+    }
+    match found {
+        .Missing { generation, .. } => (diverged_lineage("not-found"), .Some(k), generation),
+        .Found { session, generation } => {
+            let state = blood_meridian.session.SessionState.from_entry(session)
+            let transcript: Option<blood_meridian.session.TranscriptLocator> = match session.get_view("currentTranscript") {
+                .Some(j) => blood_meridian.session.TranscriptLocator.from_json(j.clone()),
+                .None => .None,
+            }
+            let r = blood_meridian.session.verify_lineage(state, messages, compaction_survival)
+            let out: TurnLineage = match r.verdict {
+                .Continuation { session: s, resume_from, resume_content_from } => TurnLineage { kind: "continuation", session: .Some(s.clone()), transcript, resume_from: .Some(resume_from), resume_content_from },
+                .Compaction { session: s, resume_from, .. } => TurnLineage { kind: "compaction", session: .Some(s.clone()), transcript, resume_from: .Some(resume_from) },
+                .Undo { session: s, .. } => TurnLineage { kind: "undo", session: .Some(s.clone()), transcript },
+                .Diverged { reason, detail, .. } => TurnLineage { kind: "diverged", reason: .Some(reason.name()), detail: detail.clone() },
+            }
+            out.verdict = .Some(r.verdict.clone())
+            (out, .Some(k), .Some(generation))
+        },
+    }
+}
+
+/// `resolveQueryConfigDir(profileEnv, sharedMemory, cwd)`: where the CLI
+/// keeps transcripts for this query.
+pub fn transcript_config_dir(profile_env: blood_meridian.transport.JsEnv, home: str) -> str {
+    if profile_env.get("CLAUDE_CONFIG_DIR") is .Some(d) && !d.is_empty() {
+        return d
+    }
+    std.path.join(home, ".claude")
+}
+
+/// A feature flag from the resolved features object.
+pub fn feature_bool(f: std.json.Value, name: str) -> Option<bool> {
+    let .Some(v) = blood_meridian.adapters.prop(f, name) else { return .None }
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn feature_str(f: std.json.Value, name: str) -> Option<str> {
+    blood_meridian.adapters.str_prop(f, name)
+}
+
+pub fn feature_num(f: std.json.Value, name: str) -> Option<f64> {
+    let .Some(v) = blood_meridian.adapters.prop(f, name) else { return .None }
+    v.as_f64()
+}
+
+/// The passthrough tool name the client knows for an SDK name.
+pub fn resolve_client_tool_name(name: str, prefix: str) -> str {
+    if name.starts_with(prefix) { name[prefix.len()..].clone() } else { name.clone() }
+}
+
+/// The prompt a query writes: a string, or structured user messages.
+pub fn build_prompt(replay: Vec<std.json.Value>, is_resume: bool, execution: Vec<std.json.Value>, opts: SanitizeOptions, render: Option<str>) -> blood_meridian.transport.PromptInput {
+    let messages = coalesce_trailing_system_reminders(replay)
+    let multimodal = false
+    for m in messages {
+        if has_multimodal_content(blood_meridian.adapters.prop(m, "content")) {
+            multimodal = true
+        }
+    }
+    if multimodal {
+        // TODO(P4): structured replay of images and documents
+        // (`frameStructuredReplay`, `normalizeStructuredUserContent`).
+        let out: Vec<std.json.Value> = []
+        for m in messages {
+            let role = blood_meridian.adapters.str_prop(m, "role") ?? ""
+            if role == "assistant" {
+                if is_resume {
+                    continue
+                }
+                let t = flatten_assistant_content(blood_meridian.adapters.prop(m, "content"), render)
+                if !t.is_empty() {
+                    out.push(user_message(blood_meridian.adapters.jstr("[Assistant: $t]")))
+                }
+            } else {
+                let c = blood_meridian.adapters.prop(m, "content") ?? blood_meridian.adapters.jstr("")
+                out.push(user_message(c))
+            }
+        }
+        return .Messages(out)
+    }
+    let index = blood_meridian.adapters.build_tool_use_index(execution)
+    let turns: Vec<blood_meridian.adapters.ReplayTurn> = []
+    for m in messages {
+        let role = blood_meridian.adapters.str_prop(m, "role") ?? ""
+        if role == "assistant" {
+            if is_resume {
+                turns.push(blood_meridian.adapters.ReplayTurn { role: "assistant", text: "" })
+            } else {
+                let t = flatten_assistant_content(blood_meridian.adapters.prop(m, "content"), render)
+                turns.push(blood_meridian.adapters.ReplayTurn { role: "assistant", text: if t.is_empty() { "" } else { "[Assistant: $t]" } })
+            }
+        } else {
+            turns.push(blood_meridian.adapters.ReplayTurn { role: role.clone(), text: flatten_user_content(blood_meridian.adapters.prop(m, "content"), opts, index, render) })
+        }
+    }
+    if is_resume {
+        let parts: Vec<str> = []
+        for t in turns {
+            if !t.text.is_empty() {
+                parts.push(t.text.clone())
+            }
+        }
+        return .Text(std.text.join(parts, "\n\n"))
+    }
+    .Text(blood_meridian.adapters.frame_replay_turns(turns))
+}
+
+priv fn user_message(content: std.json.Value) -> std.json.Value {
+    blood_meridian.adapters.obj([
+        ("type", blood_meridian.adapters.jstr("user")),
+        ("message", blood_meridian.adapters.obj([("role", blood_meridian.adapters.jstr("user")), ("content", content.clone())])),
+        ("parent_tool_use_id", std.json.Value.Null),
+    ])
+}
+
+/// `getLastUserMessage(messages)` stand-in for a resume without a boundary.
+pub fn last_user_messages(messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    blood_meridian.adapters.get_last_user_message(messages)
+}
+
+/// Everything a prepared turn carries into its query.
+pub struct TurnPlan {
+    pub request_id: str
+    pub adapter: blood_meridian.adapters.Adapter
+    pub body: std.json.Value
+    pub stream: bool
+    pub passthrough: bool
+    pub model: str
+    pub request_model: str
+    pub ctx: blood_meridian.transport.QueryContext
+    pub prompt: blood_meridian.transport.PromptInput
+    /// The fresh-replay prompt for a resume the CLI refuses.
+    pub fresh_prompt: blood_meridian.transport.PromptInput
+    pub lineage_messages: Vec<std.json.Value>
+    pub reply_position: u64
+    pub mapping_key: Option<str>
+    /// `profileSessionId`: the header key, when the client sent one.
+    pub profile_session_id: Option<str>
+    pub profile_scoped_cwd: Option<str>
+    pub expected_generation: Option<str>
+    pub is_independent: bool
+    pub is_resume: bool
+    pub resume_session_id: Option<str>
+    pub cached: Option<blood_meridian.session.SessionState>
+    pub verdict: Option<blood_meridian.session.LineageVerdict>
+    pub config_dir: str
+    pub working_directory: str
+    /// The transcript the turn reads from (a resumed session), and the
+    /// one it writes (a fresh session or a fork of the source).
+    pub source: Option<blood_meridian.session.TranscriptLocator>
+    pub target: blood_meridian.session.TranscriptLocator
+    pub client_tool_prefix: str
+    pub supports_thinking: bool
+    pub thinking_passthrough: bool
+    pub hides_internal_tools: bool
+    pub request_tools: Vec<std.json.Value>
+    pub resume_context_hash: Option<str>
+    pub execution_changed: bool
+    pub force_single_tool_use: bool
+}
+
+/// The outcome of preparing a turn: a plan, or a reply that ends it.
+pub enum Prepared {
+    Ready(TurnPlan)
+    Done(Reply)
+}
