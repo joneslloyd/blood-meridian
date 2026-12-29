@@ -1,0 +1,423 @@
+namespace blood_meridian.chatgpt
+
+// The models the ChatGPT gateway offers, read from the backend's own catalog
+// (upstream/src/proxy/chatgpt/catalog.ts), and the Codex CLI version it is
+// read for (chatgpt/clientVersion.ts). The reads themselves are I/O; this
+// holds the parsers, the offer rules, and each cache's timing state.
+
+/// `CATALOG_URL` (catalog.ts:39).
+pub const CATALOG_URL: str = "https://chatgpt.com/backend-api/codex/models"
+/// `CATALOG_CLIENT_VERSION` (catalog.ts:53).
+pub const CATALOG_CLIENT_VERSION: str = "0.155.0"
+/// `CATALOG_TTL_MS` (catalog.ts:56).
+pub const CATALOG_TTL_MS: u64 = 3_600_000
+/// `FAILED_READ_RETRY_MS` (catalog.ts:57).
+pub const CATALOG_FAILED_READ_RETRY_MS: u64 = 300_000
+/// `TIMEOUT_MS` (catalog.ts:58), for each catalog read.
+pub const CATALOG_TIMEOUT_MS: u64 = 10_000
+/// `TOKEN_HEADROOM_MS` (catalog.ts:59).
+pub const CATALOG_TOKEN_HEADROOM_MS: u64 = 600_000
+
+/// `CatalogModel` (catalog.ts:61).
+@derive(Eq, Show)
+pub struct CatalogModel {
+    pub slug: str
+    pub display_name: str
+    /// A finite positive number, or `.None`.
+    pub context_window: Option<f64>
+    /// The plan slugs it is available in; `.None` means every plan.
+    pub plans: Option<Vec<str>>
+}
+
+/// `parseCodexModelCatalog(body)` (catalog.ts:73): the listed entries in the
+/// backend's order, or `.None` when the body is not a catalog at all.
+pub fn parse_codex_model_catalog(body: Option<view std.json.Value>) -> Option<Vec<CatalogModel>> {
+    let .Some(b) = body else { return .None }
+    let .Some(.List { items }) = blood_meridian.openai.get(b, "models") else { return .None }
+    let listed: Vec<CatalogModel> = []
+    for i in 0..items.len() {
+        let e = items[i]
+        if !(e is .Object { .. } || e is .List { .. }) { continue }
+        let .Some(.Str(slug)) = blood_meridian.openai.get(e, "slug") else { continue }
+        if slug.len() == 0 { continue }
+        if !blood_meridian.openai.is_str(blood_meridian.openai.get(e, "visibility"), "list") { continue }
+        let dup = false
+        for m in listed {
+            if m.slug == slug { dup = true }
+        }
+        if dup { continue }
+        let display = if blood_meridian.openai.get(e, "display_name") is .Some(.Str(d)) && d.len() > 0 { d.clone() } else { slug.clone() }
+        let window: Option<f64> = .None
+        if blood_meridian.openai.number_opt(blood_meridian.openai.get(e, "context_window")) is .Some(w) {
+            if !w.is_nan() && !w.is_infinite() && w > 0.0 { window = .Some(w) }
+        }
+        let plans: Option<Vec<str>> = .None
+        if blood_meridian.openai.get(e, "available_in_plans") is .Some(.List { items: ps }) {
+            let out: Vec<str> = []
+            for j in 0..ps.len() {
+                if ps[j] is .Str(p) { out.push(p.clone()) }
+            }
+            plans = .Some(out)
+        }
+        listed.push(CatalogModel { slug: slug.clone(), display_name: display, context_window: window, plans })
+    }
+    .Some(listed)
+}
+
+/// `offeredModels(catalog, plans)` (catalog.ts:98): no known plan filters
+/// nothing.
+pub fn offered_models(catalog: [CatalogModel], plans: [str]) -> Vec<CatalogModel> {
+    let out: Vec<CatalogModel> = []
+    for m in catalog {
+        if plans.len() == 0 || offered_in(m, plans) { out.push(m.clone()) }
+    }
+    out
+}
+
+priv fn offered_in(m: CatalogModel, plans: [str]) -> bool {
+    let .Some(ps) = m.plans else { return true }
+    for p in ps {
+        for q in plans {
+            if p == q { return true }
+        }
+    }
+    false
+}
+
+/// The catalog entries as the model list reads them (`chatGptModelList`,
+/// already ported as `blood_meridian.models.chatgpt_model_list`). That type
+/// holds the window as an integer, so a fractional or huge window from the
+/// backend is truncated there; upstream would print it as given.
+pub fn catalog_list_models(models: [CatalogModel]) -> Vec<blood_meridian.models.ChatGptCatalogModel> {
+    let out: Vec<blood_meridian.models.ChatGptCatalogModel> = []
+    for m in models {
+        let w: Option<u64> = if m.context_window is .Some(x) { .Some(x.to_u64()) } else { .None }
+        out.push(blood_meridian.models.ChatGptCatalogModel { slug: m.slug.clone(), display_name: m.display_name.clone(), context_window: w })
+    }
+    out
+}
+
+/// What the credential source says about one seat, as the catalog reads it
+/// (`ChatGptSeatView`, chatgpt/source.ts).
+pub struct CatalogSeat {
+    pub id: str
+    pub plan_type: Option<str>
+    pub eligible: bool
+    pub expires_at: Option<f64>
+}
+
+/// `seatPlans()` (catalog.ts:144): each seat's plan, the usage service's
+/// fresher one first, distinct and in seat order. `fresher` maps a seat id to
+/// its plan, or to `.None` for a recorded `null`.
+pub fn seat_plans(seats: [CatalogSeat], fresher: [(str, Option<str>)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in seats {
+        let plan: Option<str> = .None
+        for f in fresher {
+            if f.0 == s.id {
+                if f.1 is .Some(p) { plan = .Some(p.clone()) }
+            }
+        }
+        if plan.is_none() { plan = s.plan_type.clone() }
+        if plan is .Some(p) {
+            let seen = false
+            for q in out {
+                if q == p { seen = true }
+            }
+            if !seen { out.push(p.clone()) }
+        }
+    }
+    out
+}
+
+/// `readableSeats(at)` (catalog.ts:154): eligible seats with well over the
+/// owned store's refresh buffer left, in source order.
+pub fn readable_seats(seats: [CatalogSeat], at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in seats {
+        if !s.eligible { continue }
+        let .Some(e) = s.expires_at else { continue }
+        if e - at.to_f64() > CATALOG_TOKEN_HEADROOM_MS.to_f64() { out.push(s.id.clone()) }
+    }
+    out
+}
+
+/// The catalog read for one seat (catalog.ts:164): the URL with
+/// `client_version` set, and the request headers in fetch's order.
+pub fn catalog_request(account: CodexRequestAccount, version: str) -> CodexRequest fails { InvalidHeaderValue } {
+    let headers = FetchHeaders.new()
+    headers.set("authorization", "Bearer ${account.access_token}")?
+    headers.set("chatgpt-account-id", account.account_id)?
+    headers.set("originator", "codex_cli_rs")?
+    headers.set("accept", "application/json")?
+    CodexRequest { url: "$CATALOG_URL?client_version=${form_urlencode(version)}", headers }
+}
+
+/// The `application/x-www-form-urlencoded` serialisation `URLSearchParams`
+/// writes: `*-._` and ASCII alphanumerics kept, space as `+`, the rest as
+/// uppercase percent escapes of the UTF-8 bytes.
+pub fn form_urlencode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '*' || c == '-' || c == '.' || c == '_' {
+            out.push_byte(c)
+        } else if c == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// One successful read.
+pub struct CatalogRead {
+    pub models: Vec<CatalogModel>
+    pub fetched_at: u64
+    pub client_version: str
+}
+
+/// `createChatGptModelCatalog`'s state (catalog.ts:139).
+pub struct ChatGptModelCatalog {
+    pub fallback: Vec<str>
+    pub read: Option<CatalogRead> = .None
+    pub retry_at: u64 = 0
+}
+
+/// A catalog offering `fallback` (`CHATGPT_MODELS` when `.None`) until read.
+pub fn ChatGptModelCatalog.new(move fallback: Option<Vec<str>>) -> ChatGptModelCatalog {
+    ChatGptModelCatalog { fallback: fallback.unwrap_or(chatgpt_models()) }
+}
+
+/// `due(at)` (catalog.ts:192): hourly, or at once for a newer client version;
+/// a failed read still waits out its retry.
+pub fn ChatGptModelCatalog.due(c: ChatGptModelCatalog, at: u64, current_version: str) -> bool {
+    if at < c.retry_at { return false }
+    let .Some(r) = c.read else { return true }
+    r.client_version != current_version || at >= r.fetched_at + CATALOG_TTL_MS
+}
+
+/// `refresh()`'s gate (catalog.ts:226): a read starts when the version lookup
+/// started one, or the catalog is due.
+pub fn ChatGptModelCatalog.should_start(c: ChatGptModelCatalog, at: u64, current_version: str, lookup_started: bool) -> bool {
+    lookup_started || c.due(at, current_version)
+}
+
+/// Records a read's result (catalog.ts:234): a non-empty catalog replaces the
+/// last; a failure backs off only when a request actually left the process.
+pub fn ChatGptModelCatalog.record(mut c: ChatGptModelCatalog, at: u64, version: str, move models: Option<Vec<CatalogModel>>, asked: bool) {
+    let ms = models.unwrap_or([])
+    if ms.len() > 0 {
+        c.read = .Some(CatalogRead { models: ms, fetched_at: at, client_version: version.clone() })
+        c.retry_at = 0
+    } else if asked {
+        c.retry_at = at + CATALOG_FAILED_READ_RETRY_MS
+    }
+}
+
+/// `entries()` (catalog.ts:197).
+pub fn ChatGptModelCatalog.entries(c: ChatGptModelCatalog, plans: [str]) -> Vec<CatalogModel> {
+    let .Some(r) = c.read else {
+        let out: Vec<CatalogModel> = []
+        for s in c.fallback { out.push(CatalogModel { slug: s.clone(), display_name: s.clone(), context_window: .None, plans: .None }) }
+        return out
+    }
+    offered_models(r.models, plans)
+}
+
+/// `models()` (catalog.ts:204).
+pub fn ChatGptModelCatalog.models(c: ChatGptModelCatalog, plans: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in c.entries(plans) { out.push(m.slug.clone()) }
+    out
+}
+
+/// `view()` (catalog.ts:206) as `JSON.stringify` writes it.
+pub fn ChatGptModelCatalog.view_json(c: ChatGptModelCatalog, plans: [str]) -> std.json.Value {
+    let o = blood_meridian.openai.Obj.new()
+    let per = blood_meridian.openai.Obj.new()
+    if c.read is .Some(r) {
+        for p in plans {
+            let one: Vec<str> = [p.clone()]
+            let slugs: Vec<std.json.Value> = []
+            for m in offered_models(r.models, one) { slugs.push(.Str(m.slug.clone())) }
+            per.set(p, blood_meridian.openai.list(move slugs))
+        }
+    }
+    o.set("source", .Str(if c.read.is_some() { "catalog" } else { "static" }))
+    if c.read is .Some(r) {
+        o.set("fetchedAt", blood_meridian.openai.num_u64(r.fetched_at))
+        o.set("clientVersion", .Str(r.client_version.clone()))
+    } else {
+        o.set("fetchedAt", .Null)
+        o.set("clientVersion", .Null)
+    }
+    let models: Vec<std.json.Value> = []
+    let names = c.models(plans)
+    for s in names { models.push(.Str(s.clone())) }
+    o.set("models", blood_meridian.openai.list(move models))
+    o.set("plans", per.finish())
+    o.finish()
+}
+
+// ---------------------------------------------------------------------------
+// clientVersion.ts
+
+/// `NPM_DIST_TAGS_URL` (clientVersion.ts:33).
+pub const NPM_DIST_TAGS_URL: str = "https://registry.npmjs.org/-/package/@openai/codex/dist-tags"
+/// `GITHUB_LATEST_RELEASE_URL` (clientVersion.ts:34).
+pub const GITHUB_LATEST_RELEASE_URL: str = "https://api.github.com/repos/openai/codex/releases/latest"
+/// `CHECK_TTL_MS` (clientVersion.ts:36).
+pub const VERSION_CHECK_TTL_MS: u64 = 86_400_000
+/// `FAILED_CHECK_RETRY_MS` (clientVersion.ts:37).
+pub const VERSION_FAILED_CHECK_RETRY_MS: u64 = 3_600_000
+
+/// `RELEASE_VERSION` (clientVersion.ts:39): `/^\d+\.\d+\.\d+$/`.
+pub fn is_release_version(s: str) -> bool {
+    let groups: u64 = 0
+    let digits: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            digits += 1
+        } else if c == '.' {
+            if digits == 0 || groups == 2 { return false }
+            groups += 1
+            digits = 0
+        } else {
+            return false
+        }
+    }
+    groups == 2 && digits > 0
+}
+
+/// `compareReleaseVersions(a, b)` (clientVersion.ts:58): each part through
+/// `Number`, so a part that is not a number compares as greater.
+pub fn compare_release_versions(a: str, b: str) -> i64 {
+    let left = a.split(".")
+    let right = b.split(".")
+    for i in 0..3 {
+        let l = if left.get_view(i) is .Some(p) { blood_meridian.config.js_number(p) ?? std.f64.NAN } else { 0.0 }
+        let r = if right.get_view(i) is .Some(p) { blood_meridian.config.js_number(p) ?? std.f64.NAN } else { 0.0 }
+        let diff = l - r
+        if diff != 0.0 || diff.is_nan() { return if diff < 0.0 { -1 } else { 1 } }
+    }
+    0
+}
+
+priv fn release_of(v: Option<view std.json.Value>) -> Option<str> {
+    if blood_meridian.openai.str_of(v) is .Some(s) {
+        let o = s.to_owned()
+        if is_release_version(o) { return .Some(o) }
+    }
+    .None
+}
+
+/// `parseNpmDistTags(body)` (clientVersion.ts:76).
+pub fn parse_npm_dist_tags(body: Option<view std.json.Value>) -> Option<str> {
+    let .Some(b) = body else { return .None }
+    if !(b is .Object { .. }) { return .None }
+    release_of(blood_meridian.openai.get(b, "latest"))
+}
+
+/// `parseGitHubRelease(body)` (clientVersion.ts:81): `rust-v0.159.1` is
+/// 0.159.1; drafts and prereleases count as none.
+pub fn parse_github_release(body: Option<view std.json.Value>) -> Option<str> {
+    let .Some(b) = body else { return .None }
+    if !(b is .Object { .. }) { return .None }
+    if blood_meridian.openai.get(b, "draft") is .Some(.Bool(true)) { return .None }
+    if blood_meridian.openai.get(b, "prerelease") is .Some(.Bool(true)) { return .None }
+    if blood_meridian.openai.get(b, "tag_name") is .Some(.Str(t)) {
+        let tag: str = if t.starts_with("rust-v") { t[6..].clone() } else { t.clone() }
+        if is_release_version(tag) { return .Some(tag) }
+    }
+    release_of(blood_meridian.openai.get(b, "name"))
+}
+
+/// `CodexVersionSource` (clientVersion.ts:41).
+@derive(Copy, Eq, Show)
+pub enum CodexVersionSource {
+    Pinned
+    Npm
+    Github
+}
+
+/// The wire spelling of a version source.
+pub fn CodexVersionSource.as_str(s: CodexVersionSource) -> str {
+    match s {
+        .Pinned => "pinned",
+        .Npm => "npm",
+        .Github => "github",
+    }
+}
+
+/// `createCodexClientVersion`'s state (clientVersion.ts:100).
+pub struct CodexClientVersion {
+    pub pinned: str
+    pub version: str
+    pub source: CodexVersionSource
+    pub checked_at: Option<u64> = .None
+    pub last_attempt: Option<u64> = .None
+    /// `fixedCodexClientVersion`: never looked up.
+    pub fixed: bool = false
+}
+
+/// A lookup-backed version starting at `pinned`.
+pub fn CodexClientVersion.new(pinned: str) -> CodexClientVersion {
+    CodexClientVersion { pinned: pinned.clone(), version: pinned.clone(), source: .Pinned }
+}
+
+/// `fixedCodexClientVersion(version)` (clientVersion.ts:153).
+pub fn CodexClientVersion.fixed(version: str) -> CodexClientVersion {
+    CodexClientVersion { pinned: version.clone(), version: version.clone(), source: .Pinned, fixed: true }
+}
+
+/// `refresh()`'s gate (clientVersion.ts:136): daily after a success, hourly
+/// after a failed attempt. A `true` answer records the attempt.
+pub fn CodexClientVersion.start_lookup(mut v: CodexClientVersion, at: u64) -> bool {
+    if v.fixed { return false }
+    if v.checked_at is .Some(c) {
+        if at < c + VERSION_CHECK_TTL_MS { return false }
+    }
+    if v.last_attempt is .Some(l) {
+        if at < l + VERSION_FAILED_CHECK_RETRY_MS { return false }
+    }
+    v.last_attempt = .Some(at)
+    true
+}
+
+/// The message logged when a lookup source fails (clientVersion.ts:113-121):
+/// `.Some(status)` for an HTTP refusal, `.None` with `error` for a throw.
+pub fn version_lookup_failure_log(url: str, status: Option<u16>, error: str) -> str {
+    if status is .Some(s) { return "[PROXY] Codex version lookup: $url answered HTTP $s" }
+    "[PROXY] Codex version lookup: $url failed: $error"
+}
+
+/// Applies a finished lookup (clientVersion.ts:141): `found` is the version and
+/// its source, `.None` when every source failed. Returns the log line.
+pub fn CodexClientVersion.apply(mut v: CodexClientVersion, at: u64, found: Option<(str, CodexVersionSource)>) -> Option<str> {
+    let .Some(f) = found else {
+        return .Some("[PROXY] Codex version lookup failed; catalog reads keep client_version=${v.version} (${v.source.as_str()})")
+    }
+    let version: str = if compare_release_versions(f.0, v.pinned) < 0 { v.pinned.clone() } else { f.0.clone() }
+    let log: Option<str> = .None
+    if version != v.version {
+        log = .Some("[PROXY] Codex catalog client_version ${v.version} -> $version (latest release per ${f.1.as_str()}: ${f.0})")
+    }
+    v.source = if version == f.0 { f.1 } else { .Pinned }
+    v.version = version
+    v.checked_at = .Some(at)
+    log
+}
+
+/// `view()` (clientVersion.ts:131) as `JSON.stringify` writes it.
+pub fn CodexClientVersion.view_json(v: CodexClientVersion) -> std.json.Value {
+    let o = blood_meridian.openai.Obj.new()
+    o.set("version", .Str(v.version.clone()))
+    o.set("source", .Str(v.source.as_str()))
+    o.set("checkedAt", if v.checked_at is .Some(c) { blood_meridian.openai.num_u64(c) } else { .Null })
+    o.finish()
+}

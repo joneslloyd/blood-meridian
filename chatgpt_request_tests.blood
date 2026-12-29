@@ -1,0 +1,124 @@
+namespace blood_meridian.chatgpt
+
+// Ported from upstream/src/__tests__/chatgpt-request.test.ts and
+// upstream-provider.test.ts / upstream-backend.test.ts.
+
+priv fn acct() -> CodexRequestAccount {
+    CodexRequestAccount { account_id: "05cd9f04-1111-2222-3333-444444989a40", access_token: "access-token-for-this-seat" }
+}
+
+priv fn req(body: str) -> CodexRequest {
+    let v = blood_meridian.openai.parse(body) catch { _ => .Null }
+    let o: Option<view std.json.Value> = .Some(v)
+    build_codex_request(o, acct(), CodexRequestOptions {}) catch { _ => CodexRequest { url: "", headers: FetchHeaders.new() } }
+}
+
+priv fn base() -> Vec<str> {
+    ["accept", "authorization", "chatgpt-account-id", "content-type", "openai-beta", "originator"]
+}
+
+test "chatgpt-request.test.ts: always targets the one compile-time endpoint" {
+    assert req("{\"model\":\"gpt-5-codex\",\"base_url\":\"https://example.invalid\"}").url == "https://chatgpt.com/backend-api/codex/responses"
+}
+
+test "chatgpt-request.test.ts: sends these headers and no others when there is no cache key" {
+    let r = req("{\"model\":\"gpt-5-codex\"}")
+    assert r.headers.names() == base()
+    assert r.headers.get("authorization") == .Some("Bearer access-token-for-this-seat")
+    assert r.headers.get("chatgpt-account-id") == .Some("05cd9f04-1111-2222-3333-444444989a40")
+    assert r.headers.get("openai-beta") == .Some("responses=experimental")
+    assert r.headers.get("originator") == .Some("codex_cli_rs")
+    assert r.headers.get("accept") == .Some("text/event-stream")
+    assert r.headers.get("content-type") == .Some("application/json")
+}
+
+test "chatgpt-request.test.ts: adds cache affinity under both names" {
+    let r = req("{\"model\":\"gpt-5-codex\",\"prompt_cache_key\":\"conv-9f04\"}")
+    assert r.headers.names() == ["accept", "authorization", "chatgpt-account-id", "content-type", "conversation_id", "openai-beta", "originator", "session_id"]
+    assert r.headers.get("session_id") == .Some("conv-9f04")
+}
+
+test "chatgpt-request.test.ts: omits cache affinity rather than inventing a key" {
+    for b in ["{\"model\":\"gpt-5-codex\"}", "{\"prompt_cache_key\":null}", "{\"prompt_cache_key\":\"\"}", "{\"prompt_cache_key\":42}"] {
+        assert req(b).headers.get("conversation_id") == .None
+    }
+}
+
+test "chatgpt-request.test.ts: organization header only when enabled and present" {
+    let v = blood_meridian.openai.parse("{\"model\":\"gpt-5-codex\"}") catch { _ => .Null }
+    let o: Option<view std.json.Value> = .Some(v)
+    let off = build_codex_request(o, acct(), CodexRequestOptions { organization_id: .Some("org-should-not-be-sent") }) catch { _ => CodexRequest { url: "", headers: FetchHeaders.new() } }
+    assert off.headers.get("openai-organization") == .None
+    let without = build_codex_request(o, acct(), CodexRequestOptions { send_organization_header: true }) catch { _ => CodexRequest { url: "", headers: FetchHeaders.new() } }
+    assert without.headers.get("openai-organization") == .None
+    let with = build_codex_request(o, acct(), CodexRequestOptions { send_organization_header: true, organization_id: .Some("org-explicit") }) catch { _ => CodexRequest { url: "", headers: FetchHeaders.new() } }
+    assert with.headers.get("openai-organization") == .Some("org-explicit")
+}
+
+test "chatgpt-request.test.ts: the responses-lite hint needs both strict preconditions" {
+    for m in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.6-cyber", "gpt-6-astra", "gpt-daybreak-blue", "gpt-daybreak-red"] {
+        let on = req("{\"model\":\"$m\",\"reasoning\":{\"context\":\"all_turns\"},\"parallel_tool_calls\":false}")
+        assert on.headers.get("x-openai-internal-codex-responses-lite") == .Some("true")
+        let off = req("{\"model\":\"$m\",\"parallel_tool_calls\":true}")
+        assert off.headers.names() == base()
+    }
+    for b in [
+        "{\"model\":\"gpt-5.6-sol\",\"reasoning\":{\"context\":\"all_turns\"}}",
+        "{\"model\":\"gpt-5.6-sol\",\"parallel_tool_calls\":false}",
+        "{\"model\":\"gpt-5.6-sol\",\"reasoning\":{\"context\":\"auto\"},\"parallel_tool_calls\":false}",
+        "{\"model\":\"gpt-5.6-sol\",\"reasoning\":{\"context\":\"all_turns\"},\"parallel_tool_calls\":0}",
+        "{\"model\":\"gpt-5.6-sol\",\"reasoning\":\"all_turns\",\"parallel_tool_calls\":false}",
+        "{\"model\":\"gpt-5.6-sol\",\"reasoning\":null,\"parallel_tool_calls\":false}",
+        "{\"model\":\"gpt-5.4\",\"reasoning\":{\"context\":\"all_turns\"},\"parallel_tool_calls\":false}",
+        "{\"reasoning\":{\"context\":\"all_turns\"},\"parallel_tool_calls\":false}",
+    ] {
+        assert req(b).headers.get("x-openai-internal-codex-responses-lite") == .None
+    }
+}
+
+test "chatgpt-request.test.ts: takes no inbound headers" {
+    let r = req("{\"model\":\"gpt-5-codex\",\"authorization\":\"Bearer client-supplied\",\"cookie\":\"x\"}")
+    assert r.headers.get("authorization") == .Some("Bearer access-token-for-this-seat")
+    assert r.headers.names() == base()
+}
+
+test "chatgpt-request.test.ts: ignores a prompt_cache_key with invalid header characters" {
+    let r = req("{\"model\":\"gpt-5-codex\",\"prompt_cache_key\":\"bad\\nkey\\u0000value\"}")
+    assert r.headers.get("conversation_id") == .None
+    assert r.headers.get("session_id") == .None
+}
+
+test "Headers.set normalises and refuses as fetch does" {
+    let h = FetchHeaders.new()
+    h.set("X", " a\tb\t\r\n") catch { _ => {} }
+    assert h.get("x") == .Some("a\tb")
+    assert (try h.set("x", "\u{e9}")).is_ok()
+    assert (try h.set("x", "\u{100}")).is_err()
+    assert (try h.set("x", "a\u{b}b")).is_ok()
+}
+
+test "images request carries no beta and no stream accept" {
+    let r = build_codex_images_request(true, acct()) catch { _ => CodexRequest { url: "", headers: FetchHeaders.new() } }
+    assert r.url == "https://chatgpt.com/backend-api/codex/images/edits"
+    assert r.headers.names() == ["authorization", "chatgpt-account-id", "content-type", "originator"]
+}
+
+test "upstream-provider.test.ts: providerForModel" {
+    assert provider_for_model(.Some("gpt-5.5")) == .ChatGpt
+    assert provider_for_model(.Some(" GPT-5.4-nano ")) == .ChatGpt
+    assert provider_for_model(.Some("codex")) == .ChatGpt
+    assert provider_for_model(.Some("codex-mini")) == .ChatGpt
+    assert provider_for_model(.Some("codexx")) == .Claude
+    assert provider_for_model(.Some("o3")) == .ChatGpt
+    assert provider_for_model(.Some("o4-mini")) == .ChatGpt
+    assert provider_for_model(.Some("opus-4")) == .Claude
+    assert provider_for_model(.Some("o")) == .Claude
+    assert provider_for_model(.Some("claude-gpt-bridge")) == .Claude
+    assert provider_for_model(.None) == .Claude
+}
+
+test "upstream-backend.test.ts: image endpoints and the unknown-provider message" {
+    assert is_image_endpoint(.ImageEdits)
+    assert !is_image_endpoint(.Responses)
+    assert unknown_provider_message("chatgpt") == "No upstream backend is registered for provider \"chatgpt\""
+}

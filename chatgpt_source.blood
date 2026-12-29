@@ -1,0 +1,135 @@
+namespace blood_meridian.chatgpt
+
+// The credential-source contract the ChatGPT backend reads seats and access
+// tokens through (upstream/src/proxy/chatgpt/source.ts). Nothing here holds a
+// refresh token, and a seat view holds no token at all.
+
+/// `ChatGptCredentialMode` (source.ts:22).
+@derive(Copy, Eq, Show)
+pub enum ChatGptCredentialMode {
+    Owned
+    FollowExternal
+}
+
+/// The wire spelling of a mode.
+pub fn ChatGptCredentialMode.as_str(m: ChatGptCredentialMode) -> str {
+    match m {
+        .Owned => "owned",
+        .FollowExternal => "follow-external",
+    }
+}
+
+/// `SeatUnavailableReason` (source.ts:48).
+@derive(Copy, Eq, Show)
+pub enum SeatUnavailableReason {
+    Unknown
+    Disabled
+    CoolingDown
+    QuotaExhausted
+    NoToken
+    Expired
+    RequiresReauth
+    NoAuthority
+    Excluded
+}
+
+/// The wire spelling of a reason.
+pub fn SeatUnavailableReason.as_str(r: SeatUnavailableReason) -> str {
+    match r {
+        .Unknown => "unknown",
+        .Disabled => "disabled",
+        .CoolingDown => "cooling_down",
+        .QuotaExhausted => "quota_exhausted",
+        .NoToken => "no_token",
+        .Expired => "expired",
+        .RequiresReauth => "requires_reauth",
+        .NoAuthority => "no_authority",
+        .Excluded => "excluded",
+    }
+}
+
+/// A `Set<SeatUnavailableReason>` in insertion order.
+pub struct ReasonSet {
+    pub items: Vec<SeatUnavailableReason> = []
+}
+
+/// An empty set.
+pub fn ReasonSet.new() -> ReasonSet {
+    ReasonSet {}
+}
+
+/// `set.add(r)`.
+pub fn ReasonSet.add(mut s: ReasonSet, r: SeatUnavailableReason) {
+    for x in s.items {
+        if x == r { return }
+    }
+    s.items.push(r)
+}
+
+/// `set.has(r)`.
+pub fn ReasonSet.has(s: ReasonSet, r: SeatUnavailableReason) -> bool {
+    for x in s.items {
+        if x == r { return true }
+    }
+    false
+}
+
+/// `ChatGptSeatView` (source.ts:25): one seat as the dashboard may see it.
+@derive(Eq, Show)
+pub struct ChatGptSeatView {
+    pub id: str
+    pub email: Option<str> = .None
+    pub plan_type: Option<str> = .None
+    pub eligible: bool = true
+    pub reason: Option<SeatUnavailableReason> = .None
+    pub expires_at: Option<f64> = .None
+    /// owned only, and only when present.
+    pub renewal_retry_at: Option<f64> = .None
+    /// owned only, and only when the record has a history.
+    pub renewals: Option<Vec<ChatGptRenewal>> = .None
+    pub active: Option<bool> = .None
+    pub store_index: Option<u64> = .None
+}
+
+/// The view as `JSON.stringify` writes it (owned.ts `seats()` key order;
+/// external.ts writes its own keys in the same relative order).
+pub fn seat_view_json(v: ChatGptSeatView) -> std.json.Value {
+    let o = blood_meridian.openai.Obj.new()
+    o.set("id", .Str(v.id.clone()))
+    o.set("email", str_or_null(v.email))
+    o.set("planType", str_or_null(v.plan_type))
+    o.set("eligible", .Bool(v.eligible))
+    if v.reason is .Some(r) { o.set("reason", .Str(r.as_str())) }
+    o.set("expiresAt", num_or_null(v.expires_at))
+    if v.renewal_retry_at is .Some(x) { o.set("renewalRetryAt", blood_meridian.openai.num(x)) }
+    if v.renewals is .Some(rs) { o.set("renewals", renewals_json(rs)) }
+    if v.active is .Some(a) { o.set("active", .Bool(a)) }
+    if v.store_index is .Some(i) { o.set("storeIndex", blood_meridian.openai.num_u64(i)) }
+    o.finish()
+}
+
+/// `ChatGptServingAccount` (source.ts:63).
+@derive(Eq, Show)
+pub struct ChatGptServingAccount {
+    pub account_user_id: str
+    pub account_id: str
+    pub access_token: str
+}
+
+/// `SeatCredential` (source.ts:70).
+@derive(Eq, Show)
+pub enum SeatCredential {
+    Ok(ChatGptServingAccount)
+    Unavailable(SeatUnavailableReason)
+}
+
+/// `ChatGptConnectedAccount` (source.ts:158): what a sign-in hands the store.
+@derive(Eq, Show)
+pub struct ChatGptConnectedAccount {
+    pub account_user_id: str
+    pub account_id: str
+    pub email: Option<str>
+    pub refresh_token: str
+    pub access_token: str
+    pub expires_at: Option<f64>
+}

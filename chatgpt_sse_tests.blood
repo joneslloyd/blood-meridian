@@ -1,0 +1,165 @@
+namespace blood_meridian.chatgpt
+
+// Ported from upstream/src/__tests__/chatgpt-stream.test.ts and the tap and
+// aggregate cases of chatgpt-body-tap.test.ts. Chunks are fed as the reader
+// would deliver them; replay and cancellation belong to the I/O half.
+
+priv fn frame(event: str, extra: str) -> str {
+    let sep = if extra.len() > 0 { "," } else { "" }
+    "event: $event\ndata: {\"type\":\"$event\"$sep$extra}\n\n"
+}
+
+/// Runs a scan the way `sniffChatGptFailure` drives it over these chunks.
+priv fn sniff(chunks: [str], status: u16, content_type: str) -> Option<ChatGptFailure> {
+    if failure_for_status(status) is .Some(f) { return .Some(f) }
+    if !sniffs_content_type(.Some(content_type.clone())) { return .None }
+    let s = Sniffer.new(status)
+    for c in chunks {
+        let b = std.bytes.of_str(c)
+        match s.feed(b.view_of()) {
+            .Pending => {}
+            .Failed(f) => return .Some(f),
+            .Pass => return .None,
+        }
+    }
+    .None
+}
+
+priv fn created() -> str { frame("response.created", "") }
+priv fn prog() -> str { frame("response.in_progress", "") }
+priv fn failed() -> str { frame("response.failed", "\"response\":{\"status\":\"failed\"}") }
+
+priv fn sse_sniff(chunks: [str]) -> Option<ChatGptFailure> {
+    sniff(chunks, 200, "text/event-stream")
+}
+
+test "chatgpt-stream.test.ts: a failure hiding behind the preamble" {
+    assert sse_sniff([created(), failed()]) == .Some(ChatGptFailure { kind: .StreamFailed, status: 200 })
+    assert sse_sniff([created(), prog(), prog(), failed()]) == .Some(ChatGptFailure { kind: .StreamFailed, status: 200 })
+    let one = created()
+    one.push(prog())
+    one.push(failed())
+    assert sse_sniff([one]) == .Some(ChatGptFailure { kind: .StreamFailed, status: 200 })
+    let split = created()
+    split.push(failed())
+    let cut = split.len() / 2
+    assert sse_sniff([split[0..cut].clone(), split[cut..].clone()]) == .Some(ChatGptFailure { kind: .StreamFailed, status: 200 })
+    assert sse_sniff([created(), frame("error", "")]) == .Some(ChatGptFailure { kind: .StreamFailed, status: 200 })
+}
+
+test "chatgpt-stream.test.ts: once the client has seen output, it is theirs" {
+    assert sse_sniff([created(), frame("response.output_text.delta", "\"delta\":\"hello\""), failed()]) == .None
+    assert sse_sniff([created(), frame("response.function_call_arguments.delta", "\"delta\":\"{\""), failed()]) == .None
+    assert sse_sniff([created(), frame("response.output_item.added", ""), failed()]) == .None
+    assert sse_sniff([created(), frame("response.some.future.event", ""), failed()]) == .None
+    assert sse_sniff([created()]) == .None
+}
+
+test "chatgpt-stream.test.ts: stops buffering a preamble that never ends" {
+    let s = Sniffer.new(200)
+    let verdicts: u64 = 0
+    let b = std.bytes.of_str(prog())
+    loop (i: u64 = 0) {
+        if i >= 5000 { break }
+        if s.feed(b.view_of()) == .Pass { break }
+        verdicts += 1
+        continue(i + 1)
+    }
+    assert verdicts == 63
+}
+
+test "chatgpt-stream.test.ts: what the HTTP status alone decides" {
+    for p in [(401u16, ChatGptFailureKind.RequiresReauth), (403, .RequiresReauth), (429, .RateLimited), (500, .Transient), (502, .Transient), (503, .Transient), (529, .Transient)] {
+        assert failure_for_status(p.0) == .Some(ChatGptFailure { kind: p.1, status: p.0 })
+    }
+    for s in [400u16, 404, 422, 200] {
+        assert failure_for_status(s) == .None
+    }
+    assert sniff(["{\"id\":\"resp_1\"}"], 200, "application/json") == .None
+    assert !sniffs_content_type(.None)
+}
+
+test "chatgpt-stream.test.ts: a client request error in response.failed is output" {
+    let bad = frame("response.failed", "\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_request_error\",\"message\":\"Invalid value\"}}")
+    assert sse_sniff([created(), bad]) == .None
+    let leaky = frame("response.failed", "\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"trace-id 7f3a\"}}")
+    assert sse_sniff([created(), leaky]) == .Some(ChatGptFailure { kind: .StreamFailed, status: 200 })
+    assert sse_sniff([created(), "data: {\"type\":\"error\",\"code\":\"context_length_exceeded\"}\n\n"]) == .None
+    assert sse_sniff([created(), "data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_prompt\"}}\n\n"]) == .None
+}
+
+test "chatgpt-stream.test.ts: model refusals vs parameter validation errors" {
+    assert is_model_refusal(400, "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.")
+    assert is_model_refusal(404, "The model 'gpt-unknown' does not exist.")
+    assert !is_model_refusal(400, "Unsupported parameter: 'temperature' is not supported with this model.")
+    assert !is_model_refusal(400, "Invalid value for 'reasoning_effort': not supported with this model.")
+    assert !is_model_refusal(400, "models are not supported")
+    assert is_model_refusal(404, "MODEL NOT FOUND")
+    assert !is_model_refusal(500, "The model does not exist.")
+}
+
+test "frame names come from the event line, else the data type" {
+    assert frame_event_name("event: x\ndata: {\"type\":\"y\"}") == .Some("x")
+    assert frame_event_name("data: {\"type\":\"y\"}\nevent: x") == .Some("x")
+    assert frame_event_name("data: {\"type\":\"y\"}\ndata: {\"type\":\"z\"}") == .Some("y")
+    assert frame_event_name("data: null") == .None
+    assert frame_event_name("data: \ndata: {\"type\":\"z\"}") == .None
+    assert frame_event_name(": comment") == .None
+}
+
+test "TextDecoder streaming: held sequences, replacement and BOM" {
+    let d = Utf8Stream.new()
+    assert d.decode([0xef, 0xbb, 0xbf, 0x41]) == "A"
+    assert d.decode([0xef, 0xbb, 0xbf]) == "\u{feff}"
+    assert d.decode([0xe2, 0x82]) == ""
+    assert d.decode([0xac]) == "\u{20ac}"
+    assert d.decode([0xe0, 0x80, 0x41, 0xf0, 0x9f, 0x98]) == "\u{fffd}\u{fffd}A"
+    assert d.finish() == "\u{fffd}"
+}
+
+priv fn completed_stream() -> str {
+    let s: str = ""
+    s.push("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"output\":[]}}\n\n")
+    s.push("event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Thinking\"}\n\n")
+    s.push("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\n")
+    s.push("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"pong\"}\n\n")
+    s.push("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"pong\"}]}}\n\n")
+    s.push("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-6-luna\",\"output\":[],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":60},\"output_tokens\":20,\"output_tokens_details\":{\"reasoning_tokens\":12}}}}\n\n")
+    s
+}
+
+test "chatgpt-body-tap.test.ts: tap reports usage, first output and reasoning summaries" {
+    let b = std.bytes.of_str(completed_stream())
+    let cut = b.len() / 3
+    let t = Tap.new()
+    t.on_chunk(b[0..cut], 1001)
+    t.on_chunk(b[cut..], 1002)
+    assert t.on_end(1003)
+    assert t.summary.outcome == .Some("completed")
+    assert t.summary.model == .Some("gpt-6-luna")
+    assert t.summary.reasoning_summary_events == 1
+    assert t.summary.interrupted == .None
+    assert t.summary.usage == .Some(ChatGptUsage { input_tokens: 100.0, cached_input_tokens: 60.0, output_tokens: 20.0, reasoning_tokens: 12.0 })
+    assert t.summary.first_output_at.is_some()
+    assert !t.on_cancel()
+}
+
+test "chatgpt-body-tap.test.ts: reports a cancelled stream exactly once" {
+    let t = Tap.new()
+    t.on_chunk(std.bytes.of_str("event: response.created\n").view_of(), 1)
+    assert t.on_cancel()
+    assert !t.on_cancel()
+    assert t.summary.interrupted == .Some("cancelled")
+}
+
+test "chatgpt-body-tap.test.ts: aggregate rebuilds the empty terminal output" {
+    let b = std.bytes.of_str(completed_stream())
+    let a = Aggregator.new()
+    a.on_chunk(b[0..b.len() / 3])
+    a.on_chunk(b[b.len() / 3..])
+    let .Some(r) = a.finish() else { assert false; return }
+    assert blood_meridian.openai.stringify(r) == "{\"id\":\"r1\",\"model\":\"gpt-6-luna\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"pong\"}]}],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":60},\"output_tokens\":20,\"output_tokens_details\":{\"reasoning_tokens\":12}}}"
+    let n = Aggregator.new()
+    n.on_chunk(std.bytes.of_str("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{}}\n\n").view_of())
+    assert n.finish().is_none()
+}

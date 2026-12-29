@@ -1,0 +1,298 @@
+namespace blood_meridian.chatgpt
+
+// Read-only Codex usage (upstream/src/proxy/codex/usage.ts): which token may
+// be used, the request each read sends, and how each response is read. The
+// three GETs are the I/O half's.
+
+/// `USAGE_URL` (usage.ts).
+pub const CODEX_USAGE_URL: str = "https://chatgpt.com/backend-api/wham/usage"
+/// `RESET_CREDITS_URL` (usage.ts).
+pub const CODEX_RESET_CREDITS_URL: str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+/// `WORKSPACES_URL` (usage.ts).
+pub const CODEX_WORKSPACES_URL: str = "https://chatgpt.com/backend-api/wham/accounts/check"
+/// `DEFAULT_TIMEOUT_MS` (usage.ts).
+pub const CODEX_USAGE_TIMEOUT_MS: u64 = 10_000
+
+/// `CodexUsageError` (codex/types.ts), the remote ones included.
+@derive(Copy, Eq, Show)
+pub enum CodexUsageError {
+    NoToken
+    InvalidToken
+    TokenExpired
+    IdentityMismatch
+    Unauthorized
+    RateLimited
+    UpstreamError
+    InvalidResponse
+}
+
+/// The wire spelling of a usage error.
+pub fn CodexUsageError.as_str(e: CodexUsageError) -> str {
+    match e {
+        .NoToken => "no_token",
+        .InvalidToken => "invalid_token",
+        .TokenExpired => "token_expired",
+        .IdentityMismatch => "identity_mismatch",
+        .Unauthorized => "unauthorized",
+        .RateLimited => "rate_limited",
+        .UpstreamError => "upstream_error",
+        .InvalidResponse => "invalid_response",
+    }
+}
+
+/// `CodexCredentials` (usage.ts).
+@derive(Eq, Show)
+pub struct CodexCredentials {
+    pub account_id: Option<str> = .None
+    pub account_user_id: Option<str> = .None
+    pub access_token: Option<str> = .None
+    pub email: Option<str> = .None
+}
+
+/// `disagrees(expected, actual)`: only when both are present and differ.
+pub fn ids_disagree(expected: Option<str>, actual: Option<str>) -> bool {
+    if expected is .Some(e) {
+        if actual is .Some(a) { return e != a }
+    }
+    false
+}
+
+/// `usableToken(credentials, now)` (usage.ts): the token and its claims, or
+/// why it cannot be used.
+pub fn usable_token(c: CodexCredentials, now: f64) -> Result<(str, CodexTokenClaims), CodexUsageError> {
+    let .Some(t) = c.access_token else { return .Err(.NoToken) }
+    if t.len() == 0 { return .Err(.NoToken) }
+    let .Some(claims) = decode_codex_token(.Some(t.clone())) else { return .Err(.InvalidToken) }
+    if is_codex_token_expired(claims.expires_at, now) { return .Err(.TokenExpired) }
+    if ids_disagree(c.account_user_id, claims.account_user_id) { return .Err(.IdentityMismatch) }
+    if ids_disagree(c.account_id, claims.account_id) { return .Err(.IdentityMismatch) }
+    .Ok((t.clone(), claims))
+}
+
+/// `codexUserAgent()` (usage.ts): `platform` is `process.platform`, `release`
+/// `os.release()` and `arch` `process.arch`, as the I/O half reads them.
+pub fn codex_user_agent(platform: str, release: str, arch: str) -> str {
+    let os = if platform == "win32" { "Windows" } else if platform == "darwin" { "Mac OS" } else if platform == "linux" { "Linux" } else { platform.clone() }
+    let kept = std.bytes.Bytes.new()
+    for i in 0..release.len() {
+        let c = release.byte(i)
+        if c >= 0x20 && c <= 0x7e { kept.push_byte(c) }
+    }
+    let r = blood_meridian.openai.js_trim(kept.to_str() ?? "")
+    "codex_cli_rs/0.155.0 ($os $r; $arch) unknown"
+}
+
+/// `getJson`'s request headers (usage.ts), in fetch's sorted order. The
+/// account header is sent only when there is an account id.
+pub fn codex_usage_headers(token: str, account_id: Option<str>, user_agent: str) -> FetchHeaders fails { InvalidHeaderValue } {
+    let h = FetchHeaders.new()
+    h.set("Authorization", "Bearer $token")?
+    h.set("Accept", "application/json")?
+    h.set("OpenAI-Beta", "responses=experimental")?
+    h.set("originator", "codex_cli_rs")?
+    h.set("User-Agent", user_agent)?
+    if account_id is .Some(a) {
+        if a.len() > 0 { h.set("ChatGPT-Account-ID", a)? }
+    }
+    h
+}
+
+/// `classifyStatus(status)` (usage.ts) for a response that was not ok.
+pub fn classify_usage_status(status: u16) -> CodexUsageError {
+    if status == 401 || status == 403 { return .Unauthorized }
+    if status == 429 { return .RateLimited }
+    .UpstreamError
+}
+
+/// `normalizeWindows(rate_limit)` (usage.ts).
+pub fn normalize_usage_windows(rate_limit: Option<view std.json.Value>) -> Vec<CodexUsageWindow> {
+    let out: Vec<CodexUsageWindow> = []
+    if !is_record(rate_limit) { return out }
+    for key in ["primary_window", "secondary_window"] {
+        let w = blood_meridian.openai.get_opt(rate_limit, key)
+        if !is_record(w) { continue }
+        let used = finite_number(blood_meridian.openai.get_opt(w, "used_percent"))
+        let reset = finite_number(blood_meridian.openai.get_opt(w, "reset_at"))
+        if used.is_none() && reset.is_none() { continue }
+        let width = finite_number(blood_meridian.openai.get_opt(w, "limit_window_seconds"))
+        out.push(CodexUsageWindow {
+            window_type: codex_window_label(width),
+            utilization: if used is .Some(u) { .Some(u / 100.0) } else { .None },
+            resets_at: if reset is .Some(r) { .Some(r * 1000.0) } else { .None },
+            limit_window_seconds: width,
+        })
+    }
+    out
+}
+
+/// `normalizeCredits(credits)` (usage.ts).
+pub fn normalize_usage_credits(v: Option<view std.json.Value>) -> Option<CodexCredits> {
+    if !is_record(v) { return .None }
+    let b = blood_meridian.openai.get_opt(v, "balance")
+    let stated: str = if blood_meridian.openai.str_of(b) is .Some(s) {
+        blood_meridian.openai.js_trim(s.to_owned())
+    } else if blood_meridian.openai.number_opt(b) is .Some(n) {
+        js_num(n)
+    } else {
+        ""
+    }
+    let balance: Option<f64> = if stated == "" { .None } else if blood_meridian.config.js_number(stated) is .Some(n) { if n.is_nan() || n.is_infinite() { .None } else { .Some(n) } } else { .None }
+    .Some(CodexCredits {
+        has_credits: blood_meridian.openai.get_opt(v, "has_credits") is .Some(.Bool(true)),
+        unlimited: blood_meridian.openai.get_opt(v, "unlimited") is .Some(.Bool(true)),
+        overage_limit_reached: blood_meridian.openai.get_opt(v, "overage_limit_reached") is .Some(.Bool(true)),
+        balance,
+    })
+}
+
+/// `CodexAccountUsage` (usage.ts).
+pub struct CodexAccountUsage {
+    pub windows: Vec<CodexUsageWindow>
+    pub plan_type: Option<str>
+    pub email: Option<str>
+    pub credits: Option<CodexCredits>
+    pub fetched_at: f64
+}
+
+/// Reads a `/wham/usage` body (usage.ts `fetchCodexAccountUsage` after the
+/// GET): the usage, or `invalid_response` / `identity_mismatch`. The reset
+/// credits are read separately (`reset_credits`).
+pub fn read_usage_body(c: CodexCredentials, claims: CodexTokenClaims, body: Option<view std.json.Value>, now: f64) -> Result<CodexAccountUsage, CodexUsageError> {
+    if !is_record(body) { return .Err(.InvalidResponse) }
+    if ids_disagree(c.account_id, non_empty_str(blood_meridian.openai.get_opt(body, "account_id"))) { return .Err(.IdentityMismatch) }
+    if ids_disagree(claims.user_id, non_empty_str(blood_meridian.openai.get_opt(body, "user_id"))) { return .Err(.IdentityMismatch) }
+    let email = non_empty_str(blood_meridian.openai.get_opt(body, "email"))
+    .Ok(CodexAccountUsage {
+        windows: normalize_usage_windows(blood_meridian.openai.get_opt(body, "rate_limit")),
+        plan_type: non_empty_str(blood_meridian.openai.get_opt(body, "plan_type")),
+        email: if email.is_some() { email } else { c.email.clone() },
+        credits: normalize_usage_credits(blood_meridian.openai.get_opt(body, "credits")),
+        fetched_at: now,
+    })
+}
+
+/// `CodexResetCredit` (codex/types.ts).
+@derive(Eq, Show)
+pub struct CodexResetCredit {
+    pub expires_at: Option<f64>
+}
+
+/// `CodexResetCredits` (codex/types.ts).
+@derive(Eq, Show)
+pub struct CodexResetCredits {
+    pub available_count: Option<f64>
+    pub applicable_available_count: Option<f64>
+    pub listed_count: Option<f64>
+    pub credits: Option<Vec<CodexResetCredit>>
+    pub error: Option<CodexUsageError>
+}
+
+/// `collectResetCredits` (usage.ts): `summary` is the usage body's
+/// `rate_limit_reset_credits`; `detail_error` the reset-credits GET's error,
+/// else `detail` its parsed body. Expiry dates are read as V8's `Date.parse`
+/// reads ISO 8601 (`blood_meridian.routing.parse_iso_ms`).
+pub fn reset_credits(summary: Option<view std.json.Value>, detail_error: Option<CodexUsageError>, detail: Option<view std.json.Value>) -> CodexResetCredits {
+    let s: Option<view std.json.Value> = if is_record(summary) { summary } else { .None }
+    let available = finite_number(blood_meridian.openai.get_opt(s, "available_count"))
+    let applicable = finite_number(blood_meridian.openai.get_opt(s, "applicable_available_count"))
+    match detail_error {
+        .Some(e) => CodexResetCredits { available_count: available, applicable_available_count: applicable, listed_count: .None, credits: .None, error: .Some(e) },
+        .None => {
+            let b: Option<view std.json.Value> = if is_record(detail) { detail } else { .None }
+            let credits: Vec<CodexResetCredit> = []
+            if blood_meridian.openai.get_opt(b, "credits") is .Some(.List { items }) {
+                for i in 0..items.len() {
+                    let e: Option<view std.json.Value> = if items[i] is .Object { .. } { .Some(items[i]) } else { .None }
+                    if !blood_meridian.openai.is_str(blood_meridian.openai.get_opt(e, "status"), "available") { continue }
+                    let at: Option<f64> = if non_empty_str(blood_meridian.openai.get_opt(e, "expires_at")) is .Some(t) { blood_meridian.routing.parse_iso_ms(t) } else { .None }
+                    credits.push(CodexResetCredit { expires_at: at })
+                }
+            }
+            credits.sort_by { x, y =>
+                let a = x.expires_at ?? std.f64.INFINITY
+                let c = y.expires_at ?? std.f64.INFINITY
+                if a < c { Ordering.Less } else if a > c { Ordering.Greater } else { Ordering.Equal }
+            }
+            let stated: Option<f64> = if finite_number(blood_meridian.openai.get_opt(b, "available_count")) is .Some(n) {
+                if n >= 0.0 && std.f64.floor(n) == n { .Some(n) } else { .None }
+            } else { .None }
+            let listed = stated ?? credits.len().to_f64()
+            CodexResetCredits { available_count: available, applicable_available_count: applicable, listed_count: .Some(listed), credits: .Some(credits), error: .None }
+        }
+    }
+}
+
+/// `workspaceDisplayName(value)` (usage.ts): invisible and control
+/// characters dropped, whitespace runs folded, and cut to 64 characters with
+/// an ellipsis.
+pub fn workspace_display_name(v: Option<view std.json.Value>) -> Option<str> {
+    let .Some(s) = blood_meridian.openai.str_of(v) else { return .None }
+    let kept: Vec<u32> = []
+    let owned = s.to_owned()
+    for ch in owned.chars() {
+        let c: u32 = ch
+        let drop = c <= 0x1f || (c >= 0x7f && c <= 0x9f) || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0xfeff
+        if drop { continue }
+        if blood_meridian.openai.is_js_space(c) {
+            if kept.len() > 0 && kept[kept.len() - 1] == 0x20 { continue }
+            kept.push(0x20)
+        } else {
+            kept.push(c)
+        }
+    }
+    while kept.len() > 0 && kept[0] == 0x20 { kept = kept.slice(1, kept.len()) }
+    while kept.len() > 0 && kept[kept.len() - 1] == 0x20 { kept.truncate(kept.len() - 1) }
+    if kept.len() == 0 { return .None }
+    let n = kept.len()
+    let take = if n > 64 { 63 } else { n }
+    let out: str = ""
+    for i in 0..take { out.push(cp_text(kept[i])) }
+    if n > 64 { out.push("\u{2026}") }
+    .Some(out)
+}
+
+priv fn cp_text(c: u32) -> str {
+    let d = Utf8Stream.new()
+    d.bom_seen = true
+    let b: Vec<u8> = []
+    if c < 0x80 {
+        b.push(c.to_u8())
+    } else if c < 0x800 {
+        b.push((0xc0 | (c >> 6)).to_u8())
+        b.push((0x80 | (c & 0x3f)).to_u8())
+    } else if c < 0x10000 {
+        b.push((0xe0 | (c >> 12)).to_u8())
+        b.push((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        b.push((0x80 | (c & 0x3f)).to_u8())
+    } else {
+        b.push((0xf0 | (c >> 18)).to_u8())
+        b.push((0x80 | ((c >> 12) & 0x3f)).to_u8())
+        b.push((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        b.push((0x80 | (c & 0x3f)).to_u8())
+    }
+    d.decode(b.view_of())
+}
+
+/// `fetchCodexWorkspaceNames`'s reading of the accounts body (usage.ts):
+/// workspace id to display name, `.None` when the body is not a list.
+pub fn workspace_names(body: Option<view std.json.Value>) -> Option<Vec<(str, str)>> {
+    let b: Option<view std.json.Value> = if is_record(body) { body } else { .None }
+    let .Some(.List { items }) = blood_meridian.openai.get_opt(b, "accounts") else { return .None }
+    let out: Vec<(str, str)> = []
+    for i in 0..items.len() {
+        let a: Option<view std.json.Value> = if items[i] is .Object { .. } { .Some(items[i]) } else { .None }
+        let .Some(id) = non_empty_str(blood_meridian.openai.get_opt(a, "id")) else { continue }
+        let .Some(name) = workspace_display_name(blood_meridian.openai.get_opt(a, "name")) else { continue }
+        let st = blood_meridian.openai.get_opt(a, "structure")
+        if st.is_some() && !blood_meridian.openai.is_str(st, "workspace") { continue }
+        let found = false
+        for j in 0..out.len() {
+            if out[j].0 == id {
+                out[j] = (id.clone(), name.clone())
+                found = true
+            }
+        }
+        if !found { out.push((id, name)) }
+    }
+    .Some(out)
+}

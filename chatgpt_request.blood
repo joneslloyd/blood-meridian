@@ -1,0 +1,189 @@
+namespace blood_meridian.chatgpt
+
+// The outbound ChatGPT request, built from nothing
+// (upstream/src/proxy/chatgpt/request.ts). A header reaches the provider
+// because it is named here and for no other reason.
+
+const ORIGINATOR: str = "codex_cli_rs"
+const RESPONSES_BETA: str = "responses=experimental"
+const RESPONSES_LITE_HEADER: str = "x-openai-internal-codex-responses-lite"
+
+/// `CODEX_RESPONSES_URL` (request.ts:19).
+pub const CODEX_RESPONSES_URL: str = "https://chatgpt.com/backend-api/codex/responses"
+/// `CODEX_IMAGES_URLS.image_generations` (request.ts:26).
+pub const CODEX_IMAGE_GENERATIONS_URL: str = "https://chatgpt.com/backend-api/codex/images/generations"
+/// `CODEX_IMAGES_URLS.image_edits` (request.ts:27).
+pub const CODEX_IMAGE_EDITS_URL: str = "https://chatgpt.com/backend-api/codex/images/edits"
+
+/// A fetch `Headers` object: names lowercased, iterated in sorted order. A
+/// value is stored as `Headers.set` normalises it. A value with a code point
+/// above U+00FF is kept as text; the HTTP layer writes it as one Latin-1 byte
+/// per code point, as fetch does.
+pub struct FetchHeaders {
+    pub entries: Vec<(str, str)>
+}
+
+/// The `TypeError` `Headers.set` throws for a value it refuses.
+@derive(Eq, Show)
+pub struct InvalidHeaderValue {
+    pub name: str
+}
+
+/// An empty header set.
+pub fn FetchHeaders.new() -> FetchHeaders {
+    FetchHeaders { entries: [] }
+}
+
+/// `headers.get(name)`.
+pub fn FetchHeaders.get(h: FetchHeaders, name: str) -> Option<str> {
+    let n = blood_meridian.openai.ascii_lower(name)
+    for e in h.entries {
+        if e.0 == n { return .Some(e.1.clone()) }
+    }
+    .None
+}
+
+/// `[...headers.keys()]`, sorted as fetch iterates them.
+pub fn FetchHeaders.names(h: FetchHeaders) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in h.entries { out.push(e.0.clone()) }
+    out
+}
+
+/// `headers.set(name, value)`: strips leading and trailing HTTP whitespace,
+/// then refuses NUL, CR, LF, and any code point above U+00FF.
+pub fn FetchHeaders.set(mut h: FetchHeaders, name: str, value: str) fails { InvalidHeaderValue } {
+    let v = normalize_header_value(value)
+    if !is_valid_header_value(v) { fail InvalidHeaderValue { name: name.clone() } }
+    let n = blood_meridian.openai.ascii_lower(name)
+    for i in 0..h.entries.len() {
+        if h.entries[i].0 == n {
+            h.entries[i] = (n, v)
+            return
+        }
+    }
+    h.entries.push((n, v))
+    h.entries.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+/// `headers.delete(name)`.
+pub fn FetchHeaders.delete(mut h: FetchHeaders, name: str) {
+    let n = blood_meridian.openai.ascii_lower(name)
+    let kept: Vec<(str, str)> = []
+    for e in h.entries {
+        if e.0 != n { kept.push(e.clone()) }
+    }
+    h.entries = kept
+}
+
+priv fn is_http_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn normalize_header_value(v: str) -> str {
+    let a: u64 = 0
+    let b = v.len()
+    while a < b && is_http_space(v.byte(a)) { a += 1 }
+    while b > a && is_http_space(v.byte(b - 1)) { b -= 1 }
+    v[a..b].clone()
+}
+
+priv fn is_valid_header_value(v: str) -> bool {
+    for c in v.chars() {
+        if c == 0 || c == 0x0a || c == 0x0d || c > 0xff { return false }
+    }
+    true
+}
+
+/// `CodexRequestAccount` (request.ts:84).
+pub struct CodexRequestAccount {
+    /// The workspace, sent as the scope header.
+    pub account_id: str
+    pub access_token: str
+}
+
+/// `CodexRequestOptions` (request.ts:90).
+pub struct CodexRequestOptions {
+    pub send_organization_header: bool = false
+    pub organization_id: Option<str> = .None
+}
+
+/// `CodexRequest` (request.ts:100).
+pub struct CodexRequest {
+    pub url: str
+    pub headers: FetchHeaders
+}
+
+/// `RESPONSES_LITE_MODELS` (request.ts:37).
+priv fn is_responses_lite_model(m: str) -> bool {
+    for x in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.6-cyber", "gpt-6-astra", "gpt-daybreak-blue", "gpt-daybreak-red"] {
+        if x == m { return true }
+    }
+    false
+}
+
+/// `bodySupportsResponsesLite` (request.ts:64): both reads strict.
+priv fn body_supports_responses_lite(body: std.json.Value) -> bool {
+    if !(blood_meridian.openai.get(body, "parallel_tool_calls") is .Some(.Bool(false))) { return false }
+    let r = blood_meridian.openai.get(body, "reasoning")
+    if !blood_meridian.openai.is_object_like(r) { return false }
+    blood_meridian.openai.is_str(blood_meridian.openai.get_opt(r, "context"), "all_turns")
+}
+
+/// `buildCodexRequest(body, account, options)` (request.ts:105). `.None` is a
+/// `null` or `undefined` body. Fails where upstream's own `Headers.set`
+/// throws on the seat's token or account id; a bad cache key is dropped.
+pub fn build_codex_request(body: Option<view std.json.Value>, account: CodexRequestAccount, options: CodexRequestOptions) -> CodexRequest fails { InvalidHeaderValue } {
+    let headers = FetchHeaders.new()
+    headers.set("authorization", "Bearer ${account.access_token}")?
+    headers.set("chatgpt-account-id", account.account_id)?
+    headers.set("openai-beta", RESPONSES_BETA)?
+    headers.set("originator", ORIGINATOR)?
+    headers.set("accept", "text/event-stream")?
+    headers.set("content-type", "application/json")?
+    if body is .Some(b) {
+        if blood_meridian.openai.str_of(blood_meridian.openai.get(b, "model")) is .Some(model) {
+            if is_responses_lite_model(model.to_owned()) && body_supports_responses_lite(b) {
+                headers.set(RESPONSES_LITE_HEADER, "true")?
+            }
+        }
+        if blood_meridian.openai.str_of(blood_meridian.openai.get(b, "prompt_cache_key")) is .Some(key) {
+            if key.len() > 0 {
+                let k = key.to_owned()
+                let ok = (try {
+                    headers.set("conversation_id", k)?
+                    headers.set("session_id", k)?
+                }).is_ok()
+                if !ok {
+                    headers.delete("conversation_id")
+                    headers.delete("session_id")
+                }
+            }
+        }
+    }
+    if options.send_organization_header {
+        if options.organization_id is .Some(org) {
+            if org.len() > 0 { headers.set("openai-organization", org)? }
+        }
+    }
+    CodexRequest { url: CODEX_RESPONSES_URL, headers }
+}
+
+/// `buildCodexImagesRequest(operation, account)` (request.ts:142).
+pub fn build_codex_images_request(edits: bool, account: CodexRequestAccount) -> CodexRequest fails { InvalidHeaderValue } {
+    let headers = FetchHeaders.new()
+    headers.set("authorization", "Bearer ${account.access_token}")?
+    headers.set("chatgpt-account-id", account.account_id)?
+    headers.set("originator", ORIGINATOR)?
+    headers.set("content-type", "application/json")?
+    CodexRequest { url: if edits { CODEX_IMAGE_EDITS_URL } else { CODEX_IMAGE_GENERATIONS_URL }, headers }
+}
+
+/// The images URL for an endpoint, `.None` for a non-image one.
+pub fn codex_images_url(e: UpstreamEndpoint) -> Option<str> {
+    match e {
+        .ImageGenerations => .Some(CODEX_IMAGE_GENERATIONS_URL),
+        .ImageEdits => .Some(CODEX_IMAGE_EDITS_URL),
+        _ => .None,
+    }
+}

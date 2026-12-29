@@ -1,0 +1,389 @@
+namespace blood_meridian.chatgpt
+
+// owned: serving from Meridian's own ChatGPT store with refresh authority
+// (upstream/src/proxy/chatgpt/owned.ts). This holds the renewal schedule, the
+// access-refusal backoff, the seat views and the credential decisions; the
+// store reads, the lease and the refresher calls are the I/O half's.
+
+/// `ACCESS_TOKEN_BUFFER_MS` (owned.ts:31).
+pub const ACCESS_TOKEN_BUFFER_MS: f64 = 300_000.0
+/// `RENEWAL_PAUSE_MS` (owned.ts:39).
+pub const RENEWAL_PAUSE_MS: f64 = 21_600_000.0
+/// `ACCESS_REFUSAL_GIVE_UP_MS` (owned.ts:55).
+pub const ACCESS_REFUSAL_GIVE_UP_MS: f64 = 86_400_000.0
+/// `ACCESS_REFUSAL_QUIET_MS` (owned.ts:62).
+pub const ACCESS_REFUSAL_QUIET_MS: f64 = 21_600_000.0
+
+/// `ACCESS_REFUSAL_RETRY_MS` (owned.ts:48).
+pub fn access_refusal_retry_ms() -> Vec<f64> {
+    [300_000.0, 1_800_000.0, 7_200_000.0, 21_600_000.0]
+}
+
+/// `retryStep(attempts)` (owned.ts:80).
+pub fn retry_step(attempts: u64) -> f64 {
+    let steps = access_refusal_retry_ms()
+    let i = if attempts == 0 { 0 } else { attempts - 1 }
+    steps[std.num.min(i, steps.len() - 1)]
+}
+
+/// `CHATGPT_NO_ACCOUNT_MESSAGE` (owned.ts:155).
+pub const CHATGPT_NO_ACCOUNT_MESSAGE: str = "No ChatGPT account is connected to this Meridian. Connect one in its web UI: open /profiles, name the profile under \"Add a profile\", then choose \"Connect with ChatGPT\"."
+/// `READ_ONLY_MESSAGE` (owned.ts:153).
+pub const CHATGPT_READ_ONLY_MESSAGE: str = "MERIDIAN_CREDENTIALS_READONLY=1 \u{2014} this instance may not modify credentials."
+/// `connectAccount` without the lease (owned.ts:395).
+pub const CHATGPT_CONNECT_NO_LEASE_MESSAGE: str = "This Meridian does not hold the writer lease for its ChatGPT store, so it cannot save a sign-in."
+/// `removeAccount` without the lease (owned.ts:415).
+pub const CHATGPT_REMOVE_NO_LEASE_MESSAGE: str = "This Meridian does not hold the writer lease for its ChatGPT store, so it cannot remove a seat."
+
+/// `tokenIssuedAt(account)` (owned.ts:84).
+pub fn token_issued_at(access_token: Option<str>, token_rotated_at: Option<f64>) -> f64 {
+    if decode_codex_token(access_token) is .Some(c) {
+        if c.issued_at is .Some(i) { return i }
+    }
+    token_rotated_at ?? 0.0
+}
+
+/// `Math.round`: halves toward positive infinity.
+priv fn js_round(x: f64) -> f64 {
+    let f = std.f64.floor(x)
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
+/// `renewalDueAt(account, intervalMs)` (owned.ts:103).
+pub fn renewal_due_at(access_token: Option<str>, expires_at: Option<f64>, interval_ms: Option<f64>) -> f64 {
+    let .Some(token) = access_token else { return 0.0 }
+    if token.len() == 0 { return 0.0 }
+    let .Some(exp) = expires_at else { return 0.0 }
+    let latest = exp - ACCESS_TOKEN_BUFFER_MS
+    let issued: Option<f64> = if decode_codex_token(.Some(token.clone())) is .Some(c) { c.issued_at } else { .None }
+    let .Some(i) = issued else { return latest }
+    if interval_ms is .Some(n) { return std.num.min(i + n, latest) }
+    js_round(i + (exp - i) * 0.8)
+}
+
+/// The log line for a failed renewal look (owned.ts:122).
+pub fn renewal_schedule_failure_log(message: str) -> str {
+    "[chatgpt] renewing a seat ahead of expiry failed: $message"
+}
+
+/// `AccessRefusal` (owned.ts:64).
+@derive(Eq, Show)
+pub struct AccessRefusal {
+    pub first_refused_at: f64
+    pub refused_at: f64
+    pub accepted_at: Option<f64> = .None
+    pub exhausted: bool = false
+    pub attempts: u64 = 0
+    pub last_attempt_at: Option<f64> = .None
+    pub next_at: Option<f64> = .None
+}
+
+/// The owned source's mutable state: the refusal runs per seat and the
+/// renewal pause.
+pub struct OwnedState {
+    pub refusals: Vec<(str, AccessRefusal)> = []
+    pub renewal_paused_until: f64 = 0.0
+}
+
+/// A fresh state.
+pub fn OwnedState.new() -> OwnedState {
+    OwnedState {}
+}
+
+priv fn refusal_index(s: OwnedState, seat: str) -> Option<u64> {
+    for i in 0..s.refusals.len() {
+        if s.refusals[i].0 == seat { return .Some(i) }
+    }
+    .None
+}
+
+priv fn drop_refusal(mut s: OwnedState, seat: str) {
+    let kept: Vec<(str, AccessRefusal)> = []
+    for r in s.refusals {
+        if r.0 != seat { kept.push(r.clone()) }
+    }
+    s.refusals = kept
+}
+
+/// The seat's refusal as it stands (`refusalOf`, owned.ts:189). A token
+/// issued since the last refusal counts as the renewal attempt.
+pub fn OwnedState.refusal_of(mut s: OwnedState, a: ChatGptAccount) -> Option<AccessRefusal> {
+    let .Some(i) = refusal_index(s, a.account_user_id) else { return .None }
+    let issued = token_issued_at(a.access_token, a.token_rotated_at)
+    let k = s.refusals[i].1.clone()
+    if k.exhausted && issued > k.refused_at {
+        drop_refusal(mut s, a.account_user_id)
+        return .None
+    }
+    if k.next_at.is_some() && issued > k.refused_at {
+        k.attempts += 1
+        k.last_attempt_at = .Some(issued)
+        k.next_at = .None
+    }
+    s.refusals[i] = (a.account_user_id.clone(), k.clone())
+    .Some(k)
+}
+
+priv fn set_refusal(mut s: OwnedState, seat: str, move k: AccessRefusal) {
+    if refusal_index(s, seat) is .Some(i) {
+        s.refusals[i] = (seat.clone(), k)
+    } else {
+        s.refusals.push((seat.clone(), k))
+    }
+}
+
+/// `schedule(seat, known, at)` (owned.ts:220): the next renewal, or giving up
+/// a day after the first refusal. Returns the line logged on giving up.
+priv fn schedule_refusal(mut k: AccessRefusal, seat: str, at: f64) -> Option<str> {
+    if at - k.first_refused_at <= ACCESS_REFUSAL_GIVE_UP_MS {
+        k.next_at = .Some(at)
+        return .None
+    }
+    k.next_at = .None
+    k.exhausted = true
+    .Some("[chatgpt] chatgpt.com kept refusing account $seat's access token for 24 hours after ${k.attempts} renewals; it needs a sign-in")
+}
+
+/// `afterRefusalRenewal(seat, outcome)` (owned.ts:205). `now` is read once
+/// for the attempt and once for the retry, as upstream does; pass the same
+/// value twice when they agree. Returns a line to log on stderr, if any.
+pub fn OwnedState.after_refusal_renewal(mut s: OwnedState, seat: str, outcome: RefreshOutcome, now_attempt: f64, now_retry: f64) -> Option<str> {
+    let .Some(i) = refusal_index(s, seat) else { return .None }
+    let ends = match outcome {
+        .RequiresReauth { .. } => true,
+        .Unavailable { reason, .. } => reason == .UnknownAccount,
+        _ => false,
+    }
+    if ends {
+        drop_refusal(mut s, seat)
+        return .None
+    }
+    let k = s.refusals[i].1.clone()
+    k.attempts += 1
+    k.last_attempt_at = .Some(now_attempt)
+    let log: Option<str> = .None
+    if outcome is .Refreshed { .. } {
+        k.next_at = .None
+    } else {
+        log = schedule_refusal(mut k, seat, now_retry + retry_step(k.attempts))
+    }
+    s.refusals[i] = (seat.clone(), k)
+    log
+}
+
+/// `accessRefused(seat, observedAt)` (owned.ts:430). `account` is the store's
+/// record, `.None` when absent. Returns the lines logged: stdout first, then
+/// any stderr line from giving up.
+pub fn OwnedState.access_refused(mut s: OwnedState, account: Option<ChatGptAccount>, observed_at: f64, now: f64, read_only: bool) -> Vec<str> {
+    let logs: Vec<str> = []
+    if read_only { return logs }
+    let .Some(a) = account else { return logs }
+    if a.exchange_started_at.is_some() || observed_at < token_issued_at(a.access_token, a.token_rotated_at) { return logs }
+    let seat = a.account_user_id.clone()
+    let known = s.refusal_of(a)
+    if known is .Some(k) {
+        if k.accepted_at.is_some() && observed_at - k.refused_at >= ACCESS_REFUSAL_QUIET_MS {
+            drop_refusal(mut s, seat)
+            known = .None
+        }
+    }
+    let .Some(k) = known else {
+        set_refusal(mut s, seat, AccessRefusal { first_refused_at: observed_at, refused_at: observed_at, next_at: .Some(now) })
+        logs.push("[chatgpt] chatgpt.com refused account $seat's access token; renewing it")
+        return logs
+    }
+    k.refused_at = std.num.max(k.refused_at, observed_at)
+    k.accepted_at = .None
+    if k.exhausted || k.next_at.is_some() {
+        set_refusal(mut s, seat, k)
+        return logs
+    }
+    let at = if k.last_attempt_at is .Some(l) { std.num.max(now, l + retry_step(k.attempts)) } else { now }
+    let give_up = schedule_refusal(mut k, seat, at)
+    let next = k.next_at
+    let attempts = k.attempts
+    set_refusal(mut s, seat, k)
+    if give_up is .Some(g) { logs.push(g) }
+    let .Some(n) = next else { return logs }
+    if attempts == 0 {
+        logs.push("[chatgpt] chatgpt.com refused account $seat's access token again; renewing it")
+    } else {
+        logs.push("[chatgpt] chatgpt.com refused account $seat's renewed access token too; renewing again at ${iso_string(n)}")
+    }
+    logs
+}
+
+/// `accessAccepted(seat, observedAt)` (owned.ts:454). Returns the line logged.
+pub fn OwnedState.access_accepted(mut s: OwnedState, seat: str, observed_at: f64) -> Option<str> {
+    let .Some(i) = refusal_index(s, seat) else { return .None }
+    let k = s.refusals[i].1.clone()
+    if observed_at <= (k.last_attempt_at ?? k.refused_at) { return .None }
+    if observed_at - k.refused_at >= ACCESS_REFUSAL_QUIET_MS {
+        drop_refusal(mut s, seat)
+        return .None
+    }
+    let log: Option<str> = if k.accepted_at.is_none() && k.attempts > 0 {
+        .Some("[chatgpt] chatgpt.com accepts account $seat's access token again")
+    } else {
+        .None
+    }
+    k.accepted_at = .Some(observed_at)
+    k.next_at = .None
+    s.refusals[i] = (seat.clone(), k)
+    log
+}
+
+/// One seat due for renewal (owned.ts:240).
+@derive(Eq, Show)
+pub struct RenewalCandidate {
+    pub seat: str
+    pub at: f64
+    /// The refusal that made it due, when its retry is what fell due.
+    pub refusal: Option<AccessRefusal>
+}
+
+/// The seats due in a renewal pass, most overdue first (owned.ts:236-246).
+/// `.None` when the pass does nothing at all (no refresher, no lease, or
+/// paused); the I/O half answers `{ due: [], outcome: null }` then.
+pub fn OwnedState.renewal_candidates(mut s: OwnedState, accounts: [ChatGptAccount], intervals: [(str, f64)], now: f64, authority: bool) -> Option<Vec<RenewalCandidate>> {
+    if !authority || now < s.renewal_paused_until { return .None }
+    let due: Vec<RenewalCandidate> = []
+    for a in accounts {
+        if a.exchange_started_at.is_some() { continue }
+        let interval: Option<f64> = .None
+        for e in intervals {
+            if e.0 == a.account_user_id { interval = .Some(e.1) }
+        }
+        let scheduled = renewal_due_at(a.access_token, a.expires_at, interval)
+        let refusal = s.refusal_of(a)
+        let retry = if refusal is .Some(r) { r.next_at ?? std.f64.INFINITY } else { std.f64.INFINITY }
+        let at = std.num.min(scheduled, retry)
+        if at <= now {
+            due.push(RenewalCandidate { seat: a.account_user_id.clone(), at, refusal: if retry <= now { refusal } else { .None } })
+        }
+    }
+    due.sort_by { x, y => if x.at < y.at { Ordering.Less } else if x.at > y.at { Ordering.Greater } else { Ordering.Equal } }
+    .Some(due)
+}
+
+/// The line logged before renewing the first candidate (owned.ts:251).
+pub fn renewal_start_log(first: RenewalCandidate, due_count: u64, interval_ms: Option<f64>) -> str {
+    let more = due_count - 1
+    if first.refusal is .Some(r) {
+        return "[chatgpt] renewing account ${first.seat}: chatgpt.com refused its access token (attempt ${r.attempts + 1}; $more more due)"
+    }
+    let cadence = if interval_ms is .Some(i) { "; its own interval ${js_num(i / 3_600_000.0)}h" } else { "" }
+    "[chatgpt] renewing account ${first.seat} ahead of expiry (due since ${iso_string(first.at)}$cadence; $more more due)"
+}
+
+/// After the pass's exchange (owned.ts:259): an unverifiable failure pauses
+/// renewing ahead of expiry for six hours. Returns the stderr line.
+pub fn OwnedState.after_renewal_pass(mut s: OwnedState, outcome: RefreshOutcome, now: f64) -> Option<str> {
+    if outcome is .RequiresReauth { reason, .. } {
+        if reason == .Unverifiable {
+            s.renewal_paused_until = now + RENEWAL_PAUSE_MS
+            return .Some("[chatgpt] renewing ahead of expiry paused until ${iso_string(s.renewal_paused_until)}: the provider failed an exchange")
+        }
+    }
+    .None
+}
+
+/// `exchangeOut(account)` (owned.ts:273). `lease_holder` is whether this
+/// process holds the lease with a refresher, and `exchanging` that
+/// refresher's own answer for the seat.
+pub fn exchange_out(a: ChatGptAccount, lease_holder: bool, exchanging: bool, now: f64) -> bool {
+    let .Some(started) = a.exchange_started_at else { return false }
+    if lease_holder { return exchanging }
+    let age = now - started
+    age >= 0.0 && age < EXCHANGE_TIMEOUT_MS.to_f64() + 5_000.0
+}
+
+/// `seats()` for one record at `index` (owned.ts:287). `exchange_in_flight`
+/// is `exchange_out` for it; `retry_at` the refusal's `next_at` when the seat
+/// is not pending (`refusal_of`).
+pub fn owned_seat_view(a: ChatGptAccount, index: u64, exchange_in_flight: bool, retry_at: Option<f64>) -> ChatGptSeatView {
+    let pending = a.exchange_started_at.is_some() && !exchange_in_flight
+    let plan: Option<str> = if decode_codex_token(a.access_token) is .Some(c) { c.plan_type } else { .None }
+    ChatGptSeatView {
+        id: a.account_user_id.clone(),
+        email: a.email.clone(),
+        plan_type: plan,
+        eligible: !pending,
+        reason: if pending { .Some(.RequiresReauth) } else { .None },
+        expires_at: a.expires_at,
+        renewal_retry_at: if pending { .None } else { retry_at },
+        renewals: a.renewals.clone(),
+        active: .Some(index == 0),
+        store_index: .Some(index),
+    }
+}
+
+/// What `credentials(seat)` does with the record (owned.ts:309).
+@derive(Eq, Show)
+pub enum OwnedCredentialStep {
+    Answer(SeatCredential)
+    /// The token is within the buffer of expiry: refresh, then
+    /// `owned_refreshed_credential`.
+    Refresh
+}
+
+/// The credential decision. `account` is the record read (from the reader
+/// when read-only, else from the leased store); `authority` is whether the
+/// store, refresher and lease are all held.
+pub fn owned_credential_step(seat: str, account: Option<ChatGptAccount>, read_only: bool, authority: bool, now: f64) -> OwnedCredentialStep {
+    if !read_only && !authority { return .Answer(.Unavailable(.NoAuthority)) }
+    let .Some(a) = account else { return .Answer(.Unavailable(.Unknown)) }
+    if a.access_token is .Some(t) {
+        if a.expires_at is .Some(e) {
+            if e - now > ACCESS_TOKEN_BUFFER_MS {
+                return .Answer(.Ok(ChatGptServingAccount { account_user_id: seat.clone(), account_id: a.account_id.clone(), access_token: t.clone() }))
+            }
+        }
+    }
+    if read_only { return .Answer(.Unavailable(.NoAuthority)) }
+    .Refresh
+}
+
+/// The credential once the refresh answered (owned.ts:330).
+pub fn owned_refreshed_credential(seat: str, account_id: str, outcome: RefreshOutcome) -> SeatCredential {
+    match outcome {
+        .Refreshed { access_token, .. } => .Ok(ChatGptServingAccount { account_user_id: seat.clone(), account_id: account_id.clone(), access_token: access_token.clone() }),
+        .RequiresReauth { .. } => .Unavailable(.RequiresReauth),
+        _ => .Unavailable(.NoAuthority),
+    }
+}
+
+/// `describeUnavailable(reasons)` (owned.ts:360).
+pub fn owned_describe_unavailable(account_count: u64, read_only: bool, reasons: ReasonSet) -> str {
+    if account_count == 0 { return CHATGPT_NO_ACCOUNT_MESSAGE }
+    if read_only && reasons.has(.NoAuthority) {
+        return "This Meridian is read-only (MERIDIAN_CREDENTIALS_READONLY=1): it serves its ChatGPT accounts' access tokens but never renews them, and the instance that owns its store has not renewed these."
+    }
+    if reasons.has(.NoAuthority) { return "This Meridian does not hold refresh authority for its ChatGPT accounts." }
+    if reasons.has(.RequiresReauth) { return "Every ChatGPT account this Meridian owns needs an interactive login." }
+    "Every ChatGPT account this Meridian owns is spent or unavailable."
+}
+
+/// `connectAccount`'s mutation (owned.ts:399): a new sign-in replaces the
+/// credential chain and any stamp, and keeps the seat's renewal history,
+/// listed first.
+pub fn connect_account(current: Option<ChatGptAccount>, c: ChatGptConnectedAccount, now: f64) -> ChatGptAccount {
+    let renewals: Option<Vec<ChatGptRenewal>> = .None
+    let email: Option<str> = c.email.clone()
+    if current is .Some(cur) {
+        renewals = cur.renewals.clone()
+        if email.is_none() { email = cur.email.clone() }
+    }
+    ChatGptAccount {
+        renewals_first: renewals.is_some(),
+        renewals,
+        account_user_id: c.account_user_id.clone(),
+        account_id: c.account_id.clone(),
+        email,
+        refresh_token: c.refresh_token.clone(),
+        access_token: .Some(c.access_token.clone()),
+        expires_at: c.expires_at,
+        token_rotated_at: .Some(now),
+        exchange_started_at: .None,
+    }
+}

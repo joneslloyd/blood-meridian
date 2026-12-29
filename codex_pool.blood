@@ -1,0 +1,150 @@
+namespace blood_meridian.chatgpt
+
+// The oc-codex-multi-auth account pool, read-only (upstream/src/proxy/codex/pool.ts).
+// The file read is the I/O half's; this parses what it read.
+
+const POOL_FILE_NAME: str = "oc-codex-multi-auth-accounts.json"
+
+/// `CodexPoolError` (codex/types.ts).
+@derive(Copy, Eq, Show)
+pub enum CodexPoolError {
+    NotConfigured
+    PoolUnreadable
+    InvalidPool
+}
+
+/// The wire spelling of a pool error.
+pub fn CodexPoolError.as_str(e: CodexPoolError) -> str {
+    match e {
+        .NotConfigured => "not_configured",
+        .PoolUnreadable => "pool_unreadable",
+        .InvalidPool => "invalid_pool",
+    }
+}
+
+/// `CodexPoolAccount` (pool.ts:30). The access token is never logged.
+@derive(Eq, Show)
+pub struct CodexPoolAccount {
+    pub account_id: Option<str> = .None
+    pub account_user_id: Option<str> = .None
+    pub organization_id: Option<str> = .None
+    pub email: Option<str> = .None
+    pub account_label: Option<str> = .None
+    pub plan_type: Option<str> = .None
+    pub access_token: Option<str> = .None
+    pub expires_at: Option<f64> = .None
+    pub enabled: bool = true
+}
+
+/// `CodexPool` (pool.ts:52).
+@derive(Eq, Show)
+pub struct CodexPool {
+    pub path: str
+    pub accounts: Vec<CodexPoolAccount>
+}
+
+/// `codexPoolPath()` (pool.ts:66): `MERIDIAN_CODEX_POOL_PATH` when non-empty.
+pub fn codex_pool_path(env: blood_meridian.config.Env, home: str) -> str {
+    if env.non_empty("MERIDIAN_CODEX_POOL_PATH") is .Some(p) { return p }
+    blood_meridian.config.node_join(blood_meridian.config.node_join(home, ".opencode"), POOL_FILE_NAME)
+}
+
+/// What the I/O half found at the pool path.
+@derive(Eq, Show)
+pub enum PoolFile {
+    Missing
+    /// `existsSync` or `readFileSync` threw.
+    Unreadable
+    Text(str)
+}
+
+/// `readCodexPool()` (pool.ts:80) after the read.
+pub fn parse_codex_pool(path: str, file: PoolFile) -> Result<CodexPool, CodexPoolError> {
+    let text = match file {
+        .Missing => return .Err(.NotConfigured),
+        .Unreadable => return .Err(.PoolUnreadable),
+        .Text(t) => t.clone(),
+    }
+    let root = blood_meridian.openai.parse(text) catch { _ => return .Err(.PoolUnreadable) }
+    if !(root is .Object { .. }) { return .Err(.InvalidPool) }
+    let v = blood_meridian.openai.get(root, "version")
+    let ok = if blood_meridian.openai.number_opt(v) is .Some(n) { n == 3.0 } else { false }
+    if !ok { return .Err(.InvalidPool) }
+    let .Some(.List { items }) = blood_meridian.openai.get(root, "accounts") else { return .Err(.InvalidPool) }
+    let accounts: Vec<CodexPoolAccount> = []
+    for i in 0..items.len() {
+        if to_pool_account(items[i]) is .Some(a) { accounts.push(a) }
+    }
+    .Ok(CodexPool { path: path.clone(), accounts })
+}
+
+priv fn to_pool_account(v: std.json.Value) -> Option<CodexPoolAccount> {
+    if !(v is .Object { .. }) { return .None }
+    let o: Option<view std.json.Value> = .Some(v)
+    let account_id = non_empty_str(blood_meridian.openai.get_opt(o, "accountId"))
+    let account_user_id = non_empty_str(blood_meridian.openai.get_opt(o, "accountUserId"))
+    let email = non_empty_str(blood_meridian.openai.get_opt(o, "email"))
+    if account_id.is_none() && account_user_id.is_none() && email.is_none() { return .None }
+    .Some(CodexPoolAccount {
+        account_id,
+        account_user_id,
+        organization_id: non_empty_str(blood_meridian.openai.get_opt(o, "organizationId")),
+        email,
+        account_label: non_empty_str(blood_meridian.openai.get_opt(o, "accountLabel")),
+        plan_type: non_empty_str(blood_meridian.openai.get_opt(o, "planType")),
+        access_token: non_empty_str(blood_meridian.openai.get_opt(o, "accessToken")),
+        expires_at: finite_number(blood_meridian.openai.get_opt(o, "expiresAt")),
+        enabled: !(blood_meridian.openai.get_opt(o, "enabled") is .Some(.Bool(false))),
+    })
+}
+
+/// `codexAccountIdentity(account)` (pool.ts:120): a label that names a seat
+/// without its token. Ids are ASCII, so the last six characters are bytes.
+pub fn codex_account_identity(email: Option<str>, account_id: Option<str>) -> str {
+    let suffix: Option<str> = .None
+    if account_id is .Some(id) {
+        if id.len() > 0 {
+            suffix = .Some(if id.len() > 6 { "id:${id[id.len() - 6..]}" } else { "id:$id" })
+        }
+    }
+    let e: Option<str> = if email is .Some(x) { if x.len() > 0 { .Some(x.clone()) } else { .None } } else { .None }
+    if e is .Some(x) {
+        if suffix is .Some(s) { return "$x, $s" }
+        return x.clone()
+    }
+    if suffix is .Some(s) { return s.clone() }
+    "unknown account"
+}
+
+/// The pool as JSON, the shape `usagePool()` hands the usage service.
+pub fn codex_pool_account_json(a: CodexPoolAccount) -> std.json.Value {
+    let o = blood_meridian.openai.Obj.new()
+    o.set("accountId", str_or_null(a.account_id))
+    o.set("accountUserId", str_or_null(a.account_user_id))
+    o.set("organizationId", str_or_null(a.organization_id))
+    o.set("email", str_or_null(a.email))
+    o.set("accountLabel", str_or_null(a.account_label))
+    o.set("planType", str_or_null(a.plan_type))
+    o.set("accessToken", str_or_null(a.access_token))
+    o.set("expiresAt", num_or_null(a.expires_at))
+    o.set("enabled", .Bool(a.enabled))
+    o.finish()
+}
+
+/// `usagePool()` for the owned store (owned.ts:347): each record as a pool
+/// account, its plan from its token.
+pub fn owned_usage_pool(store_path: str, accounts: [ChatGptAccount]) -> CodexPool {
+    let out: Vec<CodexPoolAccount> = []
+    for a in accounts {
+        let plan: Option<str> = if decode_codex_token(a.access_token) is .Some(c) { c.plan_type } else { .None }
+        out.push(CodexPoolAccount {
+            account_user_id: .Some(a.account_user_id.clone()),
+            account_id: .Some(a.account_id.clone()),
+            email: a.email.clone(),
+            access_token: a.access_token.clone(),
+            expires_at: a.expires_at,
+            plan_type: plan,
+        })
+    }
+    CodexPool { path: store_path.clone(), accounts: out }
+}

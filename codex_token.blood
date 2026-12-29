@@ -1,0 +1,110 @@
+namespace blood_meridian.chatgpt
+
+// Codex access-token claim reading (upstream/src/proxy/codex/token.ts).
+// Signature-free on purpose: the claims label a card and decide renewal
+// times, nothing else. A malformed token yields `.None`, never a failure.
+
+const AUTH_CLAIM_NAMESPACE: str = "https://api.openai.com/auth"
+
+/// `CodexTokenClaims` (token.ts:26).
+@derive(Eq, Show)
+pub struct CodexTokenClaims {
+    /// `chatgpt_account_id`: not unique across seats.
+    pub account_id: Option<str>
+    /// `chatgpt_account_user_id`: the seat.
+    pub account_user_id: Option<str>
+    pub user_id: Option<str>
+    pub plan_type: Option<str>
+    /// `exp` in epoch milliseconds.
+    pub expires_at: Option<f64>
+    /// `iat` in epoch milliseconds.
+    pub issued_at: Option<f64>
+}
+
+priv fn b64_value(c: u8) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u32()) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u32() + 26) }
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32() + 52) }
+    if c == '+' || c == '-' { return .Some(62) }
+    if c == '/' || c == '_' { return .Some(63) }
+    .None
+}
+
+/// `Buffer.from(s, "base64url")`: either alphabet, any other character
+/// skipped, stopping at the first `=`, and a trailing lone character dropped.
+pub fn node_base64_decode(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '=' { break }
+        let .Some(v) = b64_value(c) else { continue }
+        acc = ((acc << 6) | v) & 0xffffff
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+/// `buffer.toString("utf-8")`: invalid sequences become U+FFFD and a
+/// byte-order mark is kept.
+pub fn node_utf8_string(bytes: [u8]) -> str {
+    let d = Utf8Stream.new()
+    d.bom_seen = true
+    let s = d.decode(bytes)
+    s.push(d.finish())
+    s
+}
+
+priv fn claim_str(v: Option<view std.json.Value>) -> Option<str> {
+    non_empty_str(v)
+}
+
+/// `decodeCodexToken(accessToken)` (token.ts:41).
+pub fn decode_codex_token(access_token: Option<str>) -> Option<CodexTokenClaims> {
+    let .Some(t) = access_token else { return .None }
+    if t.len() == 0 { return .None }
+    let parts = t.split(".")
+    if parts.len() != 3 { return .None }
+    if parts[1].len() == 0 { return .None }
+    let text = node_utf8_string(node_base64_decode(parts[1]).view_of())
+    let payload = blood_meridian.openai.parse(text) catch { _ => return .None }
+    if !(payload is .Object { .. }) { return .None }
+    let auth = blood_meridian.openai.get(payload, AUTH_CLAIM_NAMESPACE)
+    let a: Option<view std.json.Value> = if is_record(auth) { auth } else { .None }
+    let exp = finite_number(blood_meridian.openai.get(payload, "exp"))
+    let iat = finite_number(blood_meridian.openai.get(payload, "iat"))
+    .Some(CodexTokenClaims {
+        account_id: claim_str(blood_meridian.openai.get_opt(a, "chatgpt_account_id")),
+        account_user_id: claim_str(blood_meridian.openai.get_opt(a, "chatgpt_account_user_id")),
+        user_id: claim_str(blood_meridian.openai.get_opt(a, "chatgpt_user_id")),
+        plan_type: claim_str(blood_meridian.openai.get_opt(a, "chatgpt_plan_type")),
+        expires_at: if exp is .Some(x) { .Some(x * 1000.0) } else { .None },
+        issued_at: if iat is .Some(x) { .Some(x * 1000.0) } else { .None },
+    })
+}
+
+/// The claims as `JSON.stringify` writes them, `null` for `.None`.
+pub fn codex_token_claims_json(c: Option<CodexTokenClaims>) -> std.json.Value {
+    let .Some(x) = c else { return .Null }
+    let o = blood_meridian.openai.Obj.new()
+    o.set("accountId", str_or_null(x.account_id))
+    o.set("accountUserId", str_or_null(x.account_user_id))
+    o.set("userId", str_or_null(x.user_id))
+    o.set("planType", str_or_null(x.plan_type))
+    o.set("expiresAt", num_or_null(x.expires_at))
+    o.set("issuedAt", num_or_null(x.issued_at))
+    o.finish()
+}
+
+/// `isCodexTokenExpired(expiresAt, nowMs)` (token.ts:66): an unknown expiry
+/// is not an expired one.
+pub fn is_codex_token_expired(expires_at: Option<f64>, now_ms: f64) -> bool {
+    let .Some(e) = expires_at else { return false }
+    if e.is_nan() || e.is_infinite() { return false }
+    e <= now_ms
+}

@@ -1,0 +1,193 @@
+namespace blood_meridian.chatgpt
+
+// The ChatGPT half of `/health` (upstream/src/proxy/chatgpt/health.ts), the
+// fetch-failure diagnostic (chatgpt/dispatchFailure.ts), and the fixed texts
+// of the /providers card (backends/chatgptStatus.ts, providerStatus.ts).
+
+/// `FETCH_ERROR_NAMES` and `FETCH_ERROR_CODES` (dispatchFailure.ts:1).
+priv fn allowed_error_name(n: str) -> bool {
+    str_in(["Error", "TypeError", "AbortError", "TimeoutError"], n)
+}
+
+priv fn allowed_error_code(c: str) -> bool {
+    str_in(["ABORT_ERR", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EPIPE", "ETIMEDOUT", "UND_ERR_ABORTED", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET", "ConnectionRefused", "FailedToOpenSocket"], c)
+}
+
+/// What the I/O half knows of a thrown fetch error.
+pub struct FetchErrorFacts {
+    /// Whether it is an `Error` or `DOMException` at all.
+    pub is_error: bool = true
+    pub name: Option<str> = .None
+    pub code: Option<str> = .None
+    pub cause_code: Option<str> = .None
+}
+
+/// `ChatGptDispatchDiagnostic` (dispatchFailure.ts:8): only allowlisted names
+/// and codes, the direct code before the cause's.
+@derive(Eq, Show)
+pub struct ChatGptDispatchDiagnostic {
+    pub error_name: Option<str>
+    pub error_code: Option<str>
+}
+
+/// `chatGptFetchDiagnostic(error)` (dispatchFailure.ts:20). The stage is
+/// always `fetch`.
+pub fn chatgpt_fetch_diagnostic(f: FetchErrorFacts) -> ChatGptDispatchDiagnostic {
+    if !f.is_error { return ChatGptDispatchDiagnostic { error_name: .None, error_code: .None } }
+    let name: Option<str> = if f.name is .Some(n) { if allowed_error_name(n) { .Some(n.clone()) } else { .None } } else { .None }
+    let code: Option<str> = .None
+    if f.code is .Some(c) { if allowed_error_code(c) { code = .Some(c.clone()) } }
+    if code.is_none() {
+        if f.cause_code is .Some(c) { if allowed_error_code(c) { code = .Some(c.clone()) } }
+    }
+    ChatGptDispatchDiagnostic { error_name: name, error_code: code }
+}
+
+/// `BackendStatus` (health.ts:12).
+@derive(Copy, Eq, Show)
+pub enum BackendStatus {
+    Healthy
+    Degraded
+    Unhealthy
+}
+
+/// The wire spelling of a status.
+pub fn BackendStatus.as_str(s: BackendStatus) -> str {
+    match s {
+        .Healthy => "healthy",
+        .Degraded => "degraded",
+        .Unhealthy => "unhealthy",
+    }
+}
+
+/// `BackendVerdict` (health.ts:14).
+@derive(Eq, Show)
+pub struct BackendVerdict {
+    pub status: BackendStatus
+    pub error: Option<str> = .None
+}
+
+/// `ChatGptSeatCounts` (health.ts:20). `unavailable` keeps insertion order.
+pub struct ChatGptSeatCounts {
+    pub mode: ChatGptCredentialMode
+    pub serving: bool
+    pub accounts: u64
+    pub eligible: u64
+    pub ready: u64
+    pub unavailable: Vec<(str, u64)> = []
+    pub next_seat_free_at: Option<str> = .None
+}
+
+priv fn reason_phrase(r: str) -> str {
+    if r == "unknown" { return "missing from the credential store" }
+    if r == "disabled" { return "disabled by the credential owner" }
+    if r == "cooling_down" { return "cooling down" }
+    if r == "quota_exhausted" { return "out of quota" }
+    if r == "no_token" { return "without an access token" }
+    if r == "expired" { return "waiting for a token refresh" }
+    if r == "requires_reauth" { return "needing sign-in" }
+    if r == "no_authority" { return "not refreshable by this Meridian" }
+    if r == "excluded" { return "excluded from work routing" }
+    r.clone()
+}
+
+/// `chatGptVerdict(counts)` (health.ts:62).
+pub fn chatgpt_verdict(c: ChatGptSeatCounts) -> BackendVerdict {
+    if !c.serving {
+        return BackendVerdict { status: .Unhealthy, error: .Some(if c.mode == .Owned { "This Meridian does not hold refresh authority for its ChatGPT accounts." } else { "The oc-codex-multi-auth store could not be read." }) }
+    }
+    if c.accounts == 0 { return BackendVerdict { status: .Unhealthy, error: .Some("No ChatGPT account is connected. Connect one in /profiles.") } }
+    if c.ready > 0 { return BackendVerdict { status: .Healthy } }
+    // Object.entries order: integer-like keys first; reasons are never integers.
+    let parts: Vec<str> = []
+    if c.eligible > 0 { parts.push("${c.eligible} rate-limited") }
+    if c.unavailable.len() > 0 {
+        let ds: Vec<str> = []
+        for e in c.unavailable { ds.push("${e.1} ${reason_phrase(e.0)}") }
+        parts.push(std.text.join(ds, ", "))
+    }
+    let text = std.text.join(parts, ", ")
+    let any = false
+    for e in c.unavailable {
+        if e.0 == "cooling_down" || e.0 == "quota_exhausted" || e.0 == "expired" { any = true }
+    }
+    let recovers = c.eligible > 0 || any
+    if recovers {
+        let next = if c.next_seat_free_at is .Some(n) { if n.len() > 0 { " The next one frees at $n." } else { "" } } else { "" }
+        return BackendVerdict { status: .Degraded, error: .Some("No ChatGPT account can take a turn right now: $text.$next") }
+    }
+    BackendVerdict { status: .Unhealthy, error: .Some("No ChatGPT account can serve: $text.") }
+}
+
+/// `combineBackendVerdicts(verdicts)` (health.ts:97): Claude first, then
+/// ChatGPT, each when served.
+pub fn combine_backend_verdicts(claude: Option<BackendVerdict>, chatgpt: Option<BackendVerdict>) -> Option<BackendVerdict> {
+    let served: Vec<(str, BackendVerdict)> = []
+    if claude is .Some(v) { served.push(("Claude", v.clone())) }
+    if chatgpt is .Some(v) { served.push(("ChatGPT", v.clone())) }
+    if served.len() == 0 { return .None }
+    if served.len() == 1 { return .Some(served[0].1.clone()) }
+    let all_healthy = true
+    let all_down = true
+    for s in served {
+        if s.1.status != .Healthy { all_healthy = false }
+        if s.1.status != .Unhealthy { all_down = false }
+    }
+    let status: BackendStatus = if all_healthy { .Healthy } else if all_down { .Unhealthy } else { .Degraded }
+    let errors: Vec<str> = []
+    for s in served {
+        if s.1.status != .Healthy {
+            if s.1.error is .Some(e) {
+                if e.len() > 0 { errors.push("${s.0}: $e") }
+            }
+        }
+    }
+    .Some(BackendVerdict { status, error: if errors.len() > 0 { .Some(std.text.join(errors, " ")) } else { .None } })
+}
+
+/// `REASON_TEXT` (chatgptStatus.ts:20): a seat card's error line.
+pub fn seat_reason_text(r: SeatUnavailableReason) -> str {
+    match r {
+        .Unknown => "Account not found in the credential store.",
+        .Disabled => "Disabled by its credential owner.",
+        .CoolingDown => "Cooling down at its credential owner.",
+        .QuotaExhausted => "Quota exhausted.",
+        .NoToken => "No access token yet.",
+        .Expired => "Access token expired; waiting for its owner to refresh it.",
+        .RequiresReauth => "Needs an interactive login.",
+        .NoAuthority => "This Meridian does not hold refresh authority.",
+        .Excluded => "Excluded from work routing.",
+    }
+}
+
+/// `modelsCapability(view)` (chatgptStatus.ts:34): status and detail.
+pub fn models_capability(c: ChatGptModelCatalog, plans: [str]) -> (str, str) {
+    let .Some(r) = c.read else {
+        return ("built-in", "The backend's model catalog has not been read yet; offering the built-in list.")
+    }
+    let ps: Vec<str> = []
+    for p in plans {
+        let one: Vec<str> = [p.clone()]
+        ps.push("$p ${offered_models(r.models, one).len()}")
+    }
+    let joined = std.text.join(ps, ", ")
+    let listed = if joined.len() > 0 { joined } else { "none" }
+    ("catalog", "From the backend's model catalog, read ${iso_string(r.fetched_at.to_f64())} for Codex ${r.client_version}. Models per plan: $listed.")
+}
+
+/// The Credentials capability's detail (chatgptStatus.ts:69).
+pub fn credentials_capability_detail(mode: ChatGptCredentialMode) -> str {
+    if mode == .FollowExternal { return "Follows the oc-codex-multi-auth store read-only. Meridian never refreshes or writes it." }
+    "Meridian owns these accounts and holds the single refresh lease."
+}
+
+/// The Pass-through capability's detail (chatgptStatus.ts:72).
+pub const PASS_THROUGH_DETAIL: str = "No Claude prompt, no scrubbing, no request plugins. Only store=false, stream=true, the encrypted-reasoning include and removing max_output_tokens, temperature and top_p are adapted, as the backend requires."
+
+/// `quotaError(value)` (providerStatus.ts:6): a Claude quota error for a card.
+pub fn claude_quota_error(code: str) -> str {
+    if code == "no_token" { return "Sign in to this Claude account to see its usage." }
+    if code == "rate_limited" { return "Claude usage is temporarily rate-limited." }
+    if code == "auth_failure" { return "Claude sign-in needs attention." }
+    code.clone()
+}

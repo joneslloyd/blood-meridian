@@ -1,0 +1,502 @@
+namespace blood_meridian.chatgpt
+
+// Usage windows, benching, credits and plan labels: chatgpt/windows.ts,
+// codex/windows.ts, codex/plan.ts and chatgpt/creditRates.ts. All pure.
+
+// ---------------------------------------------------------------------------
+// codex/types.ts
+
+/// `CodexUsageWindow` (codex/types.ts).
+@derive(Eq, Show)
+pub struct CodexUsageWindow {
+    pub window_type: str
+    /// A 0..1 consumed fraction.
+    pub utilization: Option<f64>
+    /// Epoch milliseconds.
+    pub resets_at: Option<f64>
+    pub limit_window_seconds: Option<f64>
+}
+
+/// `CodexCredits` (codex/types.ts).
+@derive(Eq, Show)
+pub struct CodexCredits {
+    pub has_credits: bool
+    pub unlimited: bool
+    pub overage_limit_reached: bool
+    pub balance: Option<f64>
+}
+
+/// The credits as `JSON.stringify` writes them.
+pub fn codex_credits_json(c: Option<CodexCredits>) -> std.json.Value {
+    let .Some(x) = c else { return .Null }
+    let o = blood_meridian.openai.Obj.new()
+    o.set("hasCredits", .Bool(x.has_credits))
+    o.set("unlimited", .Bool(x.unlimited))
+    o.set("overageLimitReached", .Bool(x.overage_limit_reached))
+    o.set("balance", num_or_null(x.balance))
+    o.finish()
+}
+
+// ---------------------------------------------------------------------------
+// codex/windows.ts
+
+/// `Math.round`: halves toward positive infinity.
+priv fn round_half_up(x: f64) -> f64 {
+    let f = std.f64.floor(x)
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
+/// `codexWindowLabel(limitWindowSeconds)` (codex/windows.ts:31).
+pub fn codex_window_label(limit_window_seconds: Option<f64>) -> str {
+    let .Some(s) = limit_window_seconds else { return "usage" }
+    if s.is_nan() || s.is_infinite() || s <= 0.0 { return "usage" }
+    if s >= 86400.0 { return "${js_num(round_half_up(s / 86400.0))}d" }
+    if s >= 3600.0 { return "${js_num(round_half_up(s / 3600.0))}h" }
+    "${js_num(std.num.max(1.0, round_half_up(s / 60.0)))}m"
+}
+
+/// `pickHeadlineWindow(windows)` (codex/windows.ts:47): the widest, ties to
+/// the earlier.
+pub fn pick_headline_window(windows: [CodexUsageWindow]) -> Option<CodexUsageWindow> {
+    let best: Option<CodexUsageWindow> = .None
+    let widest = std.f64.NEG_INFINITY
+    for w in windows {
+        let width = if w.limit_window_seconds is .Some(x) { if x.is_nan() || x.is_infinite() { -1.0 } else { x } } else { -1.0 }
+        if best.is_none() || width > widest {
+            best = .Some(w.clone())
+            widest = width
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// chatgpt/windows.ts
+
+/// `ChatGptUsageWindow` (chatgpt/windows.ts:28): as the provider states it.
+@derive(Eq, Show)
+pub struct ChatGptUsageWindow {
+    pub used_percent: Option<f64> = .None
+    /// Width in seconds.
+    pub limit_window_seconds: Option<f64> = .None
+    /// Epoch seconds.
+    pub reset_at: Option<f64> = .None
+    pub reset_after_seconds: Option<f64> = .None
+}
+
+/// `ChatGptRateLimit` (chatgpt/windows.ts:37).
+@derive(Eq, Show)
+pub struct ChatGptRateLimit {
+    pub allowed: Option<bool> = .None
+    pub limit_reached: Option<bool> = .None
+    pub primary_window: Option<ChatGptUsageWindow> = .None
+    pub secondary_window: Option<ChatGptUsageWindow> = .None
+}
+
+priv fn usage_window_json(w: ChatGptUsageWindow) -> std.json.Value {
+    let o = blood_meridian.openai.Obj.new()
+    if w.limit_window_seconds is .Some(x) { o.set("limit_window_seconds", blood_meridian.openai.num(x)) }
+    if w.used_percent is .Some(x) { o.set("used_percent", blood_meridian.openai.num(x)) }
+    if w.reset_at is .Some(x) { o.set("reset_at", blood_meridian.openai.num(x)) }
+    if w.reset_after_seconds is .Some(x) { o.set("reset_after_seconds", blood_meridian.openai.num(x)) }
+    o.finish()
+}
+
+/// A rate limit read from headers, as `JSON.stringify` writes it (the key
+/// order `chatGptRateLimitFromHeaders` builds).
+pub fn rate_limit_json(r: Option<ChatGptRateLimit>) -> std.json.Value {
+    let .Some(x) = r else { return .Null }
+    let o = blood_meridian.openai.Obj.new()
+    if x.allowed is .Some(b) { o.set("allowed", .Bool(b)) }
+    if x.limit_reached is .Some(b) { o.set("limit_reached", .Bool(b)) }
+    if x.primary_window is .Some(w) { o.set("primary_window", usage_window_json(w)) }
+    if x.secondary_window is .Some(w) { o.set("secondary_window", usage_window_json(w)) }
+    o.finish()
+}
+
+const HOUR_MS_F: f64 = 3_600_000.0
+/// `MAX_COOLDOWN_MS` (chatgpt/windows.ts:51).
+pub const MAX_COOLDOWN_MS: f64 = 2_678_400_000.0
+
+/// `chatGptCooldownCapMs(limitWindowSeconds)` (chatgpt/windows.ts:67).
+pub fn chatgpt_cooldown_cap_ms(limit_window_seconds: Option<f64>) -> f64 {
+    let .Some(s) = limit_window_seconds else { return MAX_COOLDOWN_MS }
+    if s.is_nan() || s.is_infinite() || s <= 0.0 { return MAX_COOLDOWN_MS }
+    let width = s * 1000.0
+    std.num.min(width + std.num.max(HOUR_MS_F, width * 0.1), MAX_COOLDOWN_MS)
+}
+
+priv fn finite(x: Option<f64>) -> Option<f64> {
+    let .Some(v) = x else { return .None }
+    if v.is_nan() || v.is_infinite() { .None } else { .Some(v) }
+}
+
+/// `headerNumber(headers, name)` (chatgpt/windows.ts:107): a number a header
+/// stated; empty is absent, not zero.
+pub fn header_number(h: FetchHeaders, name: str) -> Option<f64> {
+    let .Some(raw) = h.get(name) else { return .None }
+    if blood_meridian.openai.js_trim(raw) == "" { return .None }
+    finite(blood_meridian.config.js_number(raw))
+}
+
+priv fn window_from_headers(h: FetchHeaders, position: str) -> Option<ChatGptUsageWindow> {
+    let .Some(minutes) = header_number(h, "x-codex-$position-window-minutes") else { return .None }
+    if minutes <= 0.0 { return .None }
+    let w = ChatGptUsageWindow { limit_window_seconds: .Some(minutes * 60.0) }
+    w.used_percent = header_number(h, "x-codex-$position-used-percent")
+    let reset = header_number(h, "x-codex-$position-reset-at")
+    if reset is .Some(r) && r > 0.0 {
+        w.reset_at = .Some(r)
+    } else if header_number(h, "x-codex-$position-reset-after-seconds") is .Some(a) {
+        if a > 0.0 { w.reset_after_seconds = .Some(a) }
+    }
+    .Some(w)
+}
+
+/// `chatGptRateLimitFromHeaders(headers)` (chatgpt/windows.ts:155).
+pub fn chatgpt_rate_limit_from_headers(h: FetchHeaders) -> Option<ChatGptRateLimit> {
+    let p = window_from_headers(h, "primary")
+    let s = window_from_headers(h, "secondary")
+    if p.is_none() && s.is_none() { return .None }
+    .Some(ChatGptRateLimit { primary_window: p, secondary_window: s })
+}
+
+/// `chatGptCreditsFromHeaders(headers)` (chatgpt/windows.ts:175).
+pub fn chatgpt_credits_from_headers(h: FetchHeaders) -> Option<CodexCredits> {
+    let .Some(has) = header_flag(h, "x-codex-credits-has-credits") else { return .None }
+    let .Some(unl) = header_flag(h, "x-codex-credits-unlimited") else { return .None }
+    .Some(CodexCredits { has_credits: has, unlimited: unl, overage_limit_reached: false, balance: header_number(h, "x-codex-credits-balance") })
+}
+
+priv fn header_flag(h: FetchHeaders, name: str) -> Option<bool> {
+    let .Some(raw) = h.get(name) else { return .None }
+    let v = blood_meridian.openai.ascii_lower(blood_meridian.openai.js_trim(raw))
+    if v == "true" { return .Some(true) }
+    if v == "false" { return .Some(false) }
+    .None
+}
+
+/// `creditsCanServe(credits)` (chatgpt/windows.ts:191).
+pub fn credits_can_serve(c: Option<CodexCredits>) -> bool {
+    let .Some(x) = c else { return false }
+    if x.unlimited { return true }
+    x.has_credits && !x.overage_limit_reached && (if x.balance is .Some(b) { b > 0.0 } else { true })
+}
+
+/// `chatGptCooldownUntil(rateLimit, now)` (chatgpt/windows.ts:206): when the
+/// seat frees up, or `.None` when nothing proves it capped. The longest spent
+/// window wins.
+pub fn chatgpt_cooldown_until(r: Option<ChatGptRateLimit>, now: f64) -> Option<f64> {
+    let .Some(rl) = r else { return .None }
+    let best_width: f64 = -1.0
+    let best: Option<f64> = .None
+    for wo in [rl.primary_window.clone(), rl.secondary_window.clone()] {
+        let .Some(w) = wo else { continue }
+        let spent = if finite(w.used_percent) is .Some(u) { u >= 100.0 } else { false }
+        if !spent { continue }
+        let reset: Option<f64> = if finite(w.reset_at) is .Some(a) && a > 0.0 {
+            .Some(a * 1000.0)
+        } else if finite(w.reset_after_seconds) is .Some(s) && s > 0.0 {
+            .Some(now + s * 1000.0)
+        } else {
+            .None
+        }
+        let .Some(at) = reset else { continue }
+        if at <= now { continue }
+        let width: Option<f64> = if finite(w.limit_window_seconds) is .Some(x) && x > 0.0 { .Some(x) } else { .None }
+        let until = std.num.min(at, now + chatgpt_cooldown_cap_ms(width))
+        let wv = width ?? 0.0
+        if best.is_none() || wv > best_width {
+            best = .Some(until)
+            best_width = wv
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// codex/plan.ts
+
+/// `CodexPlanDescription` (codex/plan.ts:16).
+@derive(Eq, Show)
+pub struct CodexPlanDescription {
+    pub slug: Option<str>
+    pub label: str
+    pub multiplier: Option<str>
+    pub price: Option<str>
+}
+
+priv fn is_sep(c: u8) -> bool {
+    c == ' ' || c == '_' || c == '-' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c
+}
+
+/// `/[\s_-]+/g` to one space. ASCII whitespace only; plan slugs are ASCII.
+priv fn collapse_seps(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if is_sep(s.byte(i)) {
+            out.push_byte(' ')
+            while i < s.len() && is_sep(s.byte(i)) { i += 1 }
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// `normalizeCodexPlanSlug(value)` (codex/plan.ts:36).
+pub fn normalize_codex_plan_slug(value: Option<str>) -> Option<str> {
+    let .Some(v) = value else { return .None }
+    let t = blood_meridian.openai.js_trim(v)
+    if t.len() == 0 { return .None }
+    let s: str = t
+    if s.len() >= 7 && blood_meridian.openai.ascii_lower(s[0..7]) == "chatgpt" {
+        let i: u64 = 7
+        while i < s.len() && is_sep(s.byte(i)) { i += 1 }
+        s = s[i..].clone()
+    }
+    s = collapse_seps(s)
+    if s.ends_with("plan") { s = s[0..s.len() - 4].clone() }
+    let out = blood_meridian.openai.ascii_lower(blood_meridian.openai.js_trim(s))
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+priv fn facts(label: str, multiplier: Option<str>, price: Option<str>) -> (str, Option<str>, Option<str>) {
+    (label.clone(), multiplier.clone(), price.clone())
+}
+
+priv fn word_business(plan: str) -> bool {
+    let i: u64 = 0
+    while i + 8 <= plan.len() {
+        if plan[i..i + 8] == "business" {
+            let before = i == 0 || plan.byte(i - 1) == ' '
+            let after = i + 8 == plan.len() || plan.byte(i + 8) == ' '
+            if before && after { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn describe_normalized(plan: str) -> Option<(str, Option<str>, Option<str>)> {
+    if plan == "plus" { return .Some(facts("ChatGPT Plus", .Some("1x"), .Some("$$20/mo"))) }
+    if plan == "team" || plan.starts_with("team ") { return .Some(facts("ChatGPT Team", .Some("1x"), .Some("$$25/mo"))) }
+    if word_business(plan) {
+        if plan.contains("prolite") || plan.contains("pro lite") || plan.contains("premium") {
+            return .Some(facts("ChatGPT Business Premium", .Some("5x"), .Some("$$125/mo")))
+        }
+        if plan.contains("standard") { return .Some(facts("ChatGPT Business Standard", .Some("1x"), .Some("$$25/mo"))) }
+        return .Some(facts("ChatGPT Business", .None, .None))
+    }
+    for p in ["pro 5x", "pro 100", "pro legacy", "legacy pro", "legacy pro 5x", "pro legacy 5x"] {
+        if plan == p { return .Some(facts("ChatGPT Pro (legacy)", .Some("5x"), .Some("$$100/mo"))) }
+    }
+    if plan == "pro" || plan == "pro 20x" || plan == "pro 200" { return .Some(facts("ChatGPT Pro", .Some("20x"), .Some("$$200/mo"))) }
+    if plan == "prolite" || plan == "pro lite" { return .Some(facts("ChatGPT Pro Lite", .Some("5x"), .Some("$$100/mo"))) }
+    if plan == "go" { return .Some(facts("ChatGPT Go", .None, .None)) }
+    if plan == "free" { return .Some(facts("ChatGPT Free", .Some("~0x"), .None)) }
+    .None
+}
+
+priv fn title_case_plan(value: str) -> str {
+    let n = collapse_seps(blood_meridian.openai.js_trim(value))
+    if n.len() == 0 { return "\u{2014}" }
+    let parts: Vec<str> = []
+    for part in n.split(" ") {
+        if part.len() == 0 { continue }
+        let first: str = part[0..1].clone()
+        let up = std.bytes.Bytes.new()
+        let b = first.byte(0)
+        up.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+        let head = up.to_str() ?? ""
+        head.push(blood_meridian.openai.ascii_lower(part[1..]))
+        parts.push(head)
+    }
+    std.text.join(parts, " ")
+}
+
+/// `describeCodexPlan(value)` (codex/plan.ts:49). Case folding is ASCII; plan
+/// slugs are ASCII.
+pub fn describe_codex_plan(value: Option<str>) -> CodexPlanDescription {
+    let slug: Option<str> = if value is .Some(v) { if blood_meridian.openai.js_trim(v).len() > 0 { .Some(v.clone()) } else { .None } } else { .None }
+    let .Some(plan) = normalize_codex_plan_slug(value) else {
+        return CodexPlanDescription { slug: .None, label: "\u{2014}", multiplier: .None, price: .None }
+    }
+    if describe_normalized(plan) is .Some(f) {
+        return CodexPlanDescription { slug, label: f.0, multiplier: f.1, price: f.2 }
+    }
+    CodexPlanDescription { slug, label: title_case_plan(value ?? ""), multiplier: .None, price: .None }
+}
+
+// ---------------------------------------------------------------------------
+// chatgpt/creditRates.ts
+
+/// `CreditRate` (creditRates.ts:31): credits per 1M tokens.
+@derive(Copy, Eq, Show)
+pub struct CreditRate {
+    pub input: f64
+    pub cached_input: f64
+    pub output: f64
+}
+
+/// `USD_PER_CREDIT` (creditRates.ts:85).
+pub const USD_PER_CREDIT: f64 = 0.04
+/// `SOL_PROMO_UNTIL` (creditRates.ts:52): 2026-11-22T00:00:00Z.
+pub const SOL_PROMO_UNTIL: f64 = 1_795_305_600_000.0
+const SOL_PROMO_NOTE: str = "GPT-5.6 Sol promotional rate; the rate card applies it to purchased credits and does not say whether granted credits get it"
+
+/// One row of `CODEX_CREDIT_RATE_CARD`: slug, rate, and whether it is the
+/// dated Sol promotion (no rate after it, approximate before it).
+priv fn rate_row(slug: str) -> Option<(CreditRate, bool)> {
+    if slug == "gpt-6-astra" { return .Some((CreditRate { input: 250.0, cached_input: 25.0, output: 1250.0 }, false)) }
+    if slug == "gpt-6.1-sol" { return .Some((CreditRate { input: 50.0, cached_input: 2.5, output: 250.0 }, false)) }
+    if slug == "gpt-6-sol" { return .Some((CreditRate { input: 50.0, cached_input: 5.0, output: 250.0 }, false)) }
+    if slug == "gpt-6-luna" { return .Some((CreditRate { input: 2.5, cached_input: 0.25, output: 12.5 }, false)) }
+    if slug == "gpt-5.6-sol" { return .Some((CreditRate { input: 100.0, cached_input: 10.0, output: 500.0 }, true)) }
+    if slug == "gpt-5.6-terra" { return .Some((CreditRate { input: 50.0, cached_input: 5.0, output: 300.0 }, false)) }
+    if slug == "gpt-5.6-luna" { return .Some((CreditRate { input: 5.0, cached_input: 0.5, output: 30.0 }, false)) }
+    if slug == "gpt-rosalind-research" { return .Some((CreditRate { input: 125.0, cached_input: 12.5, output: 625.0 }, false)) }
+    if slug == "gpt-5.5" { return .Some((CreditRate { input: 125.0, cached_input: 12.5, output: 750.0 }, false)) }
+    if slug == "gpt-daybreak-blue-latest" { return .Some((CreditRate { input: 100.0, cached_input: 10.0, output: 500.0 }, true)) }
+    if slug == "gpt-daybreak-red-latest" { return .Some((CreditRate { input: 312.5, cached_input: 31.25, output: 1875.0 }, false)) }
+    if slug == "gpt-5.3-codex" { return .Some((CreditRate { input: 43.75, cached_input: 4.375, output: 350.0 }, false)) }
+    if slug == "gpt-5.2" { return .Some((CreditRate { input: 43.75, cached_input: 4.375, output: 350.0 }, false)) }
+    if slug == "gpt-6-astra-law" { return .Some((CreditRate { input: 312.5, cached_input: 31.25, output: 1562.5 }, false)) }
+    .None
+}
+
+/// `CreditRateLookup` (creditRates.ts:87).
+@derive(Eq, Show)
+pub enum CreditRateLookup {
+    Found { rate: CreditRate, usd_fallback: bool, approximate: Option<str> }
+    UnknownModel
+    RateExpired
+}
+
+priv fn strip_snapshot(s: str) -> Option<str> {
+    if s.len() < 11 { return .None }
+    let t: str = s[s.len() - 11..].clone()
+    for i in 0..11 {
+        let c = t.byte(i)
+        let want_dash = i == 0 || i == 5 || i == 8
+        if want_dash { if c != '-' { return .None } } else if c < '0' || c > '9' { return .None }
+    }
+    .Some(s[0..s.len() - 11].clone())
+}
+
+/// `codexCreditRate(model, at)` (creditRates.ts:94). The USD fallback reads
+/// the built-in OpenAI price table (`blood_meridian.pricing`).
+pub fn codex_credit_rate(model: str, at: f64) -> CreditRateLookup {
+    let slug = blood_meridian.openai.ascii_lower(blood_meridian.openai.js_trim(model))
+    let candidates: Vec<str> = [slug.clone()]
+    if strip_snapshot(slug) is .Some(b) { candidates.push(b) }
+    for c in candidates {
+        if rate_row(c) is .Some(row) {
+            if row.1 && at >= SOL_PROMO_UNTIL { return .RateExpired }
+            return .Found { rate: row.0, usd_fallback: false, approximate: if row.1 { .Some(SOL_PROMO_NOTE) } else { .None } }
+        }
+    }
+    for c in candidates {
+        if !c.starts_with("gpt-") { continue }
+        if blood_meridian.pricing.builtin_model_pricing(c) is .Some(p) {
+            return .Found {
+                rate: CreditRate { input: p.rates.input_per_mtok / USD_PER_CREDIT, cached_input: p.rates.cache_read_per_mtok / USD_PER_CREDIT, output: p.rates.output_per_mtok / USD_PER_CREDIT },
+                usd_fallback: true,
+                approximate: .Some("not on the credits rate card; priced as its USD API rate / $$0.04"),
+            }
+        }
+    }
+    .UnknownModel
+}
+
+/// `turnCredits(tokens, rate)` (creditRates.ts:142).
+pub fn turn_credits(uncached_input: f64, cached_input: f64, output: f64, rate: CreditRate) -> f64 {
+    (uncached_input * rate.input + cached_input * rate.cached_input + output * rate.output) / 1_000_000.0
+}
+
+/// `BURN_WINDOW_MS` (creditRates.ts:146).
+pub const BURN_WINDOW_MS: f64 = 3_600_000.0
+/// `BURN_SPARSE_WINDOW_MS` (creditRates.ts:147).
+pub const BURN_SPARSE_WINDOW_MS: f64 = 10_800_000.0
+/// `BURN_MIN_TURNS` (creditRates.ts:148).
+pub const BURN_MIN_TURNS: u64 = 5
+
+/// One telemetry row as `creditBurn` reads it.
+pub struct BurnMetric {
+    pub timestamp: f64
+    pub model: str
+    pub input_tokens: f64 = 0.0
+    pub cache_read_input_tokens: f64 = 0.0
+    pub output_tokens: f64 = 0.0
+}
+
+/// `CreditBurn` (creditRates.ts:150).
+pub enum CreditBurn {
+    Idle { window_minutes: f64 }
+    UnknownRate { window_minutes: f64, models: Vec<str> }
+    Burning { credits_per_hour: f64, window_minutes: f64, turns: u64, mix: Vec<(str, f64)>, approximate: Vec<str> }
+}
+
+/// `creditBurn(metrics, now)` (creditRates.ts:176). Returns the burn and the
+/// models reported to `onUnknownModel`, each once, with its reason.
+pub fn credit_burn(metrics: [BurnMetric], now: f64) -> (CreditBurn, Vec<(str, str)>) {
+    let reported: Vec<(str, str)> = []
+    let with_tokens: Vec<u64> = []
+    for i in 0..metrics.len() {
+        let m = metrics[i]
+        if m.input_tokens + m.cache_read_input_tokens + m.output_tokens > 0.0 { with_tokens.push(i) }
+    }
+    let recent: u64 = 0
+    for i in with_tokens {
+        let t = metrics[i].timestamp
+        if t > now - BURN_WINDOW_MS && t <= now { recent += 1 }
+    }
+    if recent == 0 { return (.Idle { window_minutes: 60.0 }, reported) }
+    let window = if recent < BURN_MIN_TURNS { BURN_SPARSE_WINDOW_MS } else { BURN_WINDOW_MS }
+    let credits: f64 = 0.0
+    let total: f64 = 0.0
+    let by_model: Vec<(str, f64)> = []
+    let unknown: Vec<str> = []
+    let approximate: Vec<str> = []
+    let turns: u64 = 0
+    for i in with_tokens {
+        let m = metrics[i]
+        if !(m.timestamp > now - window && m.timestamp <= now) { continue }
+        turns += 1
+        let count = m.input_tokens + m.cache_read_input_tokens + m.output_tokens
+        let found = false
+        for j in 0..by_model.len() {
+            if by_model[j].0 == m.model {
+                by_model[j] = (m.model.clone(), by_model[j].1 + count)
+                found = true
+            }
+        }
+        if !found { by_model.push((m.model.clone(), count)) }
+        total += count
+        match codex_credit_rate(m.model, m.timestamp) {
+            .Found { rate, approximate: ap, .. } => {
+                if ap is .Some(a) {
+                    if !str_in(approximate, a) { approximate.push(a.clone()) }
+                }
+                credits += turn_credits(m.input_tokens, m.cache_read_input_tokens, m.output_tokens, rate)
+            }
+            other => {
+                if !str_in(unknown, m.model) {
+                    reported.push((m.model.clone(), if other is .RateExpired { "rate_expired" } else { "unknown_model" }))
+                    unknown.push(m.model.clone())
+                }
+            }
+        }
+    }
+    let minutes = window / 60_000.0
+    if unknown.len() > 0 {
+        unknown.sort()
+        return (.UnknownRate { window_minutes: minutes, models: unknown }, reported)
+    }
+    let mix: Vec<(str, f64)> = []
+    for e in by_model { mix.push((e.0.clone(), if total > 0.0 { e.1 / total } else { 0.0 })) }
+    mix.sort_by { a, b => if b.1 < a.1 { Ordering.Less } else if b.1 > a.1 { Ordering.Greater } else { Ordering.Equal } }
+    (.Burning { credits_per_hour: credits / (window / 3_600_000.0), window_minutes: minutes, turns, mix, approximate }, reported)
+}

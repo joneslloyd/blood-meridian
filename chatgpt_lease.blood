@@ -1,0 +1,106 @@
+namespace blood_meridian.chatgpt
+
+// The ChatGPT writer lease (upstream/src/proxy/chatgpt/lease.ts): the lock
+// record, its parse, and the decisions `acquireWriterLease` makes. The lock
+// file itself (staging, link, heartbeat, retirement under a recovery claim) is
+// the I/O half's, on top of the session machinery's process incarnation.
+
+/// `DEFAULT_STALE_MS` (lease.ts:56).
+pub const LEASE_DEFAULT_STALE_MS: u64 = 60_000
+/// `DEFAULT_HEARTBEAT_MS` (lease.ts:57).
+pub const LEASE_DEFAULT_HEARTBEAT_MS: u64 = 5_000
+/// `DEFAULT_WAIT_MS` (lease.ts:58).
+pub const LEASE_DEFAULT_WAIT_MS: u64 = 10_000
+/// `RETRY_MS` (lease.ts:59).
+pub const LEASE_RETRY_MS: u64 = 50
+/// `FRESH_PROBE_INTERVAL_MS` (lease.ts:60).
+pub const LEASE_FRESH_PROBE_INTERVAL_MS: u64 = 1_000
+
+/// `WriterLeaseUnavailableError`'s message (lease.ts:66).
+pub fn writer_lease_unavailable_message(lock_path: str, detail: str) -> str {
+    "Could not take the ChatGPT writer lease at $lock_path: $detail."
+}
+
+/// `WriterLeaseLostError`'s message (lease.ts:76).
+pub fn writer_lease_lost_message(lock_path: str, detail: str) -> str {
+    "This process no longer holds the ChatGPT writer lease at $lock_path: $detail."
+}
+
+/// The detail when this process's identity could not be captured (lease.ts:271).
+pub const LEASE_NO_INCARNATION_DETAIL: str = "this process's OS identity could not be captured"
+/// `assertValid` after `release` (lease.ts:248).
+pub const LEASE_RELEASED_DETAIL: str = "it was released"
+/// `assertValid` once another lock replaced ours (lease.ts:251).
+pub const LEASE_REPLACED_DETAIL: str = "another owner holds the lock"
+
+/// `WriterLeaseOwner` (lease.ts:101): who holds the lock.
+pub struct LeaseOwner {
+    pub pid: f64
+    pub hostname: str
+    pub token: str
+    pub incarnation: blood_meridian.session.ProcessIncarnation
+}
+
+/// The lock file's contents (lease.ts:274): `JSON.stringify({ pid,
+/// hostname, token, incarnation })`, with no newline.
+pub fn lease_lock_contents(pid: u64, hostname: str, token: str, incarnation: blood_meridian.session.ProcessIncarnation) -> str {
+    let out = "{\"pid\":$pid,\"hostname\":"
+    out.push(blood_meridian.openai.quote(hostname))
+    out.push(",\"token\":")
+    out.push(blood_meridian.openai.quote(token))
+    out.push(",\"incarnation\":")
+    out.push(blood_meridian.session.stringify(incarnation.to_json()))
+    out.push("}")
+    out
+}
+
+/// `parseOwner(contents)` (lease.ts:114): `.None` for anything that is not a
+/// complete owner record. A lock nobody can parse is never reclaimed.
+pub fn parse_lease_owner(contents: str) -> Option<LeaseOwner> {
+    let j = blood_meridian.session.parse_json(contents) catch { _ => return .None }
+    if j.is_null() { return .None }
+    let inc_json = j.field("incarnation") ?? blood_meridian.session.Json.Null
+    let incarnation = blood_meridian.session.parse_process_incarnation(inc_json)
+    let .Some(pid) = j.num_field("pid") else { return .None }
+    if pid.is_nan() || pid.is_infinite() || std.f64.floor(pid) != pid || pid <= 0.0 { return .None }
+    let .Some(hostname) = j.str_field("hostname") else { return .None }
+    if hostname.len() == 0 { return .None }
+    let .Some(token) = j.str_field("token") else { return .None }
+    if token.len() == 0 { return .None }
+    let .Some(inc) = incarnation else { return .None }
+    .Some(LeaseOwner { pid, hostname, token, incarnation: inc })
+}
+
+/// `describeHolder(lockPath)` (lease.ts:229): `.None` is a lock that could not
+/// be read.
+pub fn describe_lease_holder(contents: Option<str>) -> str {
+    let .Some(c) = contents else { return "held by another process" }
+    if parse_lease_owner(c) is .Some(o) {
+        return "held by pid ${js_num(o.pid)} on ${o.hostname}"
+    }
+    "held by an unreadable owner record"
+}
+
+/// Whether this attempt probes a fresh lock's owner (lease.ts:291): at most
+/// once a second. `.None` is never yet.
+pub fn lease_probe_fresh(now: f64, fresh_probed_at: Option<f64>) -> bool {
+    let .Some(at) = fresh_probed_at else { return true }
+    now - at >= LEASE_FRESH_PROBE_INTERVAL_MS.to_f64()
+}
+
+/// Whether a lock is fresh: touched within `stale_ms` (lease.ts:186).
+pub fn lease_lock_fresh(now: f64, mtime_ms: f64, stale_ms: u64) -> bool {
+    now - mtime_ms <= stale_ms.to_f64()
+}
+
+/// The decision `retireDeadLock` reaches before its recovery claim
+/// (lease.ts:186-191): `true` means the I/O half may retire the lock under
+/// the claim. `dead` and `predates_boot` are `processIncarnationIsDead` and
+/// `processIncarnationPredatesBoot` for the parsed owner, consulted only when
+/// the owner parsed.
+pub fn lease_may_retire(fresh: bool, probe_fresh: bool, owner_parsed: bool, dead: bool, predates_boot: bool) -> bool {
+    if fresh && !probe_fresh { return false }
+    if !owner_parsed || !dead { return false }
+    if fresh && predates_boot { return false }
+    true
+}

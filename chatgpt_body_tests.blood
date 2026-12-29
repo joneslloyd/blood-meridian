@@ -1,0 +1,55 @@
+namespace blood_meridian.chatgpt
+
+// Ported from upstream/src/__tests__/chatgpt-body-tap.test.ts (adaptResponsesBody).
+
+priv fn adapt(body: str, level: Option<ReasoningSummaryLevel>) -> AdaptedBody {
+    let v = blood_meridian.openai.parse(body) catch { _ => .Null }
+    adapt_responses_body(v, level)
+}
+
+priv fn js(v: std.json.Value) -> str {
+    blood_meridian.openai.stringify(v)
+}
+
+test "chatgpt-body-tap.test.ts: changes only what the Codex backend requires" {
+    let a = adapt("{\"model\":\"gpt-6-luna\",\"max_output_tokens\":32000,\"input\":[{\"role\":\"system\",\"content\":\"sys\"}],\"prompt_cache_key\":\"k\",\"reasoning\":{\"effort\":\"low\"}}", .None)
+    assert a.applied == ["store=false", "stream=true", "include+reasoning.encrypted_content", "-max_output_tokens"]
+    assert !a.client_wants_stream
+    assert js(a.body) == "{\"model\":\"gpt-6-luna\",\"input\":[{\"role\":\"system\",\"content\":\"sys\"}],\"prompt_cache_key\":\"k\",\"reasoning\":{\"effort\":\"low\"},\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"]}"
+}
+
+test "chatgpt-body-tap.test.ts: removes the sampling parameters the backend refuses" {
+    let a = adapt("{\"model\":\"gpt-6-luna\",\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"input\":[],\"temperature\":0.5,\"top_p\":0.9}", .None)
+    assert a.applied == ["-temperature", "-top_p"]
+    assert js(a.body) == "{\"model\":\"gpt-6-luna\",\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"input\":[]}"
+}
+
+test "chatgpt-body-tap.test.ts: passes a satisfied body with nothing applied" {
+    let src = "{\"model\":\"gpt-5.4\",\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"instructions\":\"codex\",\"input\":[]}"
+    let a = adapt(src, .None)
+    assert a.applied.len() == 0
+    assert a.client_wants_stream
+    assert js(a.body) == src
+}
+
+test "chatgpt-body-tap.test.ts: Reasoning Summary creates, keeps, replaces, and records nothing when equal" {
+    let sat = "\"model\":\"gpt-6.1-sol\",\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"input\":[]"
+    for l in [ReasoningSummaryLevel.Auto, .Concise, .Detailed] {
+        let a = adapt("{$sat}", .Some(l))
+        assert a.applied == ["reasoning.summary=${l.as_str()}"]
+        assert js(a.body) == "{$sat,\"reasoning\":{\"summary\":\"${l.as_str()}\"}}"
+    }
+    let keep = adapt("{$sat,\"reasoning\":{\"effort\":\"xhigh\",\"generate_summary\":null}}", .Some(.Detailed))
+    assert js(keep.body) == "{$sat,\"reasoning\":{\"effort\":\"xhigh\",\"generate_summary\":null,\"summary\":\"detailed\"}}"
+    let rep = adapt("{$sat,\"reasoning\":{\"effort\":\"high\",\"summary\":\"auto\"}}", .Some(.Concise))
+    assert js(rep.body) == "{$sat,\"reasoning\":{\"effort\":\"high\",\"summary\":\"concise\"}}"
+    let same = adapt("{$sat,\"reasoning\":{\"effort\":\"high\",\"summary\":\"detailed\"}}", .Some(.Detailed))
+    assert same.applied.len() == 0
+    let none = adapt("{$sat,\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"}}", .None)
+    assert js(none.body) == "{$sat,\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"}}"
+}
+
+test "adaptResponsesBody: an array reasoning or include is replaced, not spread" {
+    let a = adapt("{\"include\":\"x\",\"reasoning\":[1],\"stream\":false}", .Some(.Auto))
+    assert js(a.body) == "{\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"summary\":\"auto\"},\"stream\":true,\"store\":false}"
+}

@@ -1,0 +1,424 @@
+namespace blood_meridian.chatgpt
+
+// Ported from upstream/src/__tests__/codex-token.test.ts,
+// chatgpt-renewal.test.ts, chatgpt-refresh.test.ts and
+// chatgpt-credentials.test.ts. The owned source's I/O (store file, lease,
+// token endpoint) is simulated here over the pure pieces, in the order
+// upstream calls them, so the backoff cases run as upstream's do.
+
+const T_MINUTE: f64 = 60_000.0
+const T_HOUR: f64 = 3_600_000.0
+const T_DAY: f64 = 86_400_000.0
+const T_NOW: f64 = 1_800_000_000_000.0
+
+priv fn b64(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    std.enc.base64_str(b.view_of(), .UrlNoPad)
+}
+
+priv fn tok(payload: str) -> str {
+    "${b64("{\"alg\":\"none\"}")}.${b64(payload)}.sig"
+}
+
+priv fn timed_token(issued: f64, expires: f64) -> str {
+    tok("{\"iat\":${js_num(issued / 1000.0)},\"exp\":${js_num(expires / 1000.0)}}")
+}
+
+priv fn seat_account(id: str, issued: f64) -> ChatGptAccount {
+    ChatGptAccount {
+        account_user_id: id.clone(),
+        account_id: "workspace-$id",
+        refresh_token: "refresh-$id",
+        access_token: .Some(timed_token(issued, issued + 10.0 * T_DAY)),
+        expires_at: .Some(issued + 10.0 * T_DAY),
+        token_rotated_at: .Some(issued),
+    }
+}
+
+test "codex-token.test.ts: reads identity, plan and expiry from the vendor namespace" {
+    let t = tok("{\"exp\":1789494103,\"iat\":1788630103,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"aaaa\",\"chatgpt_account_user_id\":\"user-ABC__aaaa\",\"chatgpt_user_id\":\"user-ABC\",\"chatgpt_plan_type\":\"pro\"}}")
+    assert decode_codex_token(.Some(t)) == .Some(CodexTokenClaims {
+        account_id: .Some("aaaa"), account_user_id: .Some("user-ABC__aaaa"), user_id: .Some("user-ABC"),
+        plan_type: .Some("pro"), expires_at: .Some(1789494103000.0), issued_at: .Some(1788630103000.0),
+    })
+}
+
+test "codex-token.test.ts: nulls, malformed tokens and wrong types" {
+    let only_exp = decode_codex_token(.Some(tok("{\"exp\":1788905341}")))
+    assert only_exp == .Some(CodexTokenClaims { account_id: .None, account_user_id: .None, user_id: .None, plan_type: .None, expires_at: .Some(1788905341000.0), issued_at: .None })
+    let free = decode_codex_token(.Some(tok("{\"https://api.openai.com/auth\":{\"chatgpt_plan_type\":\"free\"}}"))) ?? only_exp ?? CodexTokenClaims { account_id: .None, account_user_id: .None, user_id: .None, plan_type: .None, expires_at: .None, issued_at: .None }
+    assert free.plan_type == .Some("free")
+    for t in ["", "only-one-part", "two.parts", "a.b.c.d", "header.@@@not-base64@@@.sig"] {
+        assert decode_codex_token(.Some(t.clone())) == .None
+    }
+    assert decode_codex_token(.None) == .None
+    assert decode_codex_token(.Some("header.${b64("not json")}.sig")) == .None
+    let wrong = decode_codex_token(.Some(tok("{\"exp\":\"x\",\"https://api.openai.com/auth\":{\"chatgpt_plan_type\":42,\"chatgpt_account_id\":null}}")))
+    assert wrong == .Some(CodexTokenClaims { account_id: .None, account_user_id: .None, user_id: .None, plan_type: .None, expires_at: .None, issued_at: .None })
+}
+
+test "codex-token.test.ts: isCodexTokenExpired" {
+    let now = 1788635942122.0
+    assert is_codex_token_expired(.Some(now - 1.0), now)
+    assert !is_codex_token_expired(.Some(now + 60_000.0), now)
+    assert !is_codex_token_expired(.None, now)
+}
+
+test "chatgpt-renewal.test.ts: renewalDueAt" {
+    let a = seat_account("a", T_NOW)
+    assert renewal_due_at(a.access_token, a.expires_at, .None) == T_NOW + 8.0 * T_DAY
+    assert renewal_due_at(.Some("opaque"), .Some(T_NOW + 5.0 * T_DAY), .None) == T_NOW + 5.0 * T_DAY - 5.0 * T_MINUTE
+    assert renewal_due_at(.None, .Some(T_NOW + T_DAY), .None) == 0.0
+    assert renewal_due_at(.Some(timed_token(T_NOW, T_NOW + T_DAY)), .None, .None) == 0.0
+    assert renewal_due_at(a.access_token, a.expires_at, .Some(T_DAY)) == T_NOW + T_DAY
+    assert renewal_due_at(a.access_token, a.expires_at, .Some(12.0 * T_DAY)) == T_NOW + 10.0 * T_DAY - 5.0 * T_MINUTE
+    assert renewal_due_at(.Some("opaque"), .Some(T_NOW + 5.0 * T_DAY), .Some(T_DAY)) == T_NOW + 5.0 * T_DAY - 5.0 * T_MINUTE
+}
+
+// ---- a simulated owned source
+
+/// How the mock token endpoint answers.
+@derive(Copy, Eq)
+priv enum Reply {
+    Renew
+    Reused
+    Down
+}
+
+priv struct Sim {
+    accounts: Vec<ChatGptAccount>
+    state: OwnedState
+    sent: Vec<str>
+    clock: f64
+    reply: Reply
+}
+
+priv fn sim(move accounts: Vec<ChatGptAccount>, reply: Reply) -> Sim {
+    Sim { accounts, state: OwnedState.new(), sent: [], clock: T_NOW, reply }
+}
+
+priv fn sim_commit(mut s: Sim, next: ChatGptAccount) {
+    let seat = next.account_user_id.clone()
+    s.accounts = commit_into(s.accounts, seat, next) catch { _ => s.accounts.clone() }
+}
+
+priv fn sim_refresh(mut s: Sim, seat: str) -> RefreshOutcome {
+    let start = exchange_start(find_account(s.accounts, seat))
+    if start == .UnknownAccount { return .Unavailable { account_user_id: seat.clone(), reason: .UnknownAccount } }
+    if start == .Interrupted { return unrefreshable(seat, .Interrupted, .None, s.clock).outcome }
+    let .Some(a) = find_account(s.accounts, seat) else { return .Unavailable { account_user_id: seat.clone(), reason: .UnknownAccount } }
+    sim_commit(mut s, stamp_exchange(a, .Some(s.clock)))
+    s.sent.push(a.refresh_token.clone())
+    let classified = match s.reply {
+        .Renew => {
+            let body = blood_meridian.openai.parse("{\"access_token\":\"${timed_token(s.clock, s.clock + 10.0 * T_DAY)}\",\"refresh_token\":\"rotated-${a.refresh_token}\",\"expires_in\":864000}") catch { _ => .Null }
+            classify_exchange(.Some(200), .Some(body))
+        }
+        .Reused => {
+            let body = blood_meridian.openai.parse("{\"error\":{\"code\":\"refresh_token_reused\"}}") catch { _ => .Null }
+            classify_exchange(.Some(401), .Some(body))
+        }
+        .Down => classify_exchange(.Some(503), .None),
+    }
+    match classified {
+        .Parsed(p) => {
+            let expires = s.clock + p.expires_in * 1000.0
+            let .Some(cur) = find_account(s.accounts, seat) else { return .Unavailable { account_user_id: seat.clone(), reason: .UnknownAccount } }
+            let applied = apply_exchange(cur, a.refresh_token, p, expires, s.clock, s.clock)
+            sim_commit(mut s, applied.0)
+            exchange_result(seat, applied.0, applied.1, p, expires).0
+        }
+        .Rejected { cause } => sim_unrefreshable(mut s, seat, .Rejected, cause),
+        .Unverifiable { cause } => sim_unrefreshable(mut s, seat, .Unverifiable, cause),
+    }
+}
+
+priv fn sim_unrefreshable(mut s: Sim, seat: str, reason: RequiresReauthReason, cause: Option<str>) -> RefreshOutcome {
+    let u = unrefreshable(seat, reason, cause, s.clock)
+    if u.renewal is .Some(r) {
+        if find_account(s.accounts, seat) is .Some(cur) { sim_commit(mut s, with_renewal(cur, r)) }
+    }
+    u.outcome
+}
+
+/// `renewDue()`: the due seats and the outcome, `([], .None)` for nothing.
+priv fn renew_due(mut s: Sim) -> (Vec<str>, Option<RefreshOutcome>) {
+    let none: Vec<(str, f64)> = []
+    let .Some(cands) = s.state.renewal_candidates(s.accounts, none, s.clock, true) else { return ([], .None) }
+    if cands.len() == 0 { return ([], .None) }
+    let seat = cands[0].seat.clone()
+    let outcome = sim_refresh(mut s, seat)
+    let _ = s.state.after_refusal_renewal(seat, outcome, s.clock, s.clock)
+    let _ = s.state.after_renewal_pass(outcome, s.clock)
+    let due: Vec<str> = []
+    for c in cands { due.push(c.seat.clone()) }
+    (due, .Some(outcome))
+}
+
+priv fn refused(mut s: Sim, seat: str, at: f64) {
+    let _ = s.state.access_refused(find_account(s.accounts, seat), at, s.clock, false)
+}
+
+priv fn view_of(mut s: Sim, seat: str) -> ChatGptSeatView {
+    for i in 0..s.accounts.len() {
+        let a = s.accounts[i].clone()
+        if a.account_user_id == seat {
+            let out = exchange_out(a, true, false, s.clock)
+            let pending = a.exchange_started_at.is_some() && !out
+            let retry: Option<f64> = if pending { .None } else if s.state.refusal_of(a) is .Some(r) { r.next_at } else { .None }
+            return owned_seat_view(a, i, out, retry)
+        }
+    }
+    ChatGptSeatView { id: "" }
+}
+
+priv fn retry_at(mut s: Sim, seat: str) -> Option<f64> {
+    view_of(mut s, seat).renewal_retry_at
+}
+
+priv fn is_refreshed(o: Option<RefreshOutcome>) -> bool {
+    if o is .Some(x) { x is .Refreshed { .. } } else { false }
+}
+
+test "chatgpt-renewal.test.ts: is renewed at once though its token is not due, and its view says when" {
+    let s = sim([seat_account("refused", T_NOW - T_DAY), seat_account("fine", T_NOW - T_DAY)], .Renew)
+    assert renew_due(mut s).1.is_none()
+    refused(mut s, "refused", T_NOW)
+    assert retry_at(mut s, "refused") == .Some(T_NOW)
+    assert retry_at(mut s, "fine") == .None
+    let r = renew_due(mut s)
+    assert r.0 == ["refused"]
+    assert is_refreshed(r.1)
+    assert s.sent == ["refresh-refused"]
+    assert retry_at(mut s, "refused") == .None
+}
+
+test "chatgpt-renewal.test.ts: waits 5 minutes, 30 minutes, 2 hours, then 6 hours" {
+    let s = sim([seat_account("refused", T_NOW - T_DAY)], .Renew)
+    refused(mut s, "refused", T_NOW)
+    let _ = renew_due(mut s)
+    let renewed_at = s.clock
+    for wait in [5.0 * T_MINUTE, 30.0 * T_MINUTE, 2.0 * T_HOUR, 6.0 * T_HOUR, 6.0 * T_HOUR] {
+        s.clock = renewed_at + T_MINUTE
+        refused(mut s, "refused", s.clock)
+        assert retry_at(mut s, "refused") == .Some(renewed_at + wait)
+        s.clock = renewed_at + wait - 1.0
+        assert renew_due(mut s).1.is_none()
+        s.clock = renewed_at + wait
+        assert is_refreshed(renew_due(mut s).1)
+        renewed_at = s.clock
+    }
+    assert s.sent.len() == 6
+}
+
+test "chatgpt-renewal.test.ts: starts over at once after chatgpt.com accepts a renewed token" {
+    let s = sim([seat_account("refused", T_NOW - T_DAY)], .Renew)
+    refused(mut s, "refused", T_NOW)
+    let _ = renew_due(mut s)
+    let _ = s.state.access_accepted("refused", T_NOW + T_MINUTE)
+    s.clock = T_NOW + T_DAY
+    refused(mut s, "refused", s.clock)
+    assert retry_at(mut s, "refused") == .Some(s.clock)
+    assert is_refreshed(renew_due(mut s).1)
+    assert s.sent.len() == 2
+}
+
+test "chatgpt-renewal.test.ts: ignores a refusal of a token it has since replaced" {
+    let s = sim([seat_account("refused", T_NOW - T_DAY)], .Renew)
+    refused(mut s, "refused", T_NOW)
+    let _ = renew_due(mut s)
+    s.clock = T_NOW + T_MINUTE
+    refused(mut s, "refused", T_NOW - T_MINUTE)
+    assert retry_at(mut s, "refused") == .None
+    assert renew_due(mut s).1.is_none()
+    assert s.sent.len() == 1
+}
+
+test "chatgpt-renewal.test.ts: keeps backing off while usage reads accept refused tokens" {
+    let s = sim([seat_account("refused", T_NOW - T_DAY)], .Renew)
+    for minute in 0..60 {
+        s.clock = T_NOW + minute.to_f64() * T_MINUTE
+        let c = s.clock
+        refused(mut s, "refused", c)
+        let _ = s.state.access_accepted("refused", c + 30_000.0)
+        refused(mut s, "refused", c + 45_000.0)
+        s.clock = c + 50_000.0
+        let _ = renew_due(mut s)
+    }
+    assert s.sent.len() == 3
+}
+
+test "chatgpt-renewal.test.ts: stops renewing a day after the first refusal; a sign-in restarts it" {
+    let s = sim([seat_account("refused", T_NOW - T_DAY)], .Renew)
+    refused(mut s, "refused", T_NOW)
+    let _ = renew_due(mut s)
+    for minute in 1..=1800 {
+        s.clock = T_NOW + minute.to_f64() * T_MINUTE
+        refused(mut s, "refused", s.clock)
+        let _ = renew_due(mut s)
+    }
+    assert s.sent.len() == 7
+    assert retry_at(mut s, "refused") == .None
+    s.clock += T_MINUTE
+    let fresh = seat_account("refused", s.clock)
+    let current = find_account(s.accounts, "refused")
+    let connected = connect_account(current, ChatGptConnectedAccount {
+        account_user_id: "refused", account_id: fresh.account_id.clone(), email: .None,
+        refresh_token: fresh.refresh_token.clone(), access_token: fresh.access_token ?? "", expires_at: fresh.expires_at,
+    }, s.clock)
+    sim_commit(mut s, connected)
+    s.clock += T_MINUTE
+    refused(mut s, "refused", s.clock)
+    assert retry_at(mut s, "refused") == .Some(s.clock)
+}
+
+test "chatgpt-renewal.test.ts: starts over once a seat has gone six hours without a refusal" {
+    let s = sim([seat_account("refused", T_NOW - T_DAY)], .Renew)
+    refused(mut s, "refused", T_NOW)
+    let _ = renew_due(mut s)
+    s.clock = T_NOW + T_MINUTE
+    refused(mut s, "refused", s.clock)
+    let _ = s.state.access_accepted("refused", s.clock + T_MINUTE)
+    s.clock = T_NOW + 6.0 * T_HOUR + T_MINUTE
+    refused(mut s, "refused", s.clock)
+    assert retry_at(mut s, "refused") == .Some(s.clock)
+    assert is_refreshed(renew_due(mut s).1)
+    assert s.sent.len() == 2
+}
+
+test "chatgpt-renewal.test.ts: stops retrying, needing a sign-in, once the exchange fails" {
+    for reply in [Reply.Reused, .Down] {
+        let s = sim([seat_account("refused", T_NOW - T_DAY)], reply)
+        refused(mut s, "refused", T_NOW)
+        let r = renew_due(mut s)
+        assert if r.1 is .Some(.RequiresReauth { .. }) { true } else { false }
+        s.clock = T_NOW + 7.0 * T_HOUR
+        refused(mut s, "refused", s.clock)
+        assert renew_due(mut s).1.is_none()
+        assert s.sent == ["refresh-refused"]
+        let v = view_of(mut s, "refused")
+        assert !v.eligible
+        assert v.reason == .Some(.RequiresReauth)
+        assert v.renewal_retry_at == .None
+    }
+}
+
+test "chatgpt-renewal.test.ts: renews one seat per pass, most overdue first, and pauses after a provider failure" {
+    let s = sim([seat_account("young", T_NOW - T_DAY), seat_account("old", T_NOW - 9.0 * T_DAY), seat_account("older", T_NOW - 10.0 * T_DAY)], .Renew)
+    let r = renew_due(mut s)
+    assert r.0 == ["older", "old"]
+    assert s.sent == ["refresh-older"]
+    let d = sim([seat_account("a", T_NOW - 9.0 * T_DAY), seat_account("b", T_NOW - 9.0 * T_DAY)], .Down)
+    let _ = renew_due(mut d)
+    d.reply = .Renew
+    d.clock = T_NOW + 6.0 * T_HOUR - 1.0
+    assert renew_due(mut d).1.is_none()
+    d.clock = T_NOW + 6.0 * T_HOUR
+    assert is_refreshed(renew_due(mut d).1)
+    assert d.sent == ["refresh-a", "refresh-b"]
+}
+
+test "chatgpt-renewal.test.ts: a stamp in flight, and read-only stamp ages" {
+    let a = seat_account("s", T_NOW)
+    a.exchange_started_at = .Some(T_NOW)
+    assert exchange_out(a, true, true, T_NOW + 1.0)
+    assert !exchange_out(a, true, false, T_NOW + 1.0)
+    assert exchange_out(a, false, false, T_NOW + 19_999.0)
+    assert !exchange_out(a, false, false, T_NOW + 20_000.0)
+    assert !exchange_out(a, false, false, T_NOW - 1.0)
+}
+
+test "chatgpt-refresh.test.ts: the outbound exchange is the form-encoded grant" {
+    let a = seat_account("s", T_NOW)
+    a.refresh_token = "rt a+b/c"
+    let r = token_exchange_request(a)
+    assert r.url == "https://auth.openai.com/oauth/token"
+    assert r.body == "grant_type=refresh_token&refresh_token=rt+a%2Bb%2Fc&client_id=app_EMoamEEZ73f0CkXaXp7hrann"
+}
+
+test "chatgpt-refresh.test.ts: retains the previous refresh token when nothing rotates; keeps a newer sign-in" {
+    let a = seat_account("s", T_NOW)
+    let p = TokenExchangeResult { access_token: "new", refresh_token: .None, expires_in: 100.0 }
+    let r = apply_exchange(a, "refresh-s", p, T_NOW + 100_000.0, T_NOW, T_NOW)
+    assert !r.1
+    assert r.0.refresh_token == "refresh-s"
+    assert r.0.token_rotated_at == .Some(T_NOW - 0.0)
+    assert r.0.exchange_started_at == .None
+    assert r.0.renewals == .Some([ChatGptRenewal { at: T_NOW, outcome: .Kept, expires_at: .Some(T_NOW + 100_000.0) }])
+    let sup = apply_exchange(seat_account("s", T_NOW), "older", p, 1.0, 1.0, 1.0)
+    assert sup.1
+}
+
+test "chatgpt-refresh.test.ts: why a refresh was refused" {
+    for p in [("refresh_token_expired", "refresh token expired"), ("refresh_token_reused", "refresh token already used"), ("refresh_token_invalidated", "refresh token revoked")] {
+        for shape in ["{\"error\":{\"code\":\"${p.0}\"}}", "{\"error\":\"${p.0}\"}", "{\"code\":\"${p.0}\"}"] {
+            let v = blood_meridian.openai.parse(shape) catch { _ => .Null }
+            assert classify_exchange(.Some(400), .Some(v)) == ExchangeResponse.Rejected { cause: .Some(p.1.clone()) }
+        }
+    }
+    let other = blood_meridian.openai.parse("{\"error\":\"invalid_grant\"}") catch { _ => .Null }
+    assert classify_exchange(.Some(400), .Some(other)) == ExchangeResponse.Rejected { cause: .None }
+    assert classify_exchange(.Some(502), .None) == ExchangeResponse.Unverifiable { cause: .Some("HTTP 502") }
+    assert classify_exchange(.None, .None) == ExchangeResponse.Unverifiable { cause: .None }
+    let u = unrefreshable("seat-1", .Rejected, .Some("refresh token already used"), 5.0)
+    assert u.log == "[chatgpt] account seat-1 needs an interactive login (rejected: refresh token already used)"
+    assert u.renewal == .Some(ChatGptRenewal { at: 5.0, outcome: .Refused, cause: .Some("refresh token already used") })
+    assert unrefreshable("seat-1", .Interrupted, .None, 5.0).renewal == .None
+}
+
+test "chatgpt-refresh.test.ts: keeps only the latest renewals" {
+    let a = seat_account("s", T_NOW)
+    for i in 0..70 { a = with_renewal(a, ChatGptRenewal { at: i.to_f64(), outcome: .Kept }) }
+    let .Some(rs) = a.renewals else { assert false; return }
+    assert rs.len() == 64
+    assert rs[0].at == 6.0
+}
+
+test "chatgpt-credentials.test.ts: two seats sharing one accountId stay distinct; identity is enforced" {
+    let a = seat_account("user-1", T_NOW)
+    let b = seat_account("user-2", T_NOW)
+    b.account_id = a.account_id.clone()
+    let accounts = [a.clone(), b.clone()]
+    let rotated = b.clone()
+    rotated.refresh_token = "new"
+    let next = commit_into(accounts, "user-2", rotated) catch { _ => [] }
+    assert next.len() == 2
+    assert next[0].refresh_token == "refresh-user-1"
+    assert next[1].refresh_token == "new"
+    let bad = try commit_into(accounts, "user-1", b)
+    assert if bad is .Err(e) { e.message() == "Refusing to file the record for seat \"user-2\" under seat \"user-1\". accountUserId is the only account identity this store recognizes." } else { false }
+}
+
+test "chatgpt-credentials.test.ts: refuses a store it cannot parse; absent is empty" {
+    let empty: Vec<ChatGptAccount> = parse_store_document("/s", .None) catch { _ => [seat_account("x", 0.0)] }
+    assert empty.len() == 0
+    for p in [("not json", "it is not JSON"), ("[]", "its top level is not an object"), ("{\"version\":2,\"accounts\":[]}", "it declares version 2 and this build writes version 1"), ("{\"accounts\":[]}", "it declares version undefined and this build writes version 1"), ("{\"version\":1}", "its accounts field is not an array"), ("{\"version\":1,\"accounts\":[1]}", "entry 0 is not an object"), ("{\"version\":1,\"accounts\":[{\"accountUserId\":\"a\"}]}", "entry 0 is missing its identity or its credential")] {
+        let r = try parse_store_document("/s", .Some(p.0.clone()))
+        assert if r is .Err(e) { e.message() == "The ChatGPT credential store at /s is not valid: ${p.1}." } else { false }
+    }
+}
+
+test "chatgpt-credentials.test.ts: the document round-trips" {
+    let a = seat_account("user-1", T_NOW)
+    let b = with_renewal(seat_account("user-2", T_NOW), ChatGptRenewal { at: 1.0, outcome: .Refused, cause: .Some("x") })
+    let text = serialize_store_document([a, b])
+    let back = parse_store_document("/s", .Some(text.clone())) catch { _ => [] }
+    assert back.len() == 2
+    assert serialize_store_document(back) == text
+    assert text.starts_with("{\n  \"version\": 1,\n  \"accounts\": [\n    {\n      \"accountUserId\": \"user-1\",")
+}
+
+test "describeUnavailable and the credential decision" {
+    let rs = ReasonSet.new()
+    assert owned_describe_unavailable(0, false, rs) == CHATGPT_NO_ACCOUNT_MESSAGE
+    rs.add(.RequiresReauth)
+    assert owned_describe_unavailable(1, false, rs) == "Every ChatGPT account this Meridian owns needs an interactive login."
+    rs.add(.NoAuthority)
+    assert owned_describe_unavailable(1, false, rs) == "This Meridian does not hold refresh authority for its ChatGPT accounts."
+    let a = seat_account("s", T_NOW)
+    assert owned_credential_step("s", .Some(a.clone()), false, false, T_NOW) == OwnedCredentialStep.Answer(.Unavailable(.NoAuthority))
+    assert owned_credential_step("s", .None, false, true, T_NOW) == OwnedCredentialStep.Answer(.Unavailable(.Unknown))
+    assert owned_credential_step("s", .Some(a.clone()), false, true, T_NOW + 10.0 * T_DAY - 5.0 * T_MINUTE) == OwnedCredentialStep.Refresh
+    assert owned_credential_step("s", .Some(a.clone()), true, false, T_NOW + 10.0 * T_DAY - 5.0 * T_MINUTE) == OwnedCredentialStep.Answer(.Unavailable(.NoAuthority))
+    assert if owned_credential_step("s", .Some(a), true, false, T_NOW) is .Answer(.Ok(_)) { true } else { false }
+}

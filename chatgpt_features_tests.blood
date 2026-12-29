@@ -1,0 +1,140 @@
+namespace blood_meridian.chatgpt
+
+// Ported from the "ChatGPT feature settings" cases of
+// upstream/src/__tests__/chatgpt-parity.test.ts. settings.json is modelled by
+// the `chatgpt` value each update returns.
+
+priv fn jv(t: str) -> std.json.Value {
+    blood_meridian.openai.parse(t) catch { _ => .Null }
+}
+
+priv fn validate(t: str, choices: [str]) -> Result<ChatGptFeatureUpdate, FeatureUpdateError> {
+    let v = jv(t)
+    let o: Option<view std.json.Value> = .Some(v)
+    try validate_chatgpt_feature_update(o, choices, [("pro-abc123", "user-1__workspace-1")])
+}
+
+priv fn err_of(t: str, choices: [str]) -> str {
+    match validate(t, choices) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn apply(saved: std.json.Value, patch: ChatGptFeatureUpdate) -> std.json.Value {
+    update_chatgpt_settings(blood_meridian.config.JsValue.Json(saved.clone()), patch)
+}
+
+priv fn feats(saved: std.json.Value) -> ChatGptFeatures {
+    chatgpt_features(blood_meridian.config.JsValue.Json(saved.clone()))
+}
+
+priv fn upd(t: str) -> ChatGptFeatureUpdate {
+    let v = jv(t)
+    let fields: Vec<(str, std.json.Value)> = []
+    for e in js_entries(.Some(v)) { fields.push(e.clone()) }
+    ChatGptFeatureUpdate { fields }
+}
+
+test "chatgpt-parity.test.ts: defaults" {
+    let f = chatgpt_features(.Undefined)
+    assert f.thinking_passthrough
+    assert f.reasoning_summary == .None
+    assert f.max_budget_usd == 0.0
+    assert f.fallback_model == ""
+    assert f.credits_policy == .Never
+    assert f.seat_credits_policy.len() == 0
+    assert f.free_seat_order == .BeforeCredits
+    assert f.seat_renewal_hours.len() == 0
+}
+
+test "chatgpt-parity.test.ts: round-trips through settings.json" {
+    let s1 = apply(jv("{}"), upd("{\"thinkingPassthrough\":false,\"maxBudgetUsd\":0.5}"))
+    let s2 = apply(s1, upd("{\"fallbackModel\":\"gpt-5.4\",\"creditsPolicy\":\"reserve\"}"))
+    assert blood_meridian.openai.stringify(s2) == "{\"thinkingPassthrough\":false,\"maxBudgetUsd\":0.5,\"fallbackModel\":\"gpt-5.4\",\"creditsPolicy\":\"reserve\"}"
+    let f = feats(s2)
+    assert !f.thinking_passthrough
+    assert f.max_budget_usd == 0.5
+    assert f.fallback_model == "gpt-5.4"
+    assert f.credits_policy == .Reserve
+}
+
+test "chatgpt-parity.test.ts: credits policies and a per-seat override that inherit removes" {
+    let none: Vec<str> = []
+    assert err_of("{\"creditsPolicy\":\"always\"}", none) == "creditsPolicy must be one of: never, reserve, immediately"
+    assert err_of("{\"seatCreditsPolicy\":{\"nobody\":\"never\"}}", none) == "seatCreditsPolicy: unknown ChatGPT profile \"nobody\""
+    assert err_of("{\"seatCreditsPolicy\":{\"pro-abc123\":\"sometimes\"}}", none) == "seatCreditsPolicy.pro-abc123 must be one of: inherit, never, reserve, immediately"
+    let .Ok(p) = validate("{\"creditsPolicy\":\"reserve\",\"seatCreditsPolicy\":{\"pro-abc123\":\"immediately\"}}", none) else { assert false; return }
+    let s1 = apply(jv("{}"), p)
+    let f = feats(s1)
+    assert f.credits_policy == .Reserve
+    assert effective_credits_policy(f, "user-1__workspace-1") == (ChatGptCreditsPolicy.Immediately, true)
+    assert effective_credits_policy(f, "user-2__workspace-2") == (ChatGptCreditsPolicy.Reserve, false)
+    let .Ok(q) = validate("{\"seatCreditsPolicy\":{\"pro-abc123\":\"inherit\"}}", none) else { assert false; return }
+    let s2 = apply(s1, q)
+    assert feats(s2).seat_credits_policy.len() == 0
+    assert blood_meridian.openai.stringify(s2) == "{\"creditsPolicy\":\"reserve\",\"seatCreditsPolicy\":{}}"
+}
+
+test "chatgpt-parity.test.ts: per-seat renewal interval between 6 and 240 that null removes" {
+    let none: Vec<str> = []
+    assert err_of("{\"seatRenewalHours\":{\"nobody\":24}}", none) == "seatRenewalHours: unknown ChatGPT profile \"nobody\""
+    for bad in ["0.5", "1", "5.99", "241", "\"24\"", "true"] {
+        assert err_of("{\"seatRenewalHours\":{\"pro-abc123\":$bad}}", none) == "seatRenewalHours.pro-abc123 must be a number of hours from 6 to 240, or null"
+    }
+    assert err_of("{\"seatRenewalHours\":[24]}", none) == "seatRenewalHours must be an object of profile id -> hours"
+    let .Ok(p) = validate("{\"seatRenewalHours\":{\"pro-abc123\":24}}", none) else { assert false; return }
+    assert blood_meridian.openai.stringify(p.to_json()) == "{\"seatRenewalHours\":{\"user-1__workspace-1\":24}}"
+    let s1 = apply(jv("{}"), p)
+    assert chatgpt_renewal_intervals(feats(s1)) == [("user-1__workspace-1", 86_400_000.0)]
+    let .Ok(q) = validate("{\"seatRenewalHours\":{\"pro-abc123\":null}}", none) else { assert false; return }
+    assert feats(apply(s1, q)).seat_renewal_hours.len() == 0
+}
+
+test "chatgpt-parity.test.ts: reasoning summary values" {
+    let none: Vec<str> = []
+    for v in ["client", "auto", "concise", "detailed"] {
+        let .Ok(p) = validate("{\"reasoningSummary\":\"$v\"}", none) else { assert false; return }
+        let f = feats(apply(jv("{}"), p))
+        assert reasoning_summary_name(f.reasoning_summary) == v
+        assert forced_reasoning_summary(f) == ReasoningSummaryLevel.parse(v)
+    }
+    assert err_of("{\"reasoningSummary\":\"none\"}", none) == "reasoningSummary must be one of: client, auto, concise, detailed"
+    assert validate("{\"reasoningSummary\":null}", none).is_err()
+    assert feats(apply(jv("{}"), upd("{\"reasoningSummary\":\"verbose\"}"))).reasoning_summary == .None
+    assert feats(apply(jv("{}"), upd("{\"creditsPolicy\":\"bogus\"}"))).credits_policy == .Never
+}
+
+test "chatgpt-parity.test.ts: refuses a Claude fallback, a negative budget, and unknown keys" {
+    let c = chatgpt_models()
+    assert validate("{\"fallbackModel\":\"sonnet\"}", c).is_err()
+    assert validate("{\"maxBudgetUsd\":-1}", c).is_err()
+    assert err_of("{\"codeSystemPrompt\":true}", c) == "Unknown ChatGPT setting: codeSystemPrompt"
+    let .Ok(p) = validate("{\"fallbackModel\":\"\",\"thinkingPassthrough\":true}", c) else { assert false; return }
+    assert p.fields.len() == 2
+    assert err_of("{\"fallbackModel\":\"gpt-5.4\"}", ["gpt-6-luna"]) == "fallbackModel must be \"\" or one of: gpt-6-luna"
+    assert feats(apply(jv("{}"), upd("{\"fallbackModel\":\"gpt-5.4\"}"))).fallback_model == "gpt-5.4"
+    assert feats(apply(jv("{}"), upd("{\"fallbackModel\":\"sonnet\"}"))).fallback_model == ""
+}
+
+test "chatGptFeatureCapabilities" {
+    let f = ChatGptFeatures { max_budget_usd: 0.25, seat_credits_policy: [("s", ChatGptCreditsPolicy.Reserve)], reasoning_summary: .Some(.Concise) }
+    let caps = chatgpt_feature_capabilities(f)
+    assert caps[1].detail == "Every request asks for concise reasoning summaries, whatever its client chose."
+    assert caps[2].status == "$0.25"
+    assert caps[4].status == "never (+1 seat overrides)"
+    assert caps[3].status == "off"
+}
+
+test "config.ts and paths.ts" {
+    assert (chatgpt_source_mode(.None) catch { _ => ChatGptSourceMode.Off }) == ChatGptSourceMode.Owned { allow_empty: false }
+    assert (chatgpt_source_mode(.Some(" owned ")) catch { _ => ChatGptSourceMode.Off }) == ChatGptSourceMode.Owned { allow_empty: true }
+    assert (chatgpt_source_mode(.Some("follow-external")) catch { _ => ChatGptSourceMode.Off }) == ChatGptSourceMode.FollowExternal
+    assert (try chatgpt_source_mode(.Some("bogus"))).is_err()
+    let env = blood_meridian.config.Env.from_pairs([("MERIDIAN_CONFIG_DIR", "/cfg")])
+    let paths = blood_meridian.config.resolve_paths(env, "/home/u")
+    assert chatgpt_store_path(env, paths) == "/cfg/chatgpt-accounts.json"
+    let env2 = blood_meridian.config.Env.from_pairs([("MERIDIAN_CHATGPT_STORE_PATH", "/x/s.json")])
+    assert chatgpt_store_path(env2, blood_meridian.config.resolve_paths(env2, "/home/u")) == "/x/s.json"
+    assert chatgpt_lock_path("/x/s.json") == "/x/s.json.lock"
+}

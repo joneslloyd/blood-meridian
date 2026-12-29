@@ -1,0 +1,72 @@
+namespace blood_meridian.chatgpt
+
+// Ported from upstream/src/__tests__/codex-windows.test.ts, codex-plan.test.ts,
+// chatgpt-windows.test.ts and chatgpt-credit-rates.test.ts (headline cases;
+// the generated goldens cover the rest byte for byte).
+
+test "codex-windows.test.ts: labels and headline window" {
+    assert codex_window_label(.Some(18000.0)) == "5h"
+    assert codex_window_label(.Some(604800.0)) == "7d"
+    assert codex_window_label(.Some(2592000.0)) == "30d"
+    assert codex_window_label(.Some(1209600.0)) == "14d"
+    assert codex_window_label(.Some(3600.0)) == "1h"
+    assert codex_window_label(.Some(1800.0)) == "30m"
+    assert codex_window_label(.Some(60.0)) == "1m"
+    for x in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] { assert codex_window_label(.Some(x)) == "usage" }
+    assert codex_window_label(.None) == "usage"
+    let five = CodexUsageWindow { window_type: "a", utilization: .None, resets_at: .None, limit_window_seconds: .Some(18000.0) }
+    let week = CodexUsageWindow { window_type: "b", utilization: .None, resets_at: .None, limit_window_seconds: .Some(604800.0) }
+    assert pick_headline_window([five.clone(), week.clone()]) == .Some(week.clone())
+    assert pick_headline_window([week.clone(), five.clone()]) == .Some(week.clone())
+    let none: Vec<CodexUsageWindow> = []
+    assert pick_headline_window(none) == .None
+}
+
+test "codex-plan.test.ts: normalise and describe" {
+    assert normalize_codex_plan_slug(.None) == .None
+    assert normalize_codex_plan_slug(.Some("   ")) == .None
+    assert normalize_codex_plan_slug(.Some("self_serve_business_prolite")) == .Some("self serve business prolite")
+    assert normalize_codex_plan_slug(.Some("ChatGPT_Pro")) == .Some("pro")
+    assert normalize_codex_plan_slug(.Some("  PLUS  ")) == .Some("plus")
+    assert normalize_codex_plan_slug(.Some("chatgptteamplan")) == .Some("team")
+    assert describe_codex_plan(.Some("pro")) == CodexPlanDescription { slug: .Some("pro"), label: "ChatGPT Pro", multiplier: .Some("20x"), price: .Some("$$200/mo") }
+    assert describe_codex_plan(.Some("self_serve_business_prolite")).label == "ChatGPT Business Premium"
+    assert describe_codex_plan(.Some("business")).multiplier == .None
+    assert describe_codex_plan(.Some("pro_5x")).label == "ChatGPT Pro (legacy)"
+    assert describe_codex_plan(.Some("free")).multiplier == .Some("~0x")
+    let f = describe_codex_plan(.Some("some_future_tier"))
+    assert f.label == "Some Future Tier"
+    assert f.slug == .Some("some_future_tier")
+    assert describe_codex_plan(.None).label == "\u{2014}"
+}
+
+priv fn hdrs(pairs: [(str, str)]) -> FetchHeaders {
+    let h = FetchHeaders.new()
+    for p in pairs { h.set(p.0, p.1) catch { _ => {} } }
+    h
+}
+
+test "chatgpt-windows.test.ts: headers, cooldowns and credits" {
+    let h = hdrs([("x-codex-primary-window-minutes", "10080"), ("x-codex-primary-used-percent", "100"), ("x-codex-primary-reset-at", "1800000600"), ("x-codex-secondary-window-minutes", "0"), ("x-codex-secondary-reset-at", "")])
+    let rl = chatgpt_rate_limit_from_headers(h)
+    assert rl == .Some(ChatGptRateLimit { primary_window: .Some(ChatGptUsageWindow { limit_window_seconds: .Some(604800.0), used_percent: .Some(100.0), reset_at: .Some(1800000600.0) }) })
+    assert chatgpt_cooldown_until(rl, 1_800_000_000_000.0) == .Some(1_800_000_600_000.0)
+    assert chatgpt_rate_limit_from_headers(hdrs([("x-codex-primary-used-percent", "100")])) == .None
+    let c = chatgpt_credits_from_headers(hdrs([("x-codex-credits-has-credits", "True"), ("x-codex-credits-unlimited", "False"), ("x-codex-credits-balance", "")]))
+    assert c == .Some(CodexCredits { has_credits: true, unlimited: false, overage_limit_reached: false, balance: .None })
+    assert credits_can_serve(c)
+    assert chatgpt_credits_from_headers(hdrs([("x-codex-credits-has-credits", "yes"), ("x-codex-credits-unlimited", "false")])) == .None
+    assert chatgpt_cooldown_cap_ms(.Some(18000.0)) == 18_000_000.0 + 3_600_000.0
+    assert chatgpt_cooldown_cap_ms(.None) == MAX_COOLDOWN_MS
+}
+
+test "chatgpt-credit-rates.test.ts: rates, the dated promotion and the USD fallback" {
+    assert codex_credit_rate(" GPT-6-Luna-2026-09-01 ", 0.0) == CreditRateLookup.Found { rate: CreditRate { input: 2.5, cached_input: 0.25, output: 12.5 }, usd_fallback: false, approximate: .None }
+    assert codex_credit_rate("gpt-5.6-sol", SOL_PROMO_UNTIL) == CreditRateLookup.RateExpired
+    assert if codex_credit_rate("gpt-5.6-sol", SOL_PROMO_UNTIL - 1.0) is .Found { approximate: .Some(_), .. } { true } else { false }
+    assert if codex_credit_rate("gpt-5", 0.0) is .Found { usd_fallback: true, .. } { true } else { false }
+    assert codex_credit_rate("claude-opus", 0.0) == CreditRateLookup.UnknownModel
+    assert turn_credits(1_000_000.0, 0.0, 0.0, CreditRate { input: 2.0, cached_input: 0.0, output: 0.0 }) == 2.0
+    let none: Vec<BurnMetric> = []
+    assert if credit_burn(none, 0.0).0 is .Idle { window_minutes } { window_minutes == 60.0 } else { false }
+}

@@ -1,0 +1,312 @@
+namespace blood_meridian.chatgpt
+
+// Exchanging a ChatGPT refresh token, as the only process allowed to
+// (upstream/src/proxy/chatgpt/refresh.ts): every decision the refresher makes,
+// with the store reads, commits and the token-endpoint fetch left to the I/O
+// half. The order is fixed by upstream and must be kept there:
+//   1. `exchange_start` on the record read;
+//   2. commit `stamp_exchange(record, now)`; a lease failure is `no-write-authority`;
+//   3. POST `token_exchange_request(record)`;
+//   4. `classify_exchange` on what came back;
+//   5. on `.Parsed`, commit `apply_exchange` and answer `exchange_result`;
+//      otherwise `unrefreshable` says what to log, record and answer.
+
+/// `CHATGPT_TOKEN_URL` (refresh.ts:39).
+pub const CHATGPT_TOKEN_URL: str = "https://auth.openai.com/oauth/token"
+/// `CHATGPT_OAUTH_CLIENT_ID` (refresh.ts:41).
+pub const CHATGPT_OAUTH_CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+/// `EXCHANGE_TIMEOUT_MS` (refresh.ts:43).
+pub const EXCHANGE_TIMEOUT_MS: u64 = 15_000
+/// `MAX_SEAT_RENEWALS` (refresh.ts:46).
+pub const MAX_SEAT_RENEWALS: u64 = 64
+
+/// `withRenewal(account, renewal)` (refresh.ts:49): the history with one more,
+/// trimmed to the newest 64.
+pub fn with_renewal(a: ChatGptAccount, r: ChatGptRenewal) -> ChatGptAccount {
+    let all: Vec<ChatGptRenewal> = []
+    if a.renewals is .Some(rs) {
+        for x in rs { all.push(x.clone()) }
+    }
+    all.push(r.clone())
+    let start = if all.len() > MAX_SEAT_RENEWALS { all.len() - MAX_SEAT_RENEWALS } else { 0 }
+    let kept = all.slice(start, all.len())
+    let next = a.clone()
+    if a.renewals.is_none() { next.renewals_first = false }
+    next.renewals = .Some(kept)
+    next
+}
+
+/// `RequiresReauthReason` (refresh.ts:53).
+@derive(Copy, Eq, Show)
+pub enum RequiresReauthReason {
+    Rejected
+    Interrupted
+    Unverifiable
+}
+
+/// The wire spelling of a reauth reason.
+pub fn RequiresReauthReason.as_str(r: RequiresReauthReason) -> str {
+    match r {
+        .Rejected => "rejected",
+        .Interrupted => "interrupted",
+        .Unverifiable => "unverifiable",
+    }
+}
+
+/// `UnavailableReason` (refresh.ts:61).
+@derive(Copy, Eq, Show)
+pub enum RefreshUnavailableReason {
+    UnknownAccount
+    NoWriteAuthority
+    ProviderUnavailable
+}
+
+/// The wire spelling of an unavailable reason.
+pub fn RefreshUnavailableReason.as_str(r: RefreshUnavailableReason) -> str {
+    match r {
+        .UnknownAccount => "unknown-account",
+        .NoWriteAuthority => "no-write-authority",
+        .ProviderUnavailable => "provider-unavailable",
+    }
+}
+
+/// `RefreshOutcome` (refresh.ts:67).
+@derive(Eq, Show)
+pub enum RefreshOutcome {
+    Refreshed { account_user_id: str, access_token: str, expires_at: f64 }
+    RequiresReauth { account_user_id: str, reason: RequiresReauthReason, cause: Option<str> }
+    Unavailable { account_user_id: str, reason: RefreshUnavailableReason }
+}
+
+/// The outcome as `JSON.stringify` writes it.
+pub fn refresh_outcome_json(o: RefreshOutcome) -> std.json.Value {
+    let j = blood_meridian.openai.Obj.new()
+    match o {
+        .Refreshed { account_user_id, access_token, expires_at } => {
+            j.set("status", .Str("refreshed"))
+            j.set("accountUserId", .Str(account_user_id.clone()))
+            j.set("accessToken", .Str(access_token.clone()))
+            j.set("expiresAt", blood_meridian.openai.num(expires_at))
+        }
+        .RequiresReauth { account_user_id, reason, cause } => {
+            j.set("status", .Str("requires-reauth"))
+            j.set("accountUserId", .Str(account_user_id.clone()))
+            j.set("reason", .Str(reason.as_str()))
+            if cause is .Some(c) { j.set("cause", .Str(c.clone())) }
+        }
+        .Unavailable { account_user_id, reason } => {
+            j.set("status", .Str("unavailable"))
+            j.set("accountUserId", .Str(account_user_id.clone()))
+            j.set("reason", .Str(reason.as_str()))
+        }
+    }
+    j.finish()
+}
+
+/// `toLowerCase` as far as matching the refusal codes needs: ASCII, and
+/// the Kelvin sign, which lowers to `k`.
+priv fn lower_for_codes(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+            i += 1
+        } else if c == 0xe2 && i + 2 < s.len() && s.byte(i + 1) == 0x84 && s.byte(i + 2) == 0xaa {
+            out.push_byte('k')
+            i += 3
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// `refusalCause(body)` (refresh.ts:93): the cause a refusal names, read from
+/// `error.code`, an `error` string, or a top-level `code`.
+pub fn refusal_cause(body: Option<view std.json.Value>) -> Option<str> {
+    if !is_record(body) { return .None }
+    let error = blood_meridian.openai.get_opt(body, "error")
+    let named: Option<str> = .None
+    if blood_meridian.openai.str_of(error) is .Some(s) {
+        named = .Some(s.to_owned())
+    } else {
+        let nested: Option<view std.json.Value> = if blood_meridian.openai.is_object_like(error) { blood_meridian.openai.get_opt(error, "code") } else { .None }
+        if blood_meridian.openai.str_of(nested) is .Some(s) {
+            named = .Some(s.to_owned())
+        } else if blood_meridian.openai.str_of(blood_meridian.openai.get_opt(body, "code")) is .Some(s) {
+            named = .Some(s.to_owned())
+        }
+    }
+    let .Some(n) = named else { return .None }
+    let l = lower_for_codes(n)
+    if l == "refresh_token_expired" { return .Some("refresh token expired") }
+    if l == "refresh_token_reused" { return .Some("refresh token already used") }
+    if l == "refresh_token_invalidated" { return .Some("refresh token revoked") }
+    .None
+}
+
+/// `TokenExchangeResult` (refresh.ts:124).
+@derive(Eq, Show)
+pub struct TokenExchangeResult {
+    pub access_token: str
+    /// `.None`: the provider kept the existing refresh token alive.
+    pub refresh_token: Option<str>
+    pub expires_in: f64
+}
+
+/// `parseTokenResponse(value)` (refresh.ts:130).
+pub fn parse_token_response(v: Option<view std.json.Value>) -> Option<TokenExchangeResult> {
+    if !is_record(v) { return .None }
+    let .Some(access) = non_empty_str(blood_meridian.openai.get_opt(v, "access_token")) else { return .None }
+    let .Some(expires_in) = finite_number(blood_meridian.openai.get_opt(v, "expires_in")) else { return .None }
+    if expires_in <= 0.0 { return .None }
+    .Some(TokenExchangeResult {
+        access_token: access,
+        refresh_token: non_empty_str(blood_meridian.openai.get_opt(v, "refresh_token")),
+        expires_in,
+    })
+}
+
+/// What `exchangeOnce` does with the record it read (refresh.ts:212).
+@derive(Eq, Show)
+pub enum ExchangeStart {
+    /// No such seat: answer `unavailable: unknown-account`.
+    UnknownAccount
+    /// A stamp survives from an earlier exchange: `unrefreshable(interrupted)`.
+    Interrupted
+    /// Commit the stamp, then exchange.
+    Stamp
+}
+
+/// The first decision of an exchange.
+pub fn exchange_start(account: Option<ChatGptAccount>) -> ExchangeStart {
+    let .Some(a) = account else { return .UnknownAccount }
+    if a.exchange_started_at.is_some() { return .Interrupted }
+    .Stamp
+}
+
+/// The stamp commit (refresh.ts:192): `exchangeStartedAt` set, or cleared
+/// with `.None`.
+pub fn stamp_exchange(current: ChatGptAccount, started_at: Option<f64>) -> ChatGptAccount {
+    let next = current.clone()
+    next.exchange_started_at = started_at
+    next
+}
+
+/// The token-endpoint request (refresh.ts:227): POST, form-encoded, redirects
+/// refused, abandoned after `EXCHANGE_TIMEOUT_MS`.
+pub struct TokenExchangeRequest {
+    pub url: str
+    pub content_type: str
+    pub body: str
+}
+
+/// `new URLSearchParams({ grant_type, refresh_token, client_id }).toString()`.
+pub fn token_exchange_request(a: ChatGptAccount) -> TokenExchangeRequest {
+    TokenExchangeRequest {
+        url: CHATGPT_TOKEN_URL,
+        content_type: "application/x-www-form-urlencoded",
+        body: "grant_type=refresh_token&refresh_token=${form_urlencode(a.refresh_token)}&client_id=${form_urlencode(CHATGPT_OAUTH_CLIENT_ID)}",
+    }
+}
+
+/// What the exchange's response means (refresh.ts:241-256).
+@derive(Eq, Show)
+pub enum ExchangeResponse {
+    /// The provider processed and refused the grant.
+    Rejected { cause: Option<str> }
+    /// The grant may have been spent; the stamp stays.
+    Unverifiable { cause: Option<str> }
+    /// A usable token response.
+    Parsed(TokenExchangeResult)
+}
+
+/// Classifies the response. `.None` status is a fetch that threw. `json` is
+/// the body parsed as JSON (`.None` when it was not; upstream does not read
+/// the body of a 429 or 5xx at all).
+pub fn classify_exchange(status: Option<u16>, json: Option<view std.json.Value>) -> ExchangeResponse {
+    let .Some(s) = status else { return .Unverifiable { cause: .None } }
+    if s == 429 || s >= 500 { return .Unverifiable { cause: .Some("HTTP $s") } }
+    if s < 200 || s > 299 { return .Rejected { cause: refusal_cause(json) } }
+    if parse_token_response(json) is .Some(p) { return .Parsed(p) }
+    .Unverifiable { cause: .None }
+}
+
+/// What `reportUnrefreshable` does (refresh.ts:153): the line it logs to
+/// stderr, the renewal to record on the seat (none for `interrupted`), and the
+/// answer.
+pub struct Unrefreshable {
+    pub log: str
+    pub renewal: Option<ChatGptRenewal>
+    pub outcome: RefreshOutcome
+}
+
+/// `reportUnrefreshable(seat, reason, cause)`; `now` is read for the renewal.
+pub fn unrefreshable(seat: str, reason: RequiresReauthReason, cause: Option<str>, now: f64) -> Unrefreshable {
+    let detail = if cause is .Some(c) { "${reason.as_str()}: $c" } else { reason.as_str() }
+    let renewal: Option<ChatGptRenewal> = if reason == .Interrupted {
+        .None
+    } else {
+        .Some(ChatGptRenewal { at: now, outcome: if reason == .Rejected { .Refused } else { .Unverified }, cause: cause.clone() })
+    }
+    Unrefreshable {
+        log: "[chatgpt] account $seat needs an interactive login ($detail)",
+        renewal,
+        outcome: .RequiresReauth { account_user_id: seat.clone(), reason, cause: cause.clone() },
+    }
+}
+
+/// The message logged when recording a renewal's commit fails (refresh.ts:179).
+pub fn record_renewal_failure_log(seat: str, message: str) -> str {
+    "[chatgpt] recording account $seat's renewal failed: $message"
+}
+
+/// The error a commit raises when the seat vanished mid-exchange (refresh.ts:177).
+pub fn disappeared_message(seat: str) -> str {
+    "[chatgpt] account $seat disappeared mid-exchange"
+}
+
+/// The commit of an exchange's result (refresh.ts:262). `.None` from
+/// `current` is the record gone, which upstream raises as an error. Returns
+/// the record to write and whether a newer sign-in superseded the result (the
+/// record is then written back unchanged). `issued_at` is the new access
+/// token's `iat` (`decode_codex_token`); `renewal_at` and `rotated_at` are the
+/// two clock reads upstream makes inside the commit.
+pub fn apply_exchange(current: ChatGptAccount, spent_refresh_token: str, parsed: TokenExchangeResult, expires_at: f64, renewal_at: f64, rotated_at: f64) -> (ChatGptAccount, bool) {
+    if current.refresh_token != spent_refresh_token { return (current.clone(), true) }
+    let issued: Option<f64> = if decode_codex_token(.Some(parsed.access_token.clone())) is .Some(c) { c.issued_at } else { .None }
+    let r = ChatGptRenewal {
+        at: renewal_at,
+        outcome: if parsed.refresh_token.is_some() { .Rotated } else { .Kept },
+        issued_at: issued,
+        expires_at: .Some(expires_at),
+    }
+    let next = with_renewal(current, r)
+    if parsed.refresh_token is .Some(t) { next.refresh_token = t.clone() }
+    next.access_token = .Some(parsed.access_token.clone())
+    next.expires_at = .Some(expires_at)
+    if parsed.refresh_token.is_some() { next.token_rotated_at = .Some(rotated_at) }
+    next.exchange_started_at = .None
+    (next, false)
+}
+
+/// The answer and log line once the commit is written (refresh.ts:288-303).
+pub fn exchange_result(seat: str, committed: ChatGptAccount, superseded: bool, parsed: TokenExchangeResult, expires_at: f64) -> (RefreshOutcome, str) {
+    if superseded {
+        let log = "[chatgpt] account $seat was signed in again while it was being renewed; keeping the new sign-in"
+        if committed.access_token is .Some(t) {
+            if committed.expires_at is .Some(e) {
+                return (.Refreshed { account_user_id: seat.clone(), access_token: t.clone(), expires_at: e }, log)
+            }
+        }
+        return (.Unavailable { account_user_id: seat.clone(), reason: .UnknownAccount }, log)
+    }
+    let rotated = if parsed.refresh_token.is_some() { " (refresh token rotated)" } else { "" }
+    (
+        .Refreshed { account_user_id: seat.clone(), access_token: parsed.access_token.clone(), expires_at },
+        "[chatgpt] account $seat refreshed$rotated; access token valid until ${iso_string(expires_at)}",
+    )
+}

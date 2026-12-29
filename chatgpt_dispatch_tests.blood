@@ -1,0 +1,97 @@
+namespace blood_meridian.chatgpt
+
+// Ported from upstream/src/__tests__/chatgpt-gateway.test.ts and
+// chatgpt-credit-reserve.test.ts: the seat-order, tiering and answer
+// decisions the dispatcher makes, without its fetch loop.
+
+test "chatgpt-gateway.test.ts: owner order starts at the active seat and keeps store order" {
+    assert in_owner_order(["c", "a", "b", "a"], [("a", false), ("b", true), ("c", false)]) == ["b", "c", "a"]
+    assert in_owner_order(["x", "a"], [("a", false)]) == ["a", "x"]
+    assert in_saved_order(["a", "b", "c"], ["c", "a"]) == ["c", "a", "b"]
+}
+
+test "chatgpt-gateway.test.ts: relabels an unlabelled or text/plain success as an event stream" {
+    assert relabel_as_event_stream(true, true, .None)
+    assert relabel_as_event_stream(true, true, .Some(" Text/Plain; charset=UTF-8"))
+    assert relabel_as_event_stream(true, true, .Some(""))
+    assert !relabel_as_event_stream(true, true, .Some("text/event-stream"))
+    assert !relabel_as_event_stream(true, true, .Some("application/json"))
+    assert !relabel_as_event_stream(false, true, .None)
+    assert !relabel_as_event_stream(true, false, .None)
+}
+
+test "chatgpt-gateway.test.ts: re-envelopes a {detail} refusal only" {
+    assert refusal_body("{\"detail\":\"Unsupported model\"}") == .Some("{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Unsupported model\",\"code\":null}}")
+    assert refusal_body("{\"detail\":\"x\",\"error\":{}}") == .None
+    assert refusal_body("{\"detail\":\"x\",\"error\":0}") == .Some(dispatch_error_body("invalid_request_error", "x"))
+    assert refusal_body("not json") == .None
+    assert refusal_body("{\"detail\":5}") == .None
+}
+
+test "chatgpt-credit-reserve.test.ts: plan tier first; spent seats only as their policy allows" {
+    let t = tier_seats([
+        TierSeat { seat: "fresh" },
+        TierSeat { seat: "benched", benched: .Some("rate_limited") },
+        TierSeat { seat: "now", reading_spent: true, policy: .Immediately },
+        TierSeat { seat: "later", stamped_spent: true, policy: .Reserve },
+        TierSeat { seat: "never", benched: .Some("quota_spent") },
+        TierSeat { seat: "refused", reading_spent: true, policy: .Immediately, reserve_refused: true },
+    ])
+    assert t.plan == ["fresh"]
+    assert t.immediate == ["now"]
+    assert t.reserve == ["later"]
+    assert t.quota_exhausted
+}
+
+test "chatgpt-gateway.test.ts: free seats follow paid ones; the active or cached seat leads its tier" {
+    let r = order_seats(["free", "paid", "credit"], ["free", "paid"], ["credit"], PoolOrder { free: ["free"] }, .None)
+    assert r.0 == ["paid", "free", "credit"]
+    let late = order_seats(["free", "paid", "credit"], ["free", "paid"], ["credit"], PoolOrder { free: ["free"], free_after_credits: true }, .None)
+    assert late.0 == ["paid", "credit"]
+    assert late.1 == ["free"]
+    let lead = order_seats(["a", "b"], ["a", "b"], Vec<str>.new(), PoolOrder { preferred: .Some("b") }, .None)
+    assert lead.0 == ["b", "a"]
+    let not_over_paid = order_seats(["free", "paid"], ["free", "paid"], Vec<str>.new(), PoolOrder { free: ["free"], preferred: .Some("free") }, .None)
+    assert not_over_paid.0 == ["paid", "free"]
+    let cached = order_seats(["a", "b"], ["a", "b"], Vec<str>.new(), PoolOrder {}, .Some("b"))
+    assert cached.0 == ["b", "a"]
+    let saved = order_seats(["a", "b"], ["a", "b"], Vec<str>.new(), PoolOrder { order: .Some(["b"]) }, .None)
+    assert saved.0 == ["b", "a"]
+}
+
+test "chatgpt-gateway.test.ts: the answer when nothing could serve" {
+    let r = ReasonSet.new()
+    assert unavailable_answer(r, 0) == (401u16, "authentication_error", "chatgpt_auth_unavailable")
+    r.add(.QuotaExhausted)
+    r.add(.CoolingDown)
+    assert unavailable_answer(r, 2) == (429u16, "rate_limit_error", "chatgpt_quota_exhausted")
+    r.add(.Excluded)
+    assert unavailable_answer(r, 2) == (503u16, "overloaded_error", "chatgpt_unavailable")
+    r.add(.Expired)
+    assert unavailable_answer(r, 2).0 == 401
+}
+
+test "chatgpt-gateway.test.ts: benching, readings and credits" {
+    assert bench_until(.RequiresReauth, .None, 1000.0) == 61000.0
+    assert bench_until(.RateLimited, .None, 1000.0) == 601000.0
+    let spent = ChatGptRateLimit { primary_window: .Some(ChatGptUsageWindow { used_percent: .Some(100.0), limit_window_seconds: .Some(18000.0), reset_after_seconds: .Some(60.0) }) }
+    assert bench_until(.RateLimited, .Some(spent.clone()), 1000.0) == 61000.0
+    assert reading_spent(.Some((spent.clone(), 1000.0)), .None, 2000.0)
+    let w = CodexUsageWindow { window_type: "5h", utilization: .Some(1.0), resets_at: .None, limit_window_seconds: .None }
+    assert reading_spent(.None, .Some(([w.clone()], 5.0)), 10.0)
+    assert reading_spent(.Some((spent, 1000.0)), .Some(([w], 2000.0)), 70_000.0)
+    let a = CodexCredits { has_credits: true, unlimited: false, overage_limit_reached: false, balance: .Some(1.0) }
+    let b = CodexCredits { has_credits: false, unlimited: false, overage_limit_reached: false, balance: .None }
+    assert credits_of(.Some((a.clone(), 5.0)), .Some((b.clone(), 4.0))) == .Some(a.clone())
+    assert credits_of(.Some((a, 3.0)), .Some((b.clone(), 4.0))) == .Some(b)
+}
+
+test "served turn errors and request source" {
+    assert served_turn_error(TapSummary { outcome: .Some("incomplete") }) == .Some("response_incomplete")
+    assert served_turn_error(TapSummary { outcome: .Some("completed"), interrupted: .Some("cancelled") }) == .Some("cancelled")
+    assert served_turn_error(TapSummary { outcome: .Some("completed") }) == .None
+    assert request_source(.Some("")) == .None
+    let long: str = ""
+    for _ in 0..70 { long.push("x") }
+    assert request_source(.Some(long.clone())) == .Some(long[0..64].clone())
+}

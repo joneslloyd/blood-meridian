@@ -1,0 +1,65 @@
+namespace blood_meridian.chatgpt
+
+// Ported from upstream/src/__tests__/chatgpt-health.test.ts, the
+// fetch-diagnostic cases of chatgpt-gateway.test.ts, codex-pool.test.ts and
+// codex-usage.test.ts (the parse halves).
+
+test "chatgpt-health.test.ts: verdicts" {
+    assert chatgpt_verdict(ChatGptSeatCounts { mode: .Owned, serving: false, accounts: 1, eligible: 1, ready: 1 }).error == .Some("This Meridian does not hold refresh authority for its ChatGPT accounts.")
+    assert chatgpt_verdict(ChatGptSeatCounts { mode: .Owned, serving: true, accounts: 0, eligible: 0, ready: 0 }).status == .Unhealthy
+    assert chatgpt_verdict(ChatGptSeatCounts { mode: .Owned, serving: true, accounts: 2, eligible: 2, ready: 1 }) == BackendVerdict { status: .Healthy }
+    let d = chatgpt_verdict(ChatGptSeatCounts { mode: .FollowExternal, serving: true, accounts: 3, eligible: 1, ready: 0, unavailable: [("quota_exhausted", 1), ("requires_reauth", 1)], next_seat_free_at: .Some("2026-01-01T00:00:00.000Z") })
+    assert d == BackendVerdict { status: .Degraded, error: .Some("No ChatGPT account can take a turn right now: 1 rate-limited, 1 out of quota, 1 needing sign-in. The next one frees at 2026-01-01T00:00:00.000Z.") }
+    let u = chatgpt_verdict(ChatGptSeatCounts { mode: .Owned, serving: true, accounts: 1, eligible: 0, ready: 0, unavailable: [("requires_reauth", 1)] })
+    assert u == BackendVerdict { status: .Unhealthy, error: .Some("No ChatGPT account can serve: 1 needing sign-in.") }
+}
+
+test "chatgpt-health.test.ts: combining backends" {
+    let h = BackendVerdict { status: .Healthy }
+    let down = BackendVerdict { status: .Unhealthy, error: .Some("x") }
+    assert combine_backend_verdicts(.Some(h.clone()), .None) == .Some(h.clone())
+    assert combine_backend_verdicts(.Some(h.clone()), .Some(down.clone())) == .Some(BackendVerdict { status: .Degraded, error: .Some("ChatGPT: x") })
+    assert combine_backend_verdicts(.Some(down.clone()), .Some(down.clone())) == .Some(BackendVerdict { status: .Unhealthy, error: .Some("Claude: x ChatGPT: x") })
+}
+
+test "chatgpt-gateway.test.ts: fetch diagnostics carry only allowlisted names and codes" {
+    assert chatgpt_fetch_diagnostic(FetchErrorFacts { name: .Some("TypeError"), cause_code: .Some("ECONNREFUSED") }) == ChatGptDispatchDiagnostic { error_name: .Some("TypeError"), error_code: .Some("ECONNREFUSED") }
+    assert chatgpt_fetch_diagnostic(FetchErrorFacts { name: .Some("SecretError"), code: .Some("ETOKEN") }) == ChatGptDispatchDiagnostic { error_name: .None, error_code: .None }
+    assert chatgpt_fetch_diagnostic(FetchErrorFacts { is_error: false, name: .Some("Error") }) == ChatGptDispatchDiagnostic { error_name: .None, error_code: .None }
+}
+
+test "codex-pool.test.ts: reads version 3, drops identityless entries, keeps enabled unless false" {
+    let r = parse_codex_pool("/p", .Text("{\"version\":3,\"accounts\":[{\"accountId\":\"ws\",\"accountUserId\":\"u__ws\",\"accessToken\":\"t\",\"expiresAt\":5,\"enabled\":0},{\"planType\":\"pro\"},{\"email\":\"a@example.invalid\",\"enabled\":false}]}"))
+    let .Ok(p) = r else { assert false; return }
+    assert p.accounts.len() == 2
+    assert p.accounts[0].enabled
+    assert !p.accounts[1].enabled
+    assert parse_codex_pool("/p", .Missing) == .Err(.NotConfigured)
+    assert parse_codex_pool("/p", .Text("x")) == .Err(.PoolUnreadable)
+    assert parse_codex_pool("/p", .Text("{\"version\":2,\"accounts\":[]}")) == .Err(.InvalidPool)
+    assert codex_account_identity(.Some("a@example.invalid"), .Some("abcdef123456")) == "a@example.invalid, id:123456"
+    assert codex_account_identity(.None, .Some("abc")) == "id:abc"
+    assert codex_account_identity(.None, .None) == "unknown account"
+}
+
+test "codex-usage.test.ts: windows, credits, identity and reset credits" {
+    let body = blood_meridian.openai.parse("{\"account_id\":\"ws\",\"user_id\":\"u\",\"plan_type\":\"pro\",\"rate_limit\":{\"primary_window\":{\"used_percent\":50,\"limit_window_seconds\":604800,\"reset_at\":1800000000},\"secondary_window\":null},\"credits\":{\"has_credits\":true,\"balance\":\" 12.5 \"}}") catch { _ => .Null }
+    let claims = CodexTokenClaims { account_id: .Some("ws"), account_user_id: .None, user_id: .Some("u"), plan_type: .None, expires_at: .None, issued_at: .None }
+    let .Ok(u) = read_usage_body(CodexCredentials { account_id: .Some("ws"), email: .Some("e@example.invalid") }, claims, .Some(body), 7.0) else { assert false; return }
+    assert u.windows == [CodexUsageWindow { window_type: "7d", utilization: .Some(0.5), resets_at: .Some(1800000000000.0), limit_window_seconds: .Some(604800.0) }]
+    assert u.credits == .Some(CodexCredits { has_credits: true, unlimited: false, overage_limit_reached: false, balance: .Some(12.5) })
+    assert u.email == .Some("e@example.invalid")
+    let other = blood_meridian.openai.parse("{\"account_id\":\"other\"}") catch { _ => .Null }
+    assert if read_usage_body(CodexCredentials { account_id: .Some("ws") }, claims, .Some(other), 7.0) is .Err(.IdentityMismatch) { true } else { false }
+    assert classify_usage_status(403) == .Unauthorized
+    let detail = blood_meridian.openai.parse("{\"credits\":[{\"status\":\"available\",\"expires_at\":\"2026-02-01T00:00:00Z\"},{\"status\":\"used\"},{\"status\":\"available\"},{\"status\":\"available\",\"expires_at\":\"2026-01-01T00:00:00Z\"}]}") catch { _ => .Null }
+    let rc = reset_credits(.None, .None, .Some(detail))
+    assert rc.listed_count == .Some(3.0)
+    assert rc.credits == .Some([CodexResetCredit { expires_at: .Some(1767225600000.0) }, CodexResetCredit { expires_at: .Some(1769904000000.0) }, CodexResetCredit { expires_at: .None }])
+    assert codex_user_agent("darwin", " 25.2.0\u{e9} ", "arm64") == "codex_cli_rs/0.155.0 (Mac OS 25.2.0; arm64) unknown"
+}
+
+test "codex-usage.test.ts: workspace names" {
+    let body = blood_meridian.openai.parse("{\"accounts\":[{\"id\":\"a\",\"name\":\"  Team\\u200b \\n Alpha \"},{\"id\":\"b\",\"name\":\"x\",\"structure\":\"personal\"},{\"id\":\"c\",\"name\":\"\\u0000\"}]}") catch { _ => .Null }
+    assert workspace_names(.Some(body)) == .Some([("a", "Team Alpha")])
+}

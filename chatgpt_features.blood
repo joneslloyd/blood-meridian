@@ -1,0 +1,466 @@
+namespace blood_meridian.chatgpt
+
+// Operator settings for the ChatGPT gateway, stored under `chatgpt` in
+// settings.json (upstream/src/proxy/chatgpt/features.ts). Reading and
+// validating are pure; `update_chatgpt_settings` returns the new `chatgpt`
+// value and the I/O half writes it with `setSetting`.
+
+/// `CHATGPT_RENEWAL_HOURS_MIN` (features.ts:47).
+pub const CHATGPT_RENEWAL_HOURS_MIN: f64 = 6.0
+/// `CHATGPT_RENEWAL_HOURS_MAX` (features.ts:48).
+pub const CHATGPT_RENEWAL_HOURS_MAX: f64 = 240.0
+
+/// `ChatGptCreditsPolicy` (features.ts:126).
+@derive(Copy, Eq, Show)
+pub enum ChatGptCreditsPolicy {
+    Never
+    Reserve
+    Immediately
+}
+
+/// The wire spelling of a credits policy.
+pub fn ChatGptCreditsPolicy.as_str(p: ChatGptCreditsPolicy) -> str {
+    match p {
+        .Never => "never",
+        .Reserve => "reserve",
+        .Immediately => "immediately",
+    }
+}
+
+/// `isChatGptCreditsPolicy` (features.ts:131) as a parse.
+pub fn ChatGptCreditsPolicy.parse(s: str) -> Option<ChatGptCreditsPolicy> {
+    if s == "never" { return .Some(.Never) }
+    if s == "reserve" { return .Some(.Reserve) }
+    if s == "immediately" { return .Some(.Immediately) }
+    .None
+}
+
+/// `ChatGptFreeSeatOrder` (features.ts:104).
+@derive(Copy, Eq, Show)
+pub enum ChatGptFreeSeatOrder {
+    BeforeCredits
+    AfterCredits
+}
+
+/// The wire spelling of a free-seat order.
+pub fn ChatGptFreeSeatOrder.as_str(o: ChatGptFreeSeatOrder) -> str {
+    match o {
+        .BeforeCredits => "before-credits",
+        .AfterCredits => "after-credits",
+    }
+}
+
+/// `isChatGptFreeSeatOrder` (features.ts:107) as a parse.
+pub fn ChatGptFreeSeatOrder.parse(s: str) -> Option<ChatGptFreeSeatOrder> {
+    if s == "before-credits" { return .Some(.BeforeCredits) }
+    if s == "after-credits" { return .Some(.AfterCredits) }
+    .None
+}
+
+/// `ChatGptFeatures` (features.ts:20). `reasoning_summary` is `.None` for
+/// `client`. The per-seat maps keep `Object.entries` order.
+pub struct ChatGptFeatures {
+    pub thinking_passthrough: bool = true
+    pub reasoning_summary: Option<ReasoningSummaryLevel> = .None
+    pub max_budget_usd: f64 = 0.0
+    pub fallback_model: str = ""
+    pub credits_policy: ChatGptCreditsPolicy = .Never
+    pub seat_credits_policy: Vec<(str, ChatGptCreditsPolicy)> = []
+    pub free_seat_order: ChatGptFreeSeatOrder = .BeforeCredits
+    pub seat_renewal_hours: Vec<(str, f64)> = []
+}
+
+/// `CHATGPT_FEATURE_DEFAULTS` (features.ts:142).
+pub fn chatgpt_feature_defaults() -> ChatGptFeatures {
+    ChatGptFeatures {}
+}
+
+/// `reasoningSummary` as stored: `client` or a level.
+pub fn reasoning_summary_name(l: Option<ReasoningSummaryLevel>) -> str {
+    if l is .Some(x) { x.as_str() } else { "client" }
+}
+
+priv fn is_renewal_hours(v: Option<view std.json.Value>) -> Option<f64> {
+    let .Some(h) = finite_number(v) else { return .None }
+    if h >= CHATGPT_RENEWAL_HOURS_MIN && h <= CHATGPT_RENEWAL_HOURS_MAX { .Some(h) } else { .None }
+}
+
+/// `chatGptRenewalIntervals(features)` (features.ts:55): each seat's interval
+/// in milliseconds.
+pub fn chatgpt_renewal_intervals(f: ChatGptFeatures) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    for e in f.seat_renewal_hours { out.push((e.0.clone(), e.1 * 3_600_000.0)) }
+    out
+}
+
+/// `CHATGPT_REASONING_SUMMARIES` (features.ts:70).
+pub fn chatgpt_reasoning_summaries() -> Vec<str> {
+    ["client", "auto", "concise", "detailed"]
+}
+
+/// `isChatGptReasoningSummary` (features.ts:72), `.Some(.None)` for `client`.
+priv fn parse_reasoning_summary(v: Option<view std.json.Value>) -> Option<Option<ReasoningSummaryLevel>> {
+    let .Some(s) = blood_meridian.openai.str_of(v) else { return .None }
+    let o = s.to_owned()
+    if o == "client" { return .Some(.None) }
+    if ReasoningSummaryLevel.parse(o) is .Some(l) { return .Some(.Some(l)) }
+    .None
+}
+
+/// `forcedReasoningSummary(features)` (features.ts:77).
+pub fn forced_reasoning_summary(f: ChatGptFeatures) -> Option<ReasoningSummaryLevel> {
+    f.reasoning_summary
+}
+
+/// `effectiveCreditsPolicy(features, seat)` (features.ts:137): the policy and
+/// whether it is the seat's own (`true`) or the instance's.
+pub fn effective_credits_policy(f: ChatGptFeatures, seat: str) -> (ChatGptCreditsPolicy, bool) {
+    for e in f.seat_credits_policy {
+        if e.0 == seat { return (e.1, true) }
+    }
+    (f.credits_policy, false)
+}
+
+/// The `chatgpt` setting as an object, when it is one. Upstream reads
+/// properties of any value; only an object has the ones it reads.
+priv fn saved_object(saved: blood_meridian.config.JsValue) -> Option<std.json.Value> {
+    if saved is .Json(v) {
+        if v is .Object { .. } { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// `savedRenewalHours` (features.ts:178).
+priv fn saved_renewal_hours(v: Option<view std.json.Value>) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    for e in js_entries(v) {
+        let x: Option<view std.json.Value> = .Some(e.1)
+        if is_renewal_hours(x) is .Some(h) { out.push((e.0.clone(), h)) }
+    }
+    out
+}
+
+/// `savedSeatPolicies` (features.ts:183).
+priv fn saved_seat_policies(v: Option<view std.json.Value>) -> Vec<(str, ChatGptCreditsPolicy)> {
+    let out: Vec<(str, ChatGptCreditsPolicy)> = []
+    for e in js_entries(v) {
+        if e.1 is .Str(s) {
+            if ChatGptCreditsPolicy.parse(s) is .Some(p) { out.push((e.0.clone(), p)) }
+        }
+    }
+    out
+}
+
+/// `getChatGptFeatures()` (features.ts:159) over `getSetting("chatgpt")`.
+pub fn chatgpt_features(saved: blood_meridian.config.JsValue) -> ChatGptFeatures {
+    let obj = saved_object(saved)
+    let f = ChatGptFeatures {}
+    let .Some(o) = obj else { return f }
+    if at(o, "thinkingPassthrough") is .Some(.Bool(b)) { f.thinking_passthrough = b }
+    if parse_reasoning_summary(at(o, "reasoningSummary")) is .Some(l) { f.reasoning_summary = l }
+    if finite_number(at(o, "maxBudgetUsd")) is .Some(x) {
+        if x > 0.0 { f.max_budget_usd = x }
+    }
+    if string_of(at(o, "fallbackModel")) is .Some(m) {
+        if provider_for_model(.Some(m.clone())) == .ChatGpt { f.fallback_model = m }
+    }
+    if at(o, "creditsPolicy") is .Some(.Str(s)) {
+        if ChatGptCreditsPolicy.parse(s) is .Some(p) { f.credits_policy = p }
+    }
+    f.seat_credits_policy = saved_seat_policies(at(o, "seatCreditsPolicy"))
+    if at(o, "freeSeatOrder") is .Some(.Str(s)) {
+        if ChatGptFreeSeatOrder.parse(s) is .Some(p) { f.free_seat_order = p }
+    }
+    f.seat_renewal_hours = saved_renewal_hours(at(o, "seatRenewalHours"))
+    f
+}
+
+/// `ChatGptFeatureUpdate` (features.ts:199): only the keys the body named,
+/// in its own order, each with its validated JSON value. `seatCreditsPolicy`
+/// maps seat ids to a policy or `inherit`; `seatRenewalHours` maps seat ids
+/// to hours or `null`.
+pub struct ChatGptFeatureUpdate {
+    pub fields: Vec<(str, std.json.Value)> = []
+}
+
+/// The update as `JSON.stringify` writes it.
+pub fn ChatGptFeatureUpdate.to_json(u: ChatGptFeatureUpdate) -> std.json.Value {
+    let o = blood_meridian.openai.Obj.new()
+    for f in u.fields { o.set(f.0, f.1.clone()) }
+    o.finish()
+}
+
+/// The `Error` `validateChatGptFeatureUpdate` throws, with its message.
+@derive(Eq, Show)
+pub struct FeatureUpdateError {
+    pub message: str
+}
+
+priv fn bad(m: str) -> FeatureUpdateError {
+    FeatureUpdateError { message: m.clone() }
+}
+
+priv fn set_pair<T: std.Clone>(mut v: Vec<(str, T)>, k: str, move x: T) {
+    for i in 0..v.len() {
+        if v[i].0 == k {
+            v[i] = (k.clone(), x)
+            return
+        }
+    }
+    v.push((k.clone(), x))
+}
+
+/// `validateChatGptFeatureUpdate(raw, fallbackChoices, resolveSeat)`
+/// (features.ts:213). `resolve` maps a profile id, former id or seat id to its
+/// seat id; an id it does not name is not a ChatGPT seat.
+pub fn validate_chatgpt_feature_update(raw: Option<view std.json.Value>, fallback_choices: [str], resolve: [(str, str)]) -> ChatGptFeatureUpdate fails { FeatureUpdateError } {
+    if !is_record(raw) { fail bad("body must be a JSON object") }
+    let result = ChatGptFeatureUpdate {}
+    for e in js_entries(raw) {
+        let key = e.0.clone()
+        let value: Option<view std.json.Value> = .Some(e.1)
+        if key == "thinkingPassthrough" {
+            if !(e.1 is .Bool(_)) { fail bad("thinkingPassthrough must be a boolean") }
+            set_pair(mut result.fields, key, e.1.clone())
+        } else if key == "reasoningSummary" {
+            if parse_reasoning_summary(value).is_none() {
+                fail bad("reasoningSummary must be one of: client, auto, concise, detailed")
+            }
+            set_pair(mut result.fields, key, e.1.clone())
+        } else if key == "maxBudgetUsd" {
+            let ok = if finite_number(value) is .Some(x) { !(x < 0.0) } else { false }
+            if !ok { fail bad("maxBudgetUsd must be a number >= 0") }
+            set_pair(mut result.fields, key, e.1.clone())
+        } else if key == "fallbackModel" {
+            let ok = if e.1 is .Str(s) { s == "" || str_in(fallback_choices, s) } else { false }
+            if !ok {
+                fail bad("fallbackModel must be \"\" or one of: ${std.text.join(fallback_choices.to_vec(), ", ")}")
+            }
+            set_pair(mut result.fields, key, e.1.clone())
+        } else if key == "creditsPolicy" {
+            let ok = if e.1 is .Str(s) { ChatGptCreditsPolicy.parse(s).is_some() } else { false }
+            if !ok { fail bad("creditsPolicy must be one of: never, reserve, immediately") }
+            set_pair(mut result.fields, key, e.1.clone())
+        } else if key == "seatCreditsPolicy" {
+            if !is_record(value) { fail bad("seatCreditsPolicy must be an object of profile id -> policy") }
+            let seats = blood_meridian.openai.Obj.new()
+            for s in js_entries(value) {
+                let .Some(seat) = resolve_seat(resolve, s.0) else {
+                    fail bad("seatCreditsPolicy: unknown ChatGPT profile \"${s.0}\"")
+                }
+                let ok = if s.1 is .Str(t) { t == "inherit" || ChatGptCreditsPolicy.parse(t).is_some() } else { false }
+                if !ok {
+                    fail bad("seatCreditsPolicy.${s.0} must be one of: inherit, never, reserve, immediately")
+                }
+                seats.set(seat, s.1.clone())
+            }
+            set_pair(mut result.fields, key, seats.finish())
+        } else if key == "seatRenewalHours" {
+            if !is_record(value) { fail bad("seatRenewalHours must be an object of profile id -> hours") }
+            let seats = blood_meridian.openai.Obj.new()
+            for s in js_entries(value) {
+                let .Some(seat) = resolve_seat(resolve, s.0) else {
+                    fail bad("seatRenewalHours: unknown ChatGPT profile \"${s.0}\"")
+                }
+                let hv: Option<view std.json.Value> = .Some(s.1)
+                let hours: Option<f64> = is_renewal_hours(hv)
+                if !(s.1 is .Null) && hours.is_none() {
+                    fail bad("seatRenewalHours.${s.0} must be a number of hours from 6 to 240, or null")
+                }
+                seats.set(seat, s.1.clone())
+            }
+            set_pair(mut result.fields, key, seats.finish())
+        } else if key == "freeSeatOrder" {
+            let ok = if e.1 is .Str(s) { ChatGptFreeSeatOrder.parse(s).is_some() } else { false }
+            if !ok { fail bad("freeSeatOrder must be one of: before-credits, after-credits") }
+            set_pair(mut result.fields, key, e.1.clone())
+        } else {
+            fail bad("Unknown ChatGPT setting: $key")
+        }
+    }
+    result
+}
+
+priv fn resolve_seat(resolve: [(str, str)], id: str) -> Option<str> {
+    for r in resolve {
+        if r.0 == id {
+            return if r.1.len() > 0 { .Some(r.1.clone()) } else { .None }
+        }
+    }
+    .None
+}
+
+/// `updateChatGptFeatures(patch)` (features.ts:312): the new value of the
+/// `chatgpt` setting, built from the saved one. The I/O half writes it and
+/// reads the features back with `chatgpt_features`.
+pub fn update_chatgpt_settings(saved: blood_meridian.config.JsValue, patch: ChatGptFeatureUpdate) -> std.json.Value {
+    let obj = saved_object(saved)
+    let so: Option<view std.json.Value> = if obj is .Some(o) { .Some(o) } else { .None }
+    let next = blood_meridian.openai.Obj.spread(so)
+    let renewal_patch: Option<std.json.Value> = .None
+    let seat_patch: Option<std.json.Value> = .None
+    for f in patch.fields {
+        if f.0 == "seatRenewalHours" {
+            renewal_patch = .Some(f.1.clone())
+        } else if f.0 == "seatCreditsPolicy" {
+            seat_patch = .Some(f.1.clone())
+        } else {
+            next.set(f.0, f.1.clone())
+        }
+    }
+    if renewal_patch is .Some(rp) {
+        let seats = blood_meridian.openai.Obj.new()
+        for e in saved_renewal_hours(blood_meridian.openai.get_opt(so, "seatRenewalHours")) {
+            seats.set(e.0, blood_meridian.openai.num(e.1))
+        }
+        for e in js_entries(.Some(rp)) {
+            if e.1 is .Null { seats.set_opt(e.0, .None) } else { seats.set(e.0, e.1.clone()) }
+        }
+        next.set("seatRenewalHours", seats.finish())
+    }
+    if seat_patch is .Some(sp) {
+        let seats = blood_meridian.openai.Obj.new()
+        for e in saved_seat_policies(blood_meridian.openai.get_opt(so, "seatCreditsPolicy")) {
+            seats.set(e.0, .Str(e.1.as_str()))
+        }
+        for e in js_entries(.Some(sp)) {
+            if e.1 is .Str(t) && t == "inherit" { seats.set_opt(e.0, .None) } else { seats.set(e.0, e.1.clone()) }
+        }
+        next.set("seatCreditsPolicy", seats.finish())
+    }
+    next.finish()
+}
+
+/// `getChatGptFeatures()`'s result as `JSON.stringify` writes it.
+pub fn chatgpt_features_json(f: ChatGptFeatures) -> std.json.Value {
+    let o = blood_meridian.openai.Obj.new()
+    o.set("thinkingPassthrough", .Bool(f.thinking_passthrough))
+    o.set("reasoningSummary", .Str(reasoning_summary_name(f.reasoning_summary)))
+    o.set("maxBudgetUsd", blood_meridian.openai.num(f.max_budget_usd))
+    o.set("fallbackModel", .Str(f.fallback_model.clone()))
+    o.set("creditsPolicy", .Str(f.credits_policy.as_str()))
+    let seats = blood_meridian.openai.Obj.new()
+    for e in f.seat_credits_policy { seats.set(e.0, .Str(e.1.as_str())) }
+    o.set("seatCreditsPolicy", seats.finish())
+    o.set("freeSeatOrder", .Str(f.free_seat_order.as_str()))
+    let hours = blood_meridian.openai.Obj.new()
+    for e in f.seat_renewal_hours { hours.set(e.0, blood_meridian.openai.num(e.1)) }
+    o.set("seatRenewalHours", hours.finish())
+    o.finish()
+}
+
+/// `chatGptRenewalIntervals(features)` as `JSON.stringify` writes it.
+pub fn chatgpt_renewal_intervals_json(f: ChatGptFeatures) -> std.json.Value {
+    let o = blood_meridian.openai.Obj.new()
+    for e in chatgpt_renewal_intervals(f) { o.set(e.0, blood_meridian.openai.num(e.1)) }
+    o.finish()
+}
+
+/// One row of `chatGptFeatureCapabilities` (features.ts:276).
+@derive(Eq, Show)
+pub struct FeatureCapability {
+    pub name: str
+    pub status: str
+    pub detail: str
+}
+
+/// `chatGptFeatureCapabilities(features)` (features.ts:276).
+pub fn chatgpt_feature_capabilities(f: ChatGptFeatures) -> Vec<FeatureCapability> {
+    let summary = reasoning_summary_name(f.reasoning_summary)
+    let overrides = f.seat_credits_policy.len()
+    let credits = f.credits_policy.as_str()
+    if overrides > 0 { credits.push(" (+$overrides seat overrides)") }
+    [
+        FeatureCapability {
+            name: "Thinking",
+            status: if f.thinking_passthrough { "summaries" } else { "hidden" },
+            detail: if f.thinking_passthrough {
+                "ChatGPT exposes only short reasoning summaries and encrypted reasoning; both pass through untouched."
+            } else {
+                "Reasoning summaries are removed from responses. Encrypted reasoning still passes through for the next turn."
+            },
+        },
+        FeatureCapability {
+            name: "Reasoning Summary",
+            status: summary.clone(),
+            detail: if f.reasoning_summary.is_none() {
+                "Each request asks for the reasoning summary level its client chose, or none."
+            } else {
+                "Every request asks for $summary reasoning summaries, whatever its client chose."
+            },
+        },
+        FeatureCapability {
+            name: "Max Budget",
+            status: if f.max_budget_usd > 0.0 { "$$${js_num(f.max_budget_usd)}" } else { "off" },
+            detail: "Per-request cost cap from OpenAI pricing: refused before sending, or stopped mid-stream, when the estimate is over it.",
+        },
+        FeatureCapability {
+            name: "Fallback Model",
+            status: if f.fallback_model.len() > 0 { f.fallback_model.clone() } else { "off" },
+            detail: "Retried once on this model when the requested one fails before any output was sent.",
+        },
+        FeatureCapability {
+            name: "Codex Credits",
+            status: credits,
+            detail: match f.credits_policy {
+                .Never => "A seat whose plan quota is spent is never served on its purchased Codex credits.",
+                .Reserve => "A seat whose plan quota is spent serves on its Codex credits only once no seat has plan quota left.",
+                .Immediately => "A seat serves on its Codex credits as soon as its own plan quota is spent, in normal routing order.",
+            },
+        },
+        FeatureCapability {
+            name: "Free Seats",
+            status: f.free_seat_order.as_str(),
+            detail: if f.free_seat_order == .BeforeCredits {
+                "A free-plan seat takes unpinned work after every paid seat with plan quota, and before any seat spends Codex credits."
+            } else {
+                "A free-plan seat takes unpinned work only once no seat can serve on its plan or on Codex credits."
+            },
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// config.ts and paths.ts
+
+/// Which credential source an instance runs (`resolveChatGptSource`,
+/// config.ts:21).
+@derive(Copy, Eq, Show)
+pub enum ChatGptSourceMode {
+    Off
+    FollowExternal
+    /// `allow_empty` is whether the store may hold no accounts: set when the
+    /// operator asked for `owned`, unset when it was inferred.
+    Owned { allow_empty: bool }
+}
+
+/// The error `resolveChatGptSource` throws for an unknown mode.
+@derive(Eq, Show)
+pub struct ChatGptSourceModeError {
+    pub message: str
+}
+
+/// `resolveChatGptSource(process.env.MERIDIAN_CHATGPT_CREDENTIALS)`'s decision
+/// (config.ts:21). With no value, the owned source decides from the store
+/// whether ChatGPT is on at all; that is `chatgpt_owned_enabled`.
+pub fn chatgpt_source_mode(value: Option<str>) -> ChatGptSourceMode fails { ChatGptSourceModeError } {
+    let mode = if value is .Some(v) { blood_meridian.openai.js_trim(v) } else { "" }
+    if mode == "off" { return .Off }
+    if mode == "follow-external" { return .FollowExternal }
+    if mode == "owned" { return .Owned { allow_empty: true } }
+    if mode == "" { return .Owned { allow_empty: false } }
+    fail ChatGptSourceModeError { message: "MERIDIAN_CHATGPT_CREDENTIALS must be follow-external, owned or off" }
+}
+
+/// `chatGptStorePath()` (paths.ts:21).
+pub fn chatgpt_store_path(env: blood_meridian.config.Env, paths: blood_meridian.config.Paths) -> str {
+    if env.raw("MERIDIAN_CHATGPT_STORE_PATH") is .Some(p) {
+        if p.len() > 0 { return p.clone() }
+    }
+    blood_meridian.config.node_join(paths.config_dir, "chatgpt-accounts.json")
+}
+
+/// `chatGptLockPath(storePath)` (paths.ts:27).
+pub fn chatgpt_lock_path(store_path: str) -> str {
+    "$store_path.lock"
+}

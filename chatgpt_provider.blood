@@ -1,0 +1,99 @@
+namespace blood_meridian.chatgpt
+
+// Which provider serves a model, and the provider-neutral upstream seam
+// (upstream/src/proxy/upstream/provider.ts and backend.ts). Pure: the answer is
+// needed before profile resolution, session lookup and transcript work.
+
+/// `ProviderId` (upstream/backend.ts:28).
+@derive(Copy, Eq, Show)
+pub enum ProviderId {
+    Claude
+    ChatGpt
+}
+
+/// The wire spelling of a provider id.
+pub fn ProviderId.as_str(p: ProviderId) -> str {
+    match p {
+        .Claude => "claude",
+        .ChatGpt => "chatgpt",
+    }
+}
+
+/// `UpstreamEndpoint` (upstream/backend.ts:42): the inbound API surface.
+@derive(Copy, Eq, Show)
+pub enum UpstreamEndpoint {
+    Messages
+    Responses
+    ImageGenerations
+    ImageEdits
+}
+
+/// The wire spelling of an endpoint.
+pub fn UpstreamEndpoint.as_str(e: UpstreamEndpoint) -> str {
+    match e {
+        .Messages => "messages",
+        .Responses => "responses",
+        .ImageGenerations => "image_generations",
+        .ImageEdits => "image_edits",
+    }
+}
+
+/// `isImageEndpoint` (upstream/backend.ts:46).
+pub fn is_image_endpoint(e: UpstreamEndpoint) -> bool {
+    e is .ImageGenerations | .ImageEdits
+}
+
+/// The message of `UnknownProviderError` (upstream/backend.ts:73).
+pub fn unknown_provider_message(provider: str) -> str {
+    "No upstream backend is registered for provider \"$provider\""
+}
+
+/// `CHATGPT_MODELS` (upstream/provider.ts:30): offered until the backend's
+/// own catalog has been read.
+pub fn chatgpt_models() -> Vec<str> {
+    [
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-daybreak-blue-latest",
+        "gpt-5.5",
+    ]
+}
+
+/// `isOpenAiModelId` (upstream/provider.ts:49): `/^(?:gpt-|chatgpt-|codex(?:-|$)|o\d+(?:-|$))/`
+/// against `model.trim().toLowerCase()`. No non-ASCII code point lowers into
+/// a letter the pattern names, so an ASCII lowering decides the same.
+pub fn is_openai_model_id(model: str) -> bool {
+    let m = blood_meridian.openai.ascii_lower(blood_meridian.openai.js_trim(model))
+    if m.starts_with("gpt-") || m.starts_with("chatgpt-") { return true }
+    if m.starts_with("codex") {
+        return m.len() == 5 || m.byte(5) == '-'
+    }
+    if m.len() >= 2 && m.byte(0) == 'o' && is_digit(m.byte(1)) {
+        let i: u64 = 1
+        while i < m.len() && is_digit(m.byte(i)) { i += 1 }
+        return i == m.len() || m.byte(i) == '-'
+    }
+    false
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// `providerForModel` (upstream/provider.ts:53): `.None` is any non-string.
+pub fn provider_for_model(model: Option<str>) -> ProviderId {
+    let .Some(m) = model else { return .Claude }
+    if is_openai_model_id(m) { .ChatGpt } else { .Claude }
+}
+
+/// `providerForModel` over an untyped JSON value (`body.model`).
+pub fn provider_for_value(model: Option<view std.json.Value>) -> ProviderId {
+    if blood_meridian.openai.str_of(model) is .Some(s) {
+        return if is_openai_model_id(s.to_owned()) { .ChatGpt } else { .Claude }
+    }
+    .Claude
+}

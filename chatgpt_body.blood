@@ -1,0 +1,103 @@
+namespace blood_meridian.chatgpt
+
+// The only changes Meridian makes to a ChatGPT-bound Responses body
+// (upstream/src/proxy/chatgpt/body.ts). Pure: the input is not changed.
+
+/// `ReasoningSummaryLevel` (body.ts:31).
+@derive(Copy, Eq, Show)
+pub enum ReasoningSummaryLevel {
+    Auto
+    Concise
+    Detailed
+}
+
+/// The wire spelling of a summary level.
+pub fn ReasoningSummaryLevel.as_str(l: ReasoningSummaryLevel) -> str {
+    match l {
+        .Auto => "auto",
+        .Concise => "concise",
+        .Detailed => "detailed",
+    }
+}
+
+/// The level a string names, `.None` for anything else.
+pub fn ReasoningSummaryLevel.parse(s: str) -> Option<ReasoningSummaryLevel> {
+    if s == "auto" { return .Some(.Auto) }
+    if s == "concise" { return .Some(.Concise) }
+    if s == "detailed" { return .Some(.Detailed) }
+    .None
+}
+
+/// `REASONING_SUMMARY_LEVELS` (body.ts:32).
+pub fn reasoning_summary_levels() -> Vec<str> {
+    ["auto", "concise", "detailed"]
+}
+
+/// `AdaptedBody` (body.ts:50).
+pub struct AdaptedBody {
+    pub body: std.json.Value
+    /// What the client asked for, before `stream=true` was forced.
+    pub client_wants_stream: bool
+    /// Each `BodyAdaptation`, in the order it was applied.
+    pub applied: Vec<str>
+}
+
+const ENCRYPTED_REASONING: str = "reasoning.encrypted_content"
+
+priv fn at(v: std.json.Value, key: str) -> Option<view std.json.Value> from { v } {
+    blood_meridian.openai.get(v, key)
+}
+
+/// `adaptResponsesBody(input, { reasoningSummary })` (body.ts:64).
+pub fn adapt_responses_body(input: std.json.Value, reasoning_summary: Option<ReasoningSummaryLevel>) -> AdaptedBody {
+    let ov: Option<view std.json.Value> = .Some(input)
+    let body = blood_meridian.openai.Obj.spread(ov)
+    let applied: Vec<str> = []
+    if !(at(input, "store") is .Some(.Bool(false))) {
+        body.set("store", .Bool(false))
+        applied.push("store=false")
+    }
+    if !(at(input, "stream") is .Some(.Bool(true))) {
+        body.set("stream", .Bool(true))
+        applied.push("stream=true")
+    }
+    let include: Vec<std.json.Value> = []
+    if at(input, "include") is .Some(.List { items }) {
+        for i in 0..items.len() { include.push(items[i].clone()) }
+    }
+    let has_encrypted = false
+    for x in include {
+        if x is .Str(s) && s == ENCRYPTED_REASONING { has_encrypted = true }
+    }
+    if !has_encrypted {
+        include.push(.Str(ENCRYPTED_REASONING))
+        body.set("include", blood_meridian.openai.list(move include))
+        applied.push("include+reasoning.encrypted_content")
+    }
+    for key in ["max_output_tokens", "temperature", "top_p"] {
+        if at(input, key).is_some() {
+            body.set_opt(key, .None)
+            applied.push("-$key")
+        }
+    }
+    if reasoning_summary is .Some(level) {
+        let r = at(input, "reasoning")
+        let reasoning = if r is .Some(.Object { .. }) {
+            blood_meridian.openai.Obj.spread(r)
+        } else {
+            blood_meridian.openai.Obj.new()
+        }
+        let summary = level.as_str()
+        let current = blood_meridian.openai.get_opt(r, "summary")
+        if !blood_meridian.openai.is_str(current, summary) {
+            reasoning.set("summary", .Str(summary.clone()))
+            body.set("reasoning", reasoning.finish())
+            applied.push("reasoning.summary=$summary")
+        }
+    }
+    AdaptedBody {
+        body: body.finish(),
+        client_wants_stream: at(input, "stream") is .Some(.Bool(true)),
+        applied,
+    }
+}

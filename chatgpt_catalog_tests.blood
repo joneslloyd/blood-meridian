@@ -1,0 +1,205 @@
+namespace blood_meridian.chatgpt
+
+// Ported from upstream/src/__tests__/chatgpt-catalog.test.ts and
+// chatgpt-client-version.test.ts. The fetches are the I/O half's; these drive
+// the same state transitions with each read's outcome given.
+
+const NOW: u64 = 1_800_000_000_000
+const HOUR: u64 = 3_600_000
+const DAY: u64 = 86_400_000
+
+priv fn catalog_body() -> std.json.Value {
+    blood_meridian.openai.parse("{\"models\":[{\"slug\":\"gpt-6-luna\",\"visibility\":\"list\",\"display_name\":\"GPT-6-Luna\",\"context_window\":272000,\"available_in_plans\":[\"pro\",\"team\"]},{\"slug\":\"gpt-daybreak-red-latest\",\"visibility\":\"hide\",\"display_name\":\"Daybreak Red\",\"available_in_plans\":[\"pro\"]},{\"slug\":\"gpt-team-only\",\"visibility\":\"list\",\"display_name\":\"Team Only\",\"available_in_plans\":[\"team\"]},{\"slug\":\"gpt-any-plan\",\"visibility\":\"list\"}]}") catch { _ => .Null }
+}
+
+priv fn parsed_catalog() -> Vec<CatalogModel> {
+    let b = catalog_body()
+    let o: Option<view std.json.Value> = .Some(b)
+    parse_codex_model_catalog(o) ?? []
+}
+
+priv fn slugs(ms: [CatalogModel]) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in ms { out.push(m.slug.clone()) }
+    out
+}
+
+priv fn parse_text(t: str) -> Option<Vec<CatalogModel>> {
+    let v = blood_meridian.openai.parse(t) catch { _ => .Null }
+    let o: Option<view std.json.Value> = .Some(v)
+    parse_codex_model_catalog(o)
+}
+
+test "chatgpt-catalog.test.ts: keeps listed entries in order with their metadata" {
+    let c = parsed_catalog()
+    assert c.len() == 3
+    assert c[0] == CatalogModel { slug: "gpt-6-luna", display_name: "GPT-6-Luna", context_window: .Some(272000.0), plans: .Some(["pro", "team"]) }
+    assert c[1] == CatalogModel { slug: "gpt-team-only", display_name: "Team Only", context_window: .None, plans: .Some(["team"]) }
+    assert c[2] == CatalogModel { slug: "gpt-any-plan", display_name: "gpt-any-plan", context_window: .None, plans: .None }
+}
+
+test "chatgpt-catalog.test.ts: answers null for a body that is not a catalog" {
+    for t in ["null", "\"x\"", "{}", "{\"models\":\"x\"}", "[]"] {
+        assert parse_text(t).is_none()
+    }
+    assert parse_codex_model_catalog(.None).is_none()
+}
+
+test "chatgpt-catalog.test.ts: skips malformed entries and duplicates" {
+    let r = parse_text("{\"models\":[null,1,{\"visibility\":\"list\"},{\"slug\":\"\",\"visibility\":\"list\"},{\"slug\":\"a\",\"visibility\":\"list\"},{\"slug\":\"a\",\"visibility\":\"list\"}]}") ?? []
+    assert slugs(r) == ["a"]
+}
+
+test "chatgpt-catalog.test.ts: offeredModels" {
+    let c = parsed_catalog()
+    assert slugs(offered_models(c, ["pro"])) == ["gpt-6-luna", "gpt-any-plan"]
+    assert slugs(offered_models(c, ["pro", "team"])) == ["gpt-6-luna", "gpt-team-only", "gpt-any-plan"]
+    assert slugs(offered_models(c, ["free"])) == ["gpt-any-plan"]
+    let none: Vec<str> = []
+    assert slugs(offered_models(c, none)) == ["gpt-6-luna", "gpt-team-only", "gpt-any-plan"]
+}
+
+priv fn seat(n: u64, plan: str, eligible: bool, expires: Option<f64>) -> CatalogSeat {
+    CatalogSeat { id: "user-${n}__ws-$n", plan_type: .Some(plan.clone()), eligible, expires_at: expires }
+}
+
+test "chatgpt-catalog.test.ts: offers the static list until the catalog has been read" {
+    let c = ChatGptModelCatalog.new(.None)
+    let none: Vec<str> = []
+    assert c.models(none) == chatgpt_models()
+    assert blood_meridian.openai.stringify(c.view_json(none)) == "{\"source\":\"static\",\"fetchedAt\":null,\"clientVersion\":null,\"models\":[\"gpt-6-astra\",\"gpt-6-sol\",\"gpt-6-luna\",\"gpt-5.6-sol\",\"gpt-5.6-terra\",\"gpt-5.6-luna\",\"gpt-daybreak-blue-latest\",\"gpt-5.5\"],\"plans\":{}}"
+}
+
+test "chatgpt-catalog.test.ts: reads with one seat's token and offers per the seats' plans" {
+    let h = (NOW + HOUR).to_f64()
+    let seats = [seat(0, "pro", true, .Some(h)), seat(1, "team", true, .Some(h))]
+    assert readable_seats(seats, NOW) == ["user-0__ws-0", "user-1__ws-1"]
+    let r = catalog_request(CodexRequestAccount { account_id: "ws-0", access_token: "at-user-0__ws-0" }, CATALOG_CLIENT_VERSION) catch { _ => CodexRequest { url: "", headers: FetchHeaders.new() } }
+    assert r.url == "https://chatgpt.com/backend-api/codex/models?client_version=0.155.0"
+    assert r.headers.get("authorization") == .Some("Bearer at-user-0__ws-0")
+    assert r.headers.get("chatgpt-account-id") == .Some("ws-0")
+    assert r.headers.get("originator") == .Some("codex_cli_rs")
+    let c = ChatGptModelCatalog.new(.None)
+    assert c.due(NOW, CATALOG_CLIENT_VERSION)
+    c.record(NOW, CATALOG_CLIENT_VERSION, .Some(parsed_catalog()), true)
+    let fresher: Vec<(str, Option<str>)> = []
+    let plans = seat_plans(seats, fresher)
+    assert c.models(plans) == ["gpt-6-luna", "gpt-team-only", "gpt-any-plan"]
+    assert blood_meridian.openai.stringify(c.view_json(plans)) == "{\"source\":\"catalog\",\"fetchedAt\":1800000000000,\"clientVersion\":\"0.155.0\",\"models\":[\"gpt-6-luna\",\"gpt-team-only\",\"gpt-any-plan\"],\"plans\":{\"pro\":[\"gpt-6-luna\",\"gpt-any-plan\"],\"team\":[\"gpt-6-luna\",\"gpt-team-only\",\"gpt-any-plan\"]}}"
+}
+
+test "chatgpt-catalog.test.ts: prefers the usage service's plan over the store's" {
+    let seats = [seat(0, "pro", true, .None)]
+    assert seat_plans(seats, [("user-0__ws-0", .Some("team"))]) == ["team"]
+    assert seat_plans(seats, [("user-0__ws-0", .None)]) == ["pro"]
+}
+
+test "chatgpt-catalog.test.ts: never asks a seat that is ineligible or near expiry" {
+    let seats = [
+        seat(0, "pro", false, .Some((NOW + HOUR).to_f64())),
+        seat(1, "pro", true, .Some((NOW + 5 * 60_000).to_f64())),
+        seat(2, "pro", true, .None),
+        seat(3, "pro", true, .Some((NOW + HOUR).to_f64())),
+    ]
+    assert readable_seats(seats, NOW) == ["user-3__ws-3"]
+}
+
+test "chatgpt-catalog.test.ts: no back-off when no seat could be asked; empty catalog is a failed read" {
+    let c = ChatGptModelCatalog.new(.None)
+    c.record(NOW, CATALOG_CLIENT_VERSION, .None, false)
+    assert c.due(NOW, CATALOG_CLIENT_VERSION)
+    let empty: Vec<CatalogModel> = []
+    c.record(NOW, CATALOG_CLIENT_VERSION, .Some(empty), true)
+    let none: Vec<str> = []
+    assert c.models(none) == chatgpt_models()
+    assert !c.due(NOW, CATALOG_CLIENT_VERSION)
+}
+
+test "chatgpt-catalog.test.ts: re-reads hourly, keeps the last catalog, waits before retrying" {
+    let c = ChatGptModelCatalog.new(.None)
+    c.record(NOW, CATALOG_CLIENT_VERSION, .Some(parsed_catalog()), true)
+    assert !c.due(NOW + HOUR - 1, CATALOG_CLIENT_VERSION)
+    assert c.due(NOW + HOUR, CATALOG_CLIENT_VERSION)
+    c.record(NOW + HOUR, CATALOG_CLIENT_VERSION, .None, true)
+    assert c.models(["pro"]) == ["gpt-6-luna", "gpt-any-plan"]
+    assert !c.due(NOW + HOUR + 60_000, CATALOG_CLIENT_VERSION)
+    assert c.due(NOW + HOUR + 5 * 60_000, CATALOG_CLIENT_VERSION)
+    c.record(NOW + HOUR + 5 * 60_000, CATALOG_CLIENT_VERSION, parse_text("{\"models\":[{\"slug\":\"gpt-7\",\"visibility\":\"list\"}]}"), true)
+    assert c.models(["pro"]) == ["gpt-7"]
+}
+
+test "chatgpt-catalog.test.ts: re-reads for a newer client version once found" {
+    let v = CodexClientVersion.new(CATALOG_CLIENT_VERSION)
+    let c = ChatGptModelCatalog.new(.None)
+    assert v.start_lookup(NOW)
+    let _ = v.apply(NOW, .Some(("0.159.1", .Npm)))
+    c.record(NOW, v.version, .Some(parsed_catalog()), true)
+    assert !c.should_start(NOW + 30 * 60_000, v.version, v.start_lookup(NOW + 30 * 60_000))
+    assert v.start_lookup(NOW + DAY)
+    let _ = v.apply(NOW + DAY, .Some(("0.160.0", .Npm)))
+    assert c.due(NOW + DAY, v.version)
+    c.record(NOW + DAY, v.version, .Some(parsed_catalog()), true)
+    assert !c.should_start(NOW + DAY + 30 * 60_000, v.version, v.start_lookup(NOW + DAY + 30 * 60_000))
+}
+
+priv fn pj(t: str) -> std.json.Value {
+    blood_meridian.openai.parse(t) catch { _ => .Null }
+}
+
+test "chatgpt-client-version.test.ts: parsers" {
+    let tags = pj("{\"latest\":\"0.159.1\",\"alpha\":\"0.161.0-alpha.2\"}")
+    assert parse_npm_dist_tags(.Some(tags)) == .Some("0.159.1")
+    let alpha = pj("{\"latest\":\"0.161.0-alpha.2\"}")
+    assert parse_npm_dist_tags(.Some(alpha)) == .None
+    for t in ["null", "\"x\"", "[]", "{}", "{\"latest\":159}"] {
+        let b = pj(t)
+        assert parse_npm_dist_tags(.Some(b)) == .None
+    }
+    let rel = pj("{\"tag_name\":\"rust-v0.159.1\",\"name\":\"0.159.1\",\"draft\":false,\"prerelease\":false}")
+    assert parse_github_release(.Some(rel)) == .Some("0.159.1")
+    let other = pj("{\"tag_name\":\"other\",\"name\":\"0.158.0\"}")
+    assert parse_github_release(.Some(other)) == .Some("0.158.0")
+    let pre = pj("{\"tag_name\":\"rust-v0.159.1\",\"prerelease\":true}")
+    assert parse_github_release(.Some(pre)) == .None
+    let draft = pj("{\"tag_name\":\"rust-v0.159.1\",\"draft\":true}")
+    assert parse_github_release(.Some(draft)) == .None
+    let msg = pj("{\"message\":\"API rate limit exceeded\"}")
+    assert parse_github_release(.Some(msg)) == .None
+    assert compare_release_versions("0.159.1", "0.155.0") == 1
+    assert compare_release_versions("0.99.0", "0.100.0") == -1
+    assert compare_release_versions("1.0.0", "1.0.0") == 0
+}
+
+test "chatgpt-client-version.test.ts: pinned until a lookup succeeds, never below it" {
+    let v = CodexClientVersion.new("0.155.0")
+    assert blood_meridian.openai.stringify(v.view_json()) == "{\"version\":\"0.155.0\",\"source\":\"pinned\",\"checkedAt\":null}"
+    assert v.start_lookup(NOW)
+    assert v.apply(NOW, .Some(("0.159.1", .Npm))) == .Some("[PROXY] Codex catalog client_version 0.155.0 -> 0.159.1 (latest release per npm: 0.159.1)")
+    assert blood_meridian.openai.stringify(v.view_json()) == "{\"version\":\"0.159.1\",\"source\":\"npm\",\"checkedAt\":1800000000000}"
+    let low = CodexClientVersion.new("0.155.0")
+    let _ = low.apply(NOW, .Some(("0.150.0", .Npm)))
+    assert blood_meridian.openai.stringify(low.view_json()) == "{\"version\":\"0.155.0\",\"source\":\"pinned\",\"checkedAt\":1800000000000}"
+    let none = CodexClientVersion.new("0.155.0")
+    assert none.apply(NOW, .None) == .Some("[PROXY] Codex version lookup failed; catalog reads keep client_version=0.155.0 (pinned)")
+    assert none.checked_at == .None
+}
+
+test "chatgpt-client-version.test.ts: retries hourly after a failure and re-checks daily" {
+    let v = CodexClientVersion.new("0.155.0")
+    assert v.start_lookup(NOW)
+    let _ = v.apply(NOW, .Some(("0.159.1", .Npm)))
+    assert !v.start_lookup(NOW + DAY - 1)
+    assert v.start_lookup(NOW + DAY)
+    let _ = v.apply(NOW + DAY, .None)
+    assert v.version == "0.159.1"
+    assert !v.start_lookup(NOW + DAY + HOUR - 1)
+    assert v.start_lookup(NOW + DAY + HOUR)
+    let _ = v.apply(NOW + DAY + HOUR, .Some(("0.160.0", .Npm)))
+    assert v.checked_at == .Some(NOW + DAY + HOUR)
+    let fixed = CodexClientVersion.fixed("1.0.0")
+    assert !fixed.start_lookup(NOW)
+}
+
+test "form encoding matches URLSearchParams" {
+    assert form_urlencode("a b&c=d/é*-._~") == "a+b%26c%3Dd%2F%C3%A9*-._%7E"
+}

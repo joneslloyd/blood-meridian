@@ -1,0 +1,311 @@
+namespace blood_meridian.chatgpt
+
+// The pure decisions of the ChatGPT backend's dispatcher
+// (upstream/src/proxy/backends/chatgpt.ts): response shaping, seat order and
+// tiers, benching, and the answer when no seat served. The fetch loop, the
+// sniff/tap wiring and the hooks are the I/O half's.
+
+/// `DEFAULT_COOLDOWN_MS` (chatgpt.ts:206).
+pub const DISPATCH_DEFAULT_COOLDOWN_MS: f64 = 600_000.0
+/// `REAUTH_COOLDOWN_MS` (chatgpt.ts:211).
+pub const DISPATCH_REAUTH_COOLDOWN_MS: f64 = 60_000.0
+/// `MODEL_REFUSAL_MS` (chatgpt.ts:218).
+pub const DISPATCH_MODEL_REFUSAL_MS: f64 = 21_600_000.0
+/// `MAX_CONVERSATIONS` (chatgpt.ts:219): the prompt-cache affinity store's size.
+pub const DISPATCH_MAX_CONVERSATIONS: u64 = 5_000
+
+/// `errorResponse(status, type, message)`'s body (chatgpt.ts:223); its
+/// content type is `application/json`.
+pub fn dispatch_error_body(error_type: str, message: str) -> str {
+    "{\"error\":{\"type\":${blood_meridian.openai.quote(error_type)},\"message\":${blood_meridian.openai.quote(message)},\"code\":null}}"
+}
+
+/// The 404 message for a ChatGPT model on a surface it does not serve
+/// (chatgpt.ts:347).
+pub fn surface_not_served_message(route: str) -> str {
+    "This model is served by ChatGPT, which Meridian reaches through the Responses and Images APIs only. $route is not available for it."
+}
+
+/// `FORWARDED_RESPONSE_HEADERS` (chatgpt.ts:221): the only response headers
+/// passed back, in this order.
+pub fn forwarded_response_headers(upstream: FetchHeaders) -> FetchHeaders {
+    let out = FetchHeaders.new()
+    for n in ["content-type", "cache-control", "retry-after"] {
+        if upstream.get(n) is .Some(v) { out.set(n, v) catch { _ => {} } }
+    }
+    out
+}
+
+/// `asEventStream(upstream)` (chatgpt.ts:238): whether a successful Responses
+/// body is relabelled `text/event-stream`: no media type, or `text/plain`.
+pub fn relabel_as_event_stream(ok: bool, has_body: bool, content_type: Option<str>) -> bool {
+    if !ok || !has_body { return false }
+    let .Some(ct) = content_type else { return true }
+    let semi = if find_byte(ct, ';') is .Some(i) { i } else { ct.len() }
+    let media = blood_meridian.config.js_lower(blood_meridian.openai.js_trim(ct[0..semi]))
+    media.len() == 0 || media == "text/plain"
+}
+
+priv fn find_byte(s: str, b: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == b { return .Some(i) }
+    }
+    .None
+}
+
+/// `refusalResponse(status, text)` (chatgpt.ts:270): the backend's
+/// `{"detail": "..."}` re-enveloped as an OpenAI error, else `.None` for the
+/// text returned verbatim with the forwarded headers.
+pub fn refusal_body(text: str) -> Option<str> {
+    let v = blood_meridian.openai.parse(text) catch { _ => return .None }
+    if !(v is .Object { .. }) { return .None }
+    if blood_meridian.openai.truthy(blood_meridian.openai.get(v, "error")) { return .None }
+    let .Some(.Str(d)) = blood_meridian.openai.get(v, "detail") else { return .None }
+    .Some(dispatch_error_body("invalid_request_error", d))
+}
+
+/// `inSavedOrder(seats, order)` (chatgpt.ts:252).
+pub fn in_saved_order(seats: [str], order: [str]) -> Vec<str> {
+    let ranked: Vec<(u64, u64, str)> = []
+    for i in 0..seats.len() {
+        let rank: u64 = std.u64.MAX
+        for j in 0..order.len() {
+            if order[j] == seats[i] { rank = j }
+        }
+        ranked.push((rank, i, seats[i].clone()))
+    }
+    ranked.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let out: Vec<str> = []
+    for r in ranked { out.push(r.2.clone()) }
+    out
+}
+
+/// `inOwnerOrder(seats, model)` (chatgpt.ts:308): distinct seats, the owner's
+/// active seat first, then store order rotated from it. `views` is the
+/// source's `seats(model)` as (id, active).
+pub fn in_owner_order(seats: [str], views: [(str, bool)]) -> Vec<str> {
+    let start: u64 = 0
+    for i in 0..views.len() {
+        if views[i].1 {
+            start = i
+            break
+        }
+    }
+    let rotated: Vec<str> = []
+    for i in start..views.len() { rotated.push(views[i].0.clone()) }
+    for i in 0..start { rotated.push(views[i].0.clone()) }
+    let distinct: Vec<str> = []
+    for s in seats {
+        if !str_in(distinct, s) { distinct.push(s.clone()) }
+    }
+    let ranked: Vec<(u64, u64, str)> = []
+    for i in 0..distinct.len() {
+        let rank: u64 = std.u64.MAX
+        for j in 0..rotated.len() {
+            if rotated[j] == distinct[i] { rank = j }
+        }
+        ranked.push((rank, i, distinct[i].clone()))
+    }
+    ranked.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let out: Vec<str> = []
+    for r in ranked { out.push(r.2.clone()) }
+    out
+}
+
+/// `readingSpent(seat)` (chatgpt.ts:299): the newer of the last response's
+/// headers (`observed`, with when) and the usage read (`read`, with when)
+/// says a plan window is spent and not reset.
+pub fn reading_spent(observed: Option<(ChatGptRateLimit, f64)>, read: Option<(Vec<CodexUsageWindow>, f64)>, now: f64) -> bool {
+    if observed is .Some(o) {
+        let newer = if read is .Some(r) { o.1 >= r.1 } else { true }
+        if newer { return (chatgpt_cooldown_until(.Some(o.0.clone()), o.1) ?? 0.0) > now }
+    }
+    let .Some(r) = read else { return false }
+    for w in r.0 {
+        if w.utilization is .Some(u) {
+            if u >= 1.0 && (if w.resets_at is .Some(t) { t > now } else { true }) { return true }
+        }
+    }
+    false
+}
+
+/// `creditsOf(seat)` (chatgpt.ts:292): the newer of what a response stated
+/// and what the usage read found.
+pub fn credits_of(seen: Option<(CodexCredits, f64)>, read: Option<(CodexCredits, f64)>) -> Option<CodexCredits> {
+    if seen is .Some(s) {
+        let newer = if read is .Some(r) { s.1 >= r.1 } else { true }
+        if newer { return .Some(s.0.clone()) }
+    }
+    if read is .Some(r) { .Some(r.0.clone()) } else { .None }
+}
+
+/// `bench(seat, kind, rateLimit)` (chatgpt.ts:318): until when a refusing seat
+/// sits out. A refused token sits out a minute; a spent one until its stated
+/// reset, or ten minutes.
+pub fn bench_until(kind: ChatGptFailureKind, rate_limit: Option<ChatGptRateLimit>, now: f64) -> f64 {
+    if kind == .RequiresReauth { return now + DISPATCH_REAUTH_COOLDOWN_MS }
+    chatgpt_cooldown_until(rate_limit, now) ?? now + DISPATCH_DEFAULT_COOLDOWN_MS
+}
+
+/// One routable seat as the tiering reads it (chatgpt.ts:437-450).
+pub struct TierSeat {
+    pub seat: str
+    /// The exhaustion tracker's mark, when benched: its reason.
+    pub benched: Option<str> = .None
+    /// The owner recorded its plan quota as spent (`reserveSeats`).
+    pub stamped_spent: bool = false
+    /// `reading_spent` for it.
+    pub reading_spent: bool = false
+    /// It refused a credits turn for this model and has not reset.
+    pub reserve_refused: bool = false
+    pub policy: ChatGptCreditsPolicy = .Never
+}
+
+/// The tiers: seats with plan quota, seats under `immediately`, seats under
+/// `reserve`, and whether any seat was held back for quota.
+pub struct Tiers {
+    pub plan: Vec<str> = []
+    pub immediate: Vec<str> = []
+    pub reserve: Vec<str> = []
+    pub quota_exhausted: bool = false
+}
+
+/// The plan / credits tiering of `routable` (chatgpt.ts:437).
+pub fn tier_seats(routable: [TierSeat]) -> Tiers {
+    let t = Tiers {}
+    for s in routable {
+        if s.benched is .Some(r) {
+            if r != "quota_spent" {
+                t.quota_exhausted = true
+                continue
+            }
+        }
+        if !s.stamped_spent && s.benched.is_none() && !s.reading_spent {
+            t.plan.push(s.seat.clone())
+            continue
+        }
+        t.quota_exhausted = true
+        if s.reserve_refused { continue }
+        if s.policy == .Immediately { t.immediate.push(s.seat.clone()) } else if s.policy == .Reserve { t.reserve.push(s.seat.clone()) }
+    }
+    t
+}
+
+/// How a pool route asks seats to be ordered (`ChatGptRoute` kind `pool`).
+pub struct PoolOrder {
+    pub pool: bool = true
+    pub preferred: Option<str> = .None
+    pub order: Option<Vec<str>> = .None
+    pub free: Vec<str> = []
+    pub free_after_credits: bool = false
+}
+
+/// The seats to try in order, and the free seats held until after the
+/// reserve tier (chatgpt.ts:463-489). `on_credits_now` is the immediate tier
+/// filtered by `credits_can_serve`; `cached` the seat holding this
+/// conversation's prompt-cache prefix.
+pub fn order_seats(routable: [str], plan: [str], on_credits_now: [str], route: PoolOrder, cached: Option<str>) -> (Vec<str>, Vec<str>) {
+    let eligible: Vec<str> = []
+    for s in routable {
+        if str_in(plan, s) || str_in(on_credits_now, s) { eligible.push(s.clone()) }
+    }
+    let live: Vec<str> = if route.pool && route.order.is_some() { in_saved_order(eligible, route.order ?? []) } else { eligible }
+    let free_seats: Vec<str> = if route.pool { route.free.clone() } else { [] }
+    let free_plan: Vec<str> = []
+    let rest: Vec<str> = []
+    for s in live {
+        if str_in(free_seats, s) && str_in(plan, s) { free_plan.push(s.clone()) }
+    }
+    for s in live {
+        if !str_in(free_plan, s) { rest.push(s.clone()) }
+    }
+    let late: Vec<str> = []
+    let tiers: Vec<Vec<str>> = []
+    if free_plan.len() == 0 {
+        tiers.push(live.clone())
+    } else if route.pool && route.free_after_credits {
+        tiers.push(rest.clone())
+        for s in free_plan { late.push(s.clone()) }
+    } else {
+        let paid: Vec<str> = []
+        let credits: Vec<str> = []
+        for s in rest {
+            if str_in(plan, s) { paid.push(s.clone()) } else { credits.push(s.clone()) }
+        }
+        tiers.push(paid)
+        tiers.push(free_plan.clone())
+        tiers.push(credits)
+    }
+    let lead: Vec<str> = []
+    for t in tiers {
+        if t.len() > 0 {
+            lead = t.clone()
+            break
+        }
+    }
+    let active: Option<str> = if route.pool { route.preferred.clone() } else { .None }
+    let first: Option<str> = .None
+    for c in [active, cached.clone()] {
+        if first.is_some() { continue }
+        if c is .Some(s) {
+            if str_in(lead, s) { first = .Some(s.clone()) }
+        }
+    }
+    let ordered: Vec<str> = []
+    for t in tiers {
+        for s in t { ordered.push(s.clone()) }
+    }
+    let .Some(f) = first else { return (ordered, late) }
+    let out: Vec<str> = [f.clone()]
+    for s in ordered {
+        if s != f { out.push(s.clone()) }
+    }
+    (out, late)
+}
+
+/// The answer when no seat served (chatgpt.ts:651): status, error type and
+/// the turn event's error label. `seat_count` is `source.seats().length`.
+pub fn unavailable_answer(reasons: ReasonSet, seat_count: u64) -> (u16, str, str) {
+    let auth = reasons.has(.Expired) || reasons.has(.RequiresReauth) || seat_count == 0
+    let all = true
+    for r in reasons.items {
+        if !(r == .QuotaExhausted || r == .CoolingDown) { all = false }
+    }
+    let quota_only = reasons.items.len() > 0 && all
+    if auth { return (401, "authentication_error", "chatgpt_auth_unavailable") }
+    if quota_only { return (429, "rate_limit_error", "chatgpt_quota_exhausted") }
+    (503, "overloaded_error", "chatgpt_unavailable")
+}
+
+/// The turn event's `error` once a served stream ends (chatgpt.ts:571).
+pub fn served_turn_error(s: TapSummary) -> Option<str> {
+    if s.interrupted is .Some(i) { return .Some(i.clone()) }
+    if s.outcome is .Some(o) {
+        if o.len() > 0 && o != "completed" { return .Some("response_$o") }
+    }
+    .None
+}
+
+/// The 502 bodies the dispatcher answers with (chatgpt.ts:500 and 579).
+pub const DISPATCH_UNREACHABLE_MESSAGE: str = "The ChatGPT upstream could not be reached."
+/// The stream ended without a terminal response for a non-streaming client.
+pub const DISPATCH_NO_FINAL_MESSAGE: str = "The ChatGPT stream ended without a final response."
+/// A body that is not a JSON object.
+pub const DISPATCH_BAD_BODY_MESSAGE: str = "Request body must be a JSON object"
+
+/// `x-meridian-source` as the turn records it: `.slice(0, 64) || undefined`.
+/// A cut through a surrogate pair keeps the pair whole here, where
+/// JavaScript would keep a lone high surrogate.
+pub fn request_source(header: Option<str>) -> Option<str> {
+    let .Some(h) = header else { return .None }
+    if h.len() == 0 { return .None }
+    let units: u64 = 0
+    let end: u64 = 0
+    for c in h.chars() {
+        let w: u64 = if c >= 0x10000 { 2 } else { 1 }
+        if units + w > 64 { break }
+        units += w
+        end += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    .Some(h[0..end].clone())
+}

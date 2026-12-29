@@ -61,7 +61,7 @@ These items wait for phase 2:
 | --- | --- | --- | --- |
 | L1a | Antigravity backend, pure logic: protocol, translation, history, replay, trimming, tokens. | C1, T2. | done |
 | L1 | Antigravity backend: the `agy` CLI process, probes, and wiring. | P8, L1a. | todo |
-| L2a | ChatGPT backend, pure logic: translation, catalogue, credentials, refresh decisions, seats and usage. | C1, T2. | running |
-| L2 | ChatGPT backend: HTTP, login, seat CLI, and wiring. | P8, L2a. | todo |
+| L2a | ChatGPT backend, pure logic: translation, catalogue, credentials, refresh decisions, seats and usage. | C1, T2. | done |
+| L2 | ChatGPT backend: the I/O half (HTTP, streaming reads, login, lease staging, store writes, seat CLI, migration), the unported logic (`parity.ts`, `profiles.ts`, `profileSurface.ts`, `external.ts`, `importPool.ts`, `seatOps.ts`, `recovery.ts`, `codex/service.ts`, provider cards), and wiring. | P8, L2a. | todo |
 | L3 | A sidecar process (Bun or Node) that hosts arbitrary JavaScript plugins with no native rewrite, started only when `plugins.json` lists one. | PL1. | running |
 | L4 | Scheduled upstream tracking: diff new Meridian releases, re-extract fixtures, list port work. | H1. | done |
