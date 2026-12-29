@@ -1,0 +1,298 @@
+namespace blood_meridian.transport
+
+// The Claude CLI child's environment, built the way Meridian and its pinned
+// Agent SDK (0.2.141) build it. Meridian composes the env with JavaScript
+// object spreads, so the order of the variables and the treatment of
+// `undefined` follow JavaScript object semantics: a key keeps the position it
+// was first given, assigning an existing key updates it in place, and a key
+// holding `undefined` still counts for `in` but is dropped when the process
+// gate writes the child's environment (`exec /usr/bin/env -i ...`).
+
+/// An environment as a JavaScript object of strings: insertion-ordered, and a
+/// key may hold `undefined` (`.None`).
+pub struct JsEnv {
+    pub names: Vec<str> = [],
+    pub values: Vec<Option<str>> = [],
+}
+
+/// An empty environment.
+pub fn JsEnv.new() -> JsEnv {
+    JsEnv {}
+}
+
+/// An environment of defined values, in the order given.
+pub fn JsEnv.from_pairs(pairs: Vec<(str, str)>) -> JsEnv {
+    let e = JsEnv {}
+    for p in pairs {
+        e.set(p.0, .Some(p.1.clone()))
+    }
+    e
+}
+
+/// The index of `name`, or `.None` when the object has no such key.
+pub fn JsEnv.position(e: JsEnv, name: str) -> Option<u64> {
+    for i in 0..e.names.len() {
+        if e.names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether `name in env`: true even when the key holds `undefined`.
+pub fn JsEnv.has(e: JsEnv, name: str) -> bool {
+    e.position(name).is_some()
+}
+
+/// `env[name]`: the value, or `.None` for a missing key or `undefined`.
+pub fn JsEnv.get(e: JsEnv, name: str) -> Option<str> {
+    let .Some(i) = e.position(name) else { return .None }
+    e.values[i].clone()
+}
+
+/// `env[name] = value`: updates in place, or appends a new key.
+pub fn JsEnv.set(mut e: JsEnv, name: str, move value: Option<str>) {
+    if e.position(name) is .Some(i) {
+        std.mem.replace(mut e.values[i], move value)
+        return
+    }
+    e.names.push(name.clone())
+    e.values.push(move value)
+}
+
+/// `env[name] = value` for a defined string.
+pub fn JsEnv.set_str(mut e: JsEnv, name: str, value: str) {
+    e.set(name, .Some(value.clone()))
+}
+
+/// `delete env[name]`.
+pub fn JsEnv.delete(mut e: JsEnv, name: str) {
+    let .Some(i) = e.position(name) else { return }
+    let _name = e.names.remove(i) ?? ""
+    let _value = e.values.remove(i) ?? .None
+}
+
+/// `{ ...env, ...other }` applied in place: each key of `other`, in order.
+pub fn JsEnv.spread(mut e: JsEnv, other: JsEnv) {
+    for i in 0..other.names.len() {
+        e.set(other.names[i], other.values[i].clone())
+    }
+}
+
+/// The defined variables as `NAME=value`, in order: what the child receives.
+pub fn JsEnv.entries(e: JsEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..e.names.len() {
+        if e.values[i] is .Some(v) {
+            out.push("${e.names[i]}=$v")
+        }
+    }
+    out
+}
+
+/// The defined variable names, in order.
+pub fn JsEnv.defined_names(e: JsEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..e.names.len() {
+        if e.values[i].is_some() {
+            out.push(e.names[i].clone())
+        }
+    }
+    out
+}
+
+/// Whether `env[name]` is truthy in JavaScript: defined and not empty.
+pub fn JsEnv.truthy(e: JsEnv, name: str) -> bool {
+    if e.get(name) is .Some(v) { !v.is_empty() } else { false }
+}
+
+/// The variables server.ts removes from `process.env` before anything else:
+/// the first three would loop the child back through the proxy or swap its
+/// auth, the others load Claude-Code-only features that clients cannot use.
+pub const STRIPPED_PARENT_ENV: [str; 5] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
+    "CLAUDE_CODE_USE_POWERSHELL_TOOL",
+]
+
+/// The Agent SDK version Meridian pins. The SDK writes it into the parent's
+/// `process.env` as `CLAUDE_AGENT_SDK_VERSION` on every `query()`, so every
+/// query after the first inherits it.
+pub const SDK_VERSION: str = "0.2.141"
+
+/// Meridian's `process.env` as a query sees it: the real environment, plus the
+/// `CLAUDE_AGENT_SDK_VERSION` the SDK leaks into it once `query()` has run in
+/// this process (`sdk_has_run`).
+pub fn parent_env(process_env: JsEnv, sdk_has_run: bool) -> JsEnv {
+    let e = JsEnv { names: process_env.names.clone(), values: process_env.values.clone() }
+    if sdk_has_run {
+        e.set_str("CLAUDE_AGENT_SDK_VERSION", SDK_VERSION)
+    }
+    e
+}
+
+/// server.ts's `cleanEnv`: `process.env` without `STRIPPED_PARENT_ENV`.
+pub fn clean_env(parent: JsEnv) -> JsEnv {
+    let e = JsEnv { names: parent.names.clone(), values: parent.values.clone() }
+    for name in STRIPPED_PARENT_ENV {
+        e.delete(name)
+    }
+    e
+}
+
+/// server.ts's `profileEnv`: `{ ...sdkModelDefaults, ...cleanEnv, ...profile.env }`.
+pub fn profile_env(model_defaults: JsEnv, clean: JsEnv, profile: JsEnv) -> JsEnv {
+    let e = JsEnv.new()
+    e.spread(model_defaults)
+    e.spread(clean)
+    e.spread(profile)
+    e
+}
+
+/// query.ts's `stripConfigDir`: drops `CLAUDE_CONFIG_DIR` unless an OAuth
+/// token pins the profile to its own config dir.
+pub fn strip_config_dir(env: JsEnv) -> JsEnv {
+    let e = JsEnv { names: env.names.clone(), values: env.values.clone() }
+    if !e.has("CLAUDE_CONFIG_DIR") || e.truthy("CLAUDE_CODE_OAUTH_TOKEN") {
+        return e
+    }
+    e.delete("CLAUDE_CONFIG_DIR")
+    e
+}
+
+/// The Agent SDK's boolean env parser (`R$`): trimmed, case-insensitive
+/// `1`, `true`, `yes` or `on`.
+pub fn sdk_env_flag(value: Option<str>) -> bool {
+    let .Some(v) = value else { return false }
+    let t = blood_meridian.adapters.js_lower(blood_meridian.adapters.js_trim(v))
+    t == "1" || t == "true" || t == "yes" || t == "on"
+}
+
+/// The last changes the Agent SDK makes to the env it was given before it
+/// spawns: `CLAUDE_CODE_ENTRYPOINT=sdk-ts` when unset or empty, no
+/// `NODE_OPTIONS`, and `DEBUG=1` only when `DEBUG_CLAUDE_AGENT_SDK` is on.
+pub fn sdk_finish_env(mut env: JsEnv) {
+    if !env.truthy("CLAUDE_CODE_ENTRYPOINT") {
+        env.set_str("CLAUDE_CODE_ENTRYPOINT", "sdk-ts")
+    }
+    env.delete("NODE_OPTIONS")
+    if sdk_env_flag(env.get("DEBUG_CLAUDE_AGENT_SDK")) {
+        env.set_str("DEBUG", "1")
+    } else {
+        env.delete("DEBUG")
+    }
+}
+
+/// The cloud-provider switches that send Claude Code somewhere other than
+/// Anthropic's own API.
+pub const CLOUD_PROVIDER_ENV: [str; 6] = [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_MANTLE",
+]
+
+/// query.ts's `targetsFirstPartyApi`: no cloud provider selected and no base
+/// URL other than `api.anthropic.com`.
+pub fn targets_first_party_api(env: JsEnv) -> bool {
+    for key in CLOUD_PROVIDER_ENV {
+        if env.get(key) is .Some(raw) {
+            let v = blood_meridian.adapters.js_lower(blood_meridian.adapters.js_trim(raw))
+            if !v.is_empty() && v != "0" && v != "false" && v != "no" && v != "off" {
+                return false
+            }
+        }
+    }
+    let .Some(base) = env.get("ANTHROPIC_BASE_URL") else { return true }
+    if base.is_empty() {
+        return true
+    }
+    url_host(base) is .Some(h) && h == "api.anthropic.com"
+}
+
+/// The WHATWG `URL.host` of `text` (host, plus a port that is not the
+/// scheme's default), or `.None` where `new URL(text)` throws. Covers the
+/// shapes a base URL takes; IDNA and percent-decoding of hosts are not done.
+pub fn url_host(text: str) -> Option<str> {
+    let t = blood_meridian.adapters.js_trim(text)
+    let .Some(colon) = blood_meridian.adapters.index_of(t, ":") else { return .None }
+    if colon == 0 {
+        return .None
+    }
+    for i in 0..colon {
+        let c = t.byte(i)
+        let alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let ok = alpha || (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))
+        if !ok {
+            return .None
+        }
+    }
+    let scheme = blood_meridian.adapters.js_lower(t[0..colon].clone())
+    let special = scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp"
+    let rest: str = t[colon + 1..].clone()
+    let auth_start: u64 = 0
+    if special {
+        // Special schemes skip any run of slashes and backslashes.
+        while auth_start < rest.len() && (rest.byte(auth_start) == '/' || rest.byte(auth_start) == '\\') {
+            auth_start += 1
+        }
+    } else if rest.starts_with("//") {
+        auth_start = 2
+    } else {
+        return .Some("")
+    }
+    let end = auth_start
+    while end < rest.len() {
+        let c = rest.byte(end)
+        if c == '/' || c == '?' || c == '#' || (special && c == '\\') {
+            break
+        }
+        end += 1
+    }
+    let authority: str = rest[auth_start..end].clone()
+    if blood_meridian.adapters.rfind(authority, "@") is .Some(at) {
+        authority = authority[at + 1..].clone()
+    }
+    let host: str = authority.clone()
+    let port: str = ""
+    if !authority.starts_with("[") {
+        if blood_meridian.adapters.rfind(authority, ":") is .Some(p) {
+            host = authority[0..p].clone()
+            port = authority[p + 1..].clone()
+        }
+    } else if blood_meridian.adapters.index_of(authority, "]:") is .Some(p) {
+        host = authority[0..p + 1].clone()
+        port = authority[p + 2..].clone()
+    }
+    if special && host.is_empty() {
+        return .None
+    }
+    for i in 0..port.len() {
+        let c = port.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+    }
+    if special {
+        host = blood_meridian.adapters.js_lower(host)
+    }
+    if port.is_empty() {
+        return .Some(host)
+    }
+    let n = std.num.parse_u64(port) ?? 70000
+    if n > 65535 {
+        return .None
+    }
+    let default_port: u64 = if scheme == "http" || scheme == "ws" { 80 } else if scheme == "https" || scheme == "wss" { 443 } else if scheme == "ftp" { 21 } else { 0 }
+    if n == default_port {
+        return .Some(host)
+    }
+    let out: str = host.clone()
+    out.push(":")
+    std.text.push_u64(mut out, n)
+    .Some(out)
+}

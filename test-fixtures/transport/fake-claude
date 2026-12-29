@@ -1,0 +1,158 @@
+#!/usr/bin/env bun
+// Fake Claude Code CLI for the transport tests. It never touches the network.
+//
+// It speaks the CLI side of the Agent SDK stream-json protocol and appends one
+// JSON record per event to the file named by FAKE_CLI_LOG: its argv, cwd and
+// full environment at start, then every stdin line, then how it ended.
+//
+// FAKE_CLI_MODE picks the behaviour after the first user message:
+//   turn      system/init, a stream_event, an assistant message, a result.
+//   hooks     as turn, but first asks the SDK side for hook_callback "hook_0"
+//             and an mcp_message tools/list on server "srv", and waits for both.
+//   slow      streams text deltas every 50 ms until it receives an interrupt,
+//             then answers it and ends the turn with an error result.
+//   crash     writes FAKE_CLI_STDERR to stderr and exits 3 without a result.
+//   longline  as turn, but the assistant text is 1 MiB, written in small
+//             chunks with CRLF line endings and a blank line before it.
+// FAKE_CLI_IGNORE_TERM=1 ignores SIGTERM, to exercise the SIGKILL escalation.
+import { appendFileSync } from "node:fs"
+
+const logPath = process.env.FAKE_CLI_LOG
+const mode = process.env.FAKE_CLI_MODE ?? "turn"
+const sessionId = "00000000-0000-4000-8000-000000000001"
+
+function log(record: Record<string, unknown>): void {
+  if (logPath) appendFileSync(logPath, JSON.stringify(record) + "\n")
+}
+
+const envNames = Object.keys(process.env)
+log({
+  kind: "spawn",
+  argv: process.argv.slice(2),
+  cwd: process.cwd(),
+  envOrder: envNames,
+  env: Object.fromEntries(envNames.map((k) => [k, process.env[k]])),
+})
+
+if (process.env.FAKE_CLI_IGNORE_TERM === "1") {
+  process.on("SIGTERM", () => log({ kind: "sigterm-ignored" }))
+  setInterval(() => {}, 1000)
+}
+
+let eol = "\n"
+function write(message: unknown): void {
+  process.stdout.write(JSON.stringify(message) + eol)
+}
+
+const waiting = new Map<string, (response: any) => void>()
+let nextId = 0
+function askSdk(request: Record<string, unknown>): Promise<any> {
+  const id = `cli_req_${nextId++}`
+  write({ type: "control_request", request_id: id, request })
+  return new Promise((resolve) => waiting.set(id, resolve))
+}
+
+let turnStarted = false
+let interrupted: (() => void) | undefined
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((r) => setTimeout(r, ms))
+}
+
+function init(): void {
+  write({ type: "system", subtype: "init", cwd: process.cwd(), session_id: sessionId, tools: [], mcp_servers: [], model: "fake-model", permissionMode: "bypassPermissions", uuid: "u-init" })
+}
+
+function result(subtype: string, isError: boolean): void {
+  const base = { type: "result", subtype, duration_ms: 1, duration_api_ms: 1, is_error: isError, num_turns: 1, stop_reason: isError ? null : "end_turn", total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 1 }, modelUsage: {}, permission_denials: [], uuid: "u-result", session_id: sessionId }
+  write(isError ? { ...base, errors: ["interrupted"] } : { ...base, result: "hello" })
+}
+
+async function runTurn(): Promise<void> {
+  if (mode === "crash") {
+    process.stderr.write(process.env.FAKE_CLI_STDERR ?? "fatal: boom\n")
+    process.exit(3)
+  }
+  init()
+  if (mode === "hooks") {
+    const hook = await askSdk({ subtype: "hook_callback", callback_id: "hook_0", input: { hook_event_name: "PreToolUse", tool_name: "Bash" }, tool_use_id: "toolu_1" })
+    log({ kind: "hook-response", response: hook })
+    const mcp = await askSdk({ subtype: "mcp_message", server_name: "srv", message: { jsonrpc: "2.0", id: 7, method: "tools/list" } })
+    log({ kind: "mcp-response", response: mcp })
+  }
+  if (mode === "slow") {
+    let stop = false
+    interrupted = () => { stop = true }
+    while (!stop) {
+      write({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "." } }, parent_tool_use_id: null, uuid: "u-se", session_id: sessionId })
+      await sleep(50)
+    }
+    result("error_during_execution", true)
+    return
+  }
+  write({ type: "stream_event", event: { type: "message_start", message: { id: "msg_1" } }, parent_tool_use_id: null, uuid: "u-se", session_id: sessionId })
+  let text = "hello"
+  if (mode === "longline") {
+    text = "x".repeat(1 << 20)
+    eol = "\r\n"
+    process.stdout.write("\r\n")
+    const line = JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] }, parent_tool_use_id: null, uuid: "u-a", session_id: sessionId }) + eol
+    for (let i = 0; i < line.length; i += 4093) {
+      process.stdout.write(line.slice(i, i + 4093))
+    }
+    process.stdout.write("not json\r\n")
+  } else {
+    write({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] }, parent_tool_use_id: null, uuid: "u-a", session_id: sessionId })
+  }
+  write({ type: "rate_limit_event", rate_limit_info: { status: "allowed" }, uuid: "u-rl", session_id: sessionId })
+  result("success", false)
+}
+
+function onLine(line: string): void {
+  log({ kind: "stdin", line })
+  let msg: any
+  try { msg = JSON.parse(line) } catch { return }
+  if (msg.type === "control_request") {
+    const sub = msg.request?.subtype
+    if (sub === "initialize") {
+      write({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { commands: [], models: [], account: {}, output_style: "default" } } })
+    } else if (sub === "interrupt") {
+      write({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: {} } })
+      interrupted?.()
+    } else {
+      write({ type: "control_response", response: { subtype: "error", request_id: msg.request_id, error: `unsupported: ${sub}` } })
+    }
+    return
+  }
+  if (msg.type === "control_response") {
+    const done = waiting.get(msg.response?.request_id)
+    if (done) {
+      waiting.delete(msg.response.request_id)
+      done(msg.response)
+    }
+    return
+  }
+  if (msg.type === "keep_alive") return
+  if (msg.type === "user" && !turnStarted) {
+    turnStarted = true
+    void runTurn()
+  }
+}
+
+let buf = ""
+process.stdin.setEncoding("utf8")
+process.stdin.on("data", (chunk: string) => {
+  buf += chunk
+  let nl: number
+  while ((nl = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, nl)
+    buf = buf.slice(nl + 1)
+    if (line.trim()) onLine(line)
+  }
+})
+process.stdin.on("end", () => {
+  log({ kind: "stdin-end" })
+  const code = Number(process.env.FAKE_CLI_EXIT_CODE ?? "0")
+  if (process.env.FAKE_CLI_IGNORE_TERM === "1") return
+  process.exit(code)
+})

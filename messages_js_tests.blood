@@ -1,0 +1,52 @@
+namespace blood_meridian.adapters
+
+test "js_format_number matches Number.prototype.toString" {
+    assert js_format_number(0.1) == "0.1"
+    assert js_format_number(100.0) == "100"
+    assert js_format_number(1e21) == "1e+21"
+    assert js_format_number(1.5e-7) == "1.5e-7"
+    assert js_format_number(123456789012345680000.0) == "123456789012345680000"
+    assert js_format_number(5e-324) == "5e-324"
+    assert js_format_number(-2.5) == "-2.5"
+    assert js_format_number(0.000001) == "0.000001"
+    assert js_format_number(1234.5678) == "1234.5678"
+}
+
+test "js_number_text re-prints parsed numbers" {
+    assert js_number_text("1.0") == "1"
+    assert js_number_text("1e2") == "100"
+    assert js_number_text("-0") == "0"
+    assert js_number_text("2.50") == "2.5"
+}
+
+test "js_stringify orders index keys first and keeps the last duplicate" {
+    let v = js_parse("{\"b\":1,\"2\":true,\"a\":[1.0,null,\"x\\n\"],\"1\":{},\"b\":3}") ?? .Null
+    assert js_stringify(v) == "{\"1\":{},\"2\":true,\"b\":3,\"a\":[1,null,\"x\\n\"]}"
+}
+
+test "js_quote escapes control characters in lower-case hex" {
+    assert js_quote("a\u{1}b\u{1f}\"\\") == "\"a\\u0001b\\u001f\\\"\\\\\""
+    assert js_quote("é/") == "\"é/\""
+}
+
+test "js_collapse_space and js_trim use JavaScript whitespace" {
+    assert js_collapse_space("  a\n\t b\u{00A0}c  ") == "a b c"
+    assert js_trim("\u{FEFF} x \u{3000}") == "x"
+}
+
+test "js_slice16_prefix counts UTF-16 units" {
+    assert js_slice16_prefix("abc", 2) == "ab"
+    assert js_slice16_prefix("a😀b", 2) == "a\u{FFFD}"
+    assert js_slice16_prefix("a😀b", 3) == "a😀"
+    assert js_len16("a😀b") == 4
+}
+
+test "js_to_string mirrors String()" {
+    assert js_to_string(js_parse("[1,null,[2,3],\"x\"]") ?? .Null) == "1,,2,3,x"
+    assert js_to_string(js_parse("{\"a\":1}") ?? .Null) == "[object Object]"
+    assert js_string_of(.None) == "undefined"
+}
+
+test "sha256 hex digest of abc" {
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

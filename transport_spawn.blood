@@ -1,0 +1,317 @@
+namespace blood_meridian.transport
+
+// What the pinned Agent SDK (0.2.141) does with the options Meridian passes:
+// the CLI's command, argv and env (`ProcessTransport.initialize`), the
+// `initialize` control request (`Query.initialize`), and the prompt's stdin
+// lines (`query()` / `Query.streamInput`). Every line written to the CLI is
+// byte-for-byte what `JSON.stringify` produces in the SDK.
+
+/// How to start the CLI: what the SDK hands Meridian's process gate as
+/// `SpawnOptions`. `env` is complete; the child inherits nothing else.
+pub struct SpawnSpec {
+    pub command: str,
+    pub args: Vec<str>,
+    pub cwd: str,
+    pub env: JsEnv,
+}
+
+/// A hook callback the CLI can invoke by id (`hook_0`, `hook_1`, ...).
+pub struct HookBinding {
+    pub callback_id: str,
+    pub event: str,
+    pub matcher_index: u64,
+    pub hook_index: u64,
+    pub hook: HookRef,
+}
+
+/// The SDK throws these before spawning.
+@derive(Copy, Eq)
+pub enum OptionsRejected {
+    /// "Fallback model cannot be the same as the main model. ..."
+    FallbackSameAsModel,
+}
+
+/// The SDK's message for `OptionsRejected`.
+pub fn OptionsRejected.message(r: OptionsRejected) -> str {
+    match r {
+        .FallbackSameAsModel => "Fallback model cannot be the same as the main model. Please specify a different model for fallbackModel option.",
+    }
+}
+
+/// Whether the SDK runs the executable directly (`Fx`): anything but a
+/// JavaScript or TypeScript file.
+pub fn is_native_executable(path: str) -> bool {
+    for ext in [".js", ".mjs", ".tsx", ".ts", ".jsx"] {
+        if path.ends_with(ext) {
+            return false
+        }
+    }
+    true
+}
+
+/// The CLI arguments the SDK builds (`ProcessTransport.initialize`), in its order.
+pub fn sdk_cli_args(o: SdkOptions) -> Vec<str> fails { OptionsRejected } {
+    let a: Vec<str> = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json"]
+    if o.thinking is .Some(t) {
+        match t.kind {
+            .Enabled => {
+                if t.budget_tokens is .Some(n) {
+                    a.push("--max-thinking-tokens")
+                    a.push(blood_meridian.adapters.js_format_number(n))
+                } else {
+                    a.push("--thinking")
+                    a.push("adaptive")
+                }
+            },
+            .Disabled => {
+                a.push("--thinking")
+                a.push("disabled")
+            },
+            .Adaptive => {
+                a.push("--thinking")
+                a.push("adaptive")
+            },
+        }
+        if t.kind != .Disabled && js_present(t.display) {
+            a.push("--thinking-display")
+            a.push(t.display.clone() ?? "")
+        }
+    }
+    if o.effort is .Some(e) && !e.is_empty() {
+        a.push("--effort")
+        a.push(e.clone())
+    }
+    if o.max_turns != 0.0 && !o.max_turns.is_nan() {
+        a.push("--max-turns")
+        a.push(blood_meridian.adapters.js_format_number(o.max_turns))
+    }
+    if o.max_budget_usd is .Some(b) {
+        a.push("--max-budget-usd")
+        a.push(blood_meridian.adapters.js_format_number(b))
+    }
+    if o.task_budget_total is .Some(t) {
+        a.push("--task-budget")
+        a.push(blood_meridian.adapters.js_format_number(t))
+    }
+    if !o.model.is_empty() {
+        a.push("--model")
+        a.push(o.model.clone())
+    }
+    if !o.betas.is_empty() {
+        a.push("--betas")
+        a.push(std.text.join(o.betas, ","))
+    }
+    if o.json_schema is .Some(s) {
+        a.push("--json-schema")
+        a.push(blood_meridian.adapters.js_stringify(s))
+    }
+    if o.debug {
+        a.push("--debug")
+    }
+    if o.resume is .Some(r) && !r.is_empty() {
+        a.push("--resume")
+        a.push(r.clone())
+    }
+    if !o.allowed_tools.is_empty() {
+        a.push("--allowedTools")
+        a.push(std.text.join(o.allowed_tools, ","))
+    }
+    if !o.disallowed_tools.is_empty() {
+        a.push("--disallowedTools")
+        a.push(std.text.join(o.disallowed_tools, ","))
+    }
+    if o.tools is .Some(t) {
+        a.push("--tools")
+        a.push(std.text.join(t, ","))
+    }
+    if o.setting_sources is .Some(s) {
+        a.push("--setting-sources=${std.text.join(s, ",")}")
+    }
+    if o.strict_mcp_config {
+        a.push("--strict-mcp-config")
+    }
+    if !o.permission_mode.is_empty() {
+        a.push("--permission-mode")
+        a.push(o.permission_mode.clone())
+    }
+    if o.allow_dangerously_skip_permissions {
+        a.push("--allow-dangerously-skip-permissions")
+    }
+    if o.fallback_model is .Some(f) && !f.is_empty() {
+        if !o.model.is_empty() && f == o.model {
+            fail OptionsRejected.FallbackSameAsModel
+        }
+        a.push("--fallback-model")
+        a.push(f.clone())
+    }
+    if o.include_partial_messages {
+        a.push("--include-partial-messages")
+    }
+    for d in o.additional_directories {
+        a.push("--add-dir")
+        a.push(d.clone())
+    }
+    if o.fork_session {
+        a.push("--fork-session")
+    }
+    if o.resume_session_at is .Some(r) && !r.is_empty() {
+        a.push("--resume-session-at")
+        a.push(r.clone())
+    }
+    if o.session_id is .Some(s) && !s.is_empty() {
+        a.push("--session-id")
+        a.push(s.clone())
+    }
+    a.push("--settings")
+    a.push(o.settings.clone())
+    a
+}
+
+/// The CLI's command, argv, cwd and env, as the SDK hands them to Meridian's
+/// process gate.
+pub fn sdk_spawn_spec(o: SdkOptions) -> SpawnSpec fails { OptionsRejected } {
+    let tail = sdk_cli_args(o)?
+    let env = JsEnv { names: o.env.names.clone(), values: o.env.values.clone() }
+    sdk_finish_env(mut env)
+    let native = is_native_executable(o.path_to_claude_code_executable)
+    let args: Vec<str> = o.executable_args.clone()
+    let command = if native { o.path_to_claude_code_executable.clone() } else { o.executable.clone() }
+    if !native {
+        args.push(o.path_to_claude_code_executable.clone())
+    }
+    for t in move tail {
+        args.push(t)
+    }
+    SpawnSpec { command, args, cwd: o.cwd.clone(), env }
+}
+
+/// The hook callback ids the SDK assigns, in registration order: events in
+/// object order, skipping events without matchers.
+pub fn hook_bindings(hooks: Option<Vec<HookEvent>>) -> Vec<HookBinding> {
+    let out: Vec<HookBinding> = []
+    let .Some(events) = hooks else { return out }
+    let next: u64 = 0
+    for ev in events {
+        for mi in 0..ev.matchers.len() {
+            let m = ev.matchers[mi].clone()
+            for hi in 0..m.hooks.len() {
+                out.push(HookBinding { callback_id: "hook_$next", event: ev.event.clone(), matcher_index: mi, hook_index: hi, hook: m.hooks[hi] })
+                next += 1
+            }
+        }
+    }
+    out
+}
+
+/// The `initialize` control request body (`Query.initialize`), as a value
+/// whose key order is the SDK's.
+pub fn initialize_request(o: SdkOptions) -> std.json.Value {
+    let e: Vec<(str, std.json.Value)> = [("subtype", blood_meridian.adapters.jstr("initialize"))]
+    if o.hooks is .Some(events) {
+        let hook_entries: Vec<(str, std.json.Value)> = []
+        let next: u64 = 0
+        for ev in events {
+            if ev.matchers.is_empty() {
+                continue
+            }
+            let ms: Vec<std.json.Value> = []
+            for m in ev.matchers {
+                let me: Vec<(str, std.json.Value)> = []
+                if m.matcher is .Some(s) {
+                    me.push(("matcher", blood_meridian.adapters.jstr(s)))
+                }
+                let ids: Vec<std.json.Value> = []
+                for _h in m.hooks {
+                    ids.push(blood_meridian.adapters.jstr("hook_$next"))
+                    next += 1
+                }
+                me.push(("hookCallbackIds", blood_meridian.adapters.jlist(move ids)))
+                if m.timeout is .Some(t) {
+                    me.push(("timeout", std.json.Value.from_f64(t)))
+                }
+                ms.push(blood_meridian.adapters.obj(me))
+            }
+            hook_entries.push((ev.event.clone(), blood_meridian.adapters.jlist(move ms)))
+        }
+        e.push(("hooks", blood_meridian.adapters.obj(hook_entries)))
+    }
+    if !o.sdk_mcp_servers.is_empty() {
+        let names: Vec<std.json.Value> = []
+        for s in o.sdk_mcp_servers {
+            names.push(blood_meridian.adapters.jstr(s))
+        }
+        e.push(("sdkMcpServers", blood_meridian.adapters.jlist(move names)))
+    }
+    if o.json_schema is .Some(s) {
+        e.push(("jsonSchema", s.clone()))
+    }
+    match o.system_prompt {
+        .Text(t) => e.push(("systemPrompt", blood_meridian.adapters.jlist([blood_meridian.adapters.jstr(t)]))),
+        .Preset { append } => {
+            if append is .Some(a) {
+                e.push(("appendSystemPrompt", blood_meridian.adapters.jstr(a)))
+            }
+        },
+    }
+    if o.agents is .Some(a) {
+        e.push(("agents", a.clone()))
+    }
+    blood_meridian.adapters.obj(e)
+}
+
+/// A `control_request` line from the SDK side: `{request_id, type, request}`.
+pub fn control_request_line(request_id: str, request: std.json.Value) -> str {
+    let out: str = "{\"request_id\":"
+    out.push(blood_meridian.adapters.js_quote(request_id))
+    out.push(",\"type\":\"control_request\",\"request\":")
+    out.push(blood_meridian.adapters.js_stringify(request))
+    out.push("}\n")
+    out
+}
+
+/// A successful `control_response` line answering the CLI's request.
+pub fn control_success_line(request_id: str, response: std.json.Value) -> str {
+    let out: str = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":"
+    out.push(blood_meridian.adapters.js_quote(request_id))
+    out.push(",\"response\":")
+    out.push(blood_meridian.adapters.js_stringify(response))
+    out.push("}}\n")
+    out
+}
+
+/// A failed `control_response` line answering the CLI's request.
+pub fn control_error_line(request_id: str, error: str) -> str {
+    let out: str = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":"
+    out.push(blood_meridian.adapters.js_quote(request_id))
+    out.push(",\"error\":")
+    out.push(blood_meridian.adapters.js_quote(error))
+    out.push("}}\n")
+    out
+}
+
+/// The line `query()` writes for a string prompt.
+pub fn text_prompt_line(text: str) -> str {
+    let out: str = "{\"type\":\"user\",\"session_id\":\"\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":"
+    out.push(blood_meridian.adapters.js_quote(text))
+    out.push("}]},\"parent_tool_use_id\":null}\n")
+    out
+}
+
+/// The line `streamInput` writes for one message of an iterable prompt.
+pub fn message_prompt_line(message: std.json.Value) -> str {
+    let out = blood_meridian.adapters.js_stringify(message)
+    out.push("\n")
+    out
+}
+
+/// A random control request id, shaped like the SDK's
+/// `Math.random().toString(36).substring(2, 15)`: up to 13 base-36 digits.
+pub fn random_request_id() -> str needs { std.sys.Random } {
+    let digits: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+    let bytes: Vec<u8> = std.sys.Random.bytes(11) ?? [7, 1, 4, 9, 2, 8, 5, 3, 6, 0, 11]
+    let out: Vec<u8> = []
+    for b in bytes {
+        out.push(digits[(b % 36).to_u64()])
+    }
+    std.text.from_utf8(out) ?? "0000000000"
+}

@@ -1,0 +1,58 @@
+namespace blood_meridian.transport
+
+test "a JsEnv keeps first positions, updates in place and drops undefined" {
+    let e = JsEnv.from_pairs([("A", "1"), ("B", "2")])
+    e.set_str("A", "3")
+    e.set("C", .None)
+    e.set_str("D", "4")
+    assert e.entries() == ["A=3", "B=2", "D=4"]
+    assert e.has("C")
+    assert e.get("C").is_none()
+    e.delete("A")
+    e.set_str("A", "5")
+    assert e.entries() == ["B=2", "D=4", "A=5"]
+}
+
+test "clean_env strips the loop-back and Claude-Code-only variables" {
+    let p = JsEnv.from_pairs([("HOME", "/h"), ("ANTHROPIC_API_KEY", "k"), ("ANTHROPIC_BASE_URL", "http://127.0.0.1:3456"), ("ANTHROPIC_AUTH_TOKEN", "t"), ("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1"), ("CLAUDE_CODE_USE_POWERSHELL_TOOL", "1"), ("PATH", "/bin")])
+    assert clean_env(parent_env(p, false)).entries() == ["HOME=/h", "PATH=/bin"]
+    assert clean_env(parent_env(p, true)).entries() == ["HOME=/h", "PATH=/bin", "CLAUDE_AGENT_SDK_VERSION=0.2.141"]
+}
+
+test "strip_config_dir keeps an OAuth-pinned config dir" {
+    let a = JsEnv.from_pairs([("CLAUDE_CONFIG_DIR", "/c"), ("X", "1")])
+    assert strip_config_dir(a).entries() == ["X=1"]
+    let b = JsEnv.from_pairs([("CLAUDE_CONFIG_DIR", "/c"), ("CLAUDE_CODE_OAUTH_TOKEN", "t")])
+    assert strip_config_dir(b).entries() == ["CLAUDE_CONFIG_DIR=/c", "CLAUDE_CODE_OAUTH_TOKEN=t"]
+    let c = JsEnv.from_pairs([("CLAUDE_CONFIG_DIR", "/c"), ("CLAUDE_CODE_OAUTH_TOKEN", "")])
+    assert strip_config_dir(c).entries() == ["CLAUDE_CODE_OAUTH_TOKEN="]
+}
+
+test "sdk_finish_env sets the entrypoint and clears NODE_OPTIONS and DEBUG" {
+    let e = JsEnv.from_pairs([("CLAUDE_CODE_ENTRYPOINT", ""), ("NODE_OPTIONS", "--x"), ("DEBUG", "y"), ("Z", "1")])
+    sdk_finish_env(mut e)
+    assert e.entries() == ["CLAUDE_CODE_ENTRYPOINT=sdk-ts", "Z=1"]
+    let f = JsEnv.from_pairs([("CLAUDE_CODE_ENTRYPOINT", "cli"), ("DEBUG_CLAUDE_AGENT_SDK", " Yes ")])
+    sdk_finish_env(mut f)
+    assert f.entries() == ["CLAUDE_CODE_ENTRYPOINT=cli", "DEBUG_CLAUDE_AGENT_SDK= Yes ", "DEBUG=1"]
+}
+
+test "url_host follows WHATWG URL.host for base URLs" {
+    assert url_host("https://api.anthropic.com") == .Some("api.anthropic.com")
+    assert url_host("https://API.Anthropic.com:443/v1") == .Some("api.anthropic.com")
+    assert url_host("http://api.anthropic.com:443") == .Some("api.anthropic.com:443")
+    assert url_host("https://user:pw@api.anthropic.com/") == .Some("api.anthropic.com")
+    assert url_host("http://127.0.0.1:3456") == .Some("127.0.0.1:3456")
+    assert url_host("api.anthropic.com").is_none()
+    assert url_host("https://").is_none()
+    assert url_host("http://h:99999").is_none()
+}
+
+test "targets_first_party_api reads provider switches and the base URL" {
+    assert targets_first_party_api(JsEnv.new())
+    assert targets_first_party_api(JsEnv.from_pairs([("ANTHROPIC_BASE_URL", "")]))
+    assert targets_first_party_api(JsEnv.from_pairs([("CLAUDE_CODE_USE_BEDROCK", " Off ")]))
+    assert !targets_first_party_api(JsEnv.from_pairs([("CLAUDE_CODE_USE_VERTEX", "1")]))
+    assert !targets_first_party_api(JsEnv.from_pairs([("ANTHROPIC_BASE_URL", "http://localhost:1234")]))
+    assert targets_first_party_api(JsEnv.from_pairs([("ANTHROPIC_BASE_URL", "https://api.anthropic.com")]))
+}

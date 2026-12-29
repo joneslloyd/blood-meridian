@@ -1,0 +1,431 @@
+namespace blood_meridian.transport
+
+// Runs one Claude CLI process for one query: what the TS SDK's
+// `ProcessTransport` and `Query` do, plus the shutdown sequence of Meridian's
+// process gate (`sdkProcessGate.ts`, `closeAndJoin`).
+//
+// `run_query` owns the child and blocks, so run it on its own task (one
+// `std.tasks.PoolTasks` thread per child). It takes commands from a channel,
+// publishes events to another, and calls `TransportWake.wake()` after each
+// event so a reactor can pull them. Control requests from the CLI are
+// answered on the same thread through the `ControlHandler` service.
+//
+// The child gets exactly the env, argv and cwd the SDK built: Meridian's gate
+// runs `cd -- <cwd> || exit 72` then `exec /usr/bin/env -i <env> <command>
+// <args>`, so this spawns with a replaced environment and maps the gate's
+// failure exits (72 for a missing cwd, 127/126 from `env` for a missing or
+// unrunnable command) to the same codes.
+
+/// Answers the CLI's hook callbacks and in-process MCP traffic for a query.
+pub shareable service ControlHandler default ControlHandler.Refuse {
+    /// Runs one client hook (`HookRef.Client`). `.Ok(.None)` answers with no
+    /// response body, as a callback returning `undefined` does.
+    fn hook_callback(call: HookCall) -> Result<Option<std.json.Value>, str>;
+    /// `isForwardedToolUse` for the passthrough early-stop hook.
+    fn is_forwarded_tool_use(tool_use_id: str) -> bool;
+    /// One JSON-RPC request to the in-process MCP server `server`; the result
+    /// is the server's JSON-RPC response.
+    fn mcp_request(server: str, message: std.json.Value) -> Result<std.json.Value, str>;
+    /// One JSON-RPC notification to the in-process MCP server `server`.
+    fn mcp_notification(server: str, message: std.json.Value);
+}
+
+/// No hooks and no MCP servers: what the SDK answers when nothing is registered.
+pub layer ControlHandler.Refuse: ControlHandler {
+    fn hook_callback(call: HookCall) -> Result<Option<std.json.Value>, str> {
+        .Err("No hook callback found for ID: ${call.binding.callback_id}")
+    }
+
+    fn is_forwarded_tool_use(_tool_use_id: str) -> bool {
+        false
+    }
+
+    fn mcp_request(server: str, _message: std.json.Value) -> Result<std.json.Value, str> {
+        .Err("SDK MCP server not found: $server")
+    }
+
+    fn mcp_notification(_server: str, _message: std.json.Value) {}
+}
+
+/// Told after every published event, so a reactor can pull it.
+pub shareable service TransportWake default TransportWake.Quiet {
+    fn wake();
+}
+
+pub layer TransportWake.Quiet: TransportWake {
+    fn wake() {}
+}
+
+/// What the consumer can ask of a running query.
+pub enum TransportCommand {
+    /// Send a control request (`interrupt`, `set_model`, ...); answered by
+    /// `TransportEvent.Replied { tag }`. A `timeout_ms` of 0 waits forever.
+    Request { tag: u64, request: std.json.Value, timeout_ms: u64 },
+    /// Write one more line (an SDK user message) to stdin.
+    Write(str),
+    /// Close stdin (`transport.endInput()`).
+    EndInput,
+    /// The abort controller fired: SIGTERM now, and the query ends as aborted.
+    Abort,
+    /// `query.close()` then `closeAndJoin()`: close stdin, give the child
+    /// 250 ms, SIGTERM, up to 2 s more, then SIGKILL, within a 7 s budget.
+    Close,
+}
+
+/// How the query ended.
+pub struct TransportFinish {
+    /// The error the SDK's message iterator ends with, if any.
+    pub error: Option<str> = .None,
+    pub end: ProcessEnd = .NotStarted,
+    pub aborted: bool = false,
+    /// The consumer closed the query before it ended by itself.
+    pub closed: bool = false,
+    /// Whether the child was seen to exit (`closeAndJoin`'s answer).
+    pub joined: bool = false,
+    pub last_error_result_text: Option<str> = .None,
+}
+
+/// What a running query publishes.
+pub enum TransportEvent {
+    Spawned(u32),
+    Initialized { ok: bool, response: Option<std.json.Value>, error: str },
+    Message(SdkMessage),
+    /// One chunk of the child's stderr, as Node's `data` event delivers it.
+    Stderr(str),
+    Replied { tag: u64, ok: bool, response: Option<std.json.Value>, error: str },
+    /// Always the last event.
+    Finished(TransportFinish),
+}
+
+/// Timings for one runner.
+@derive(Copy)
+pub struct RunnerSettings {
+    /// How long one wait on the child's pipes lasts before commands are checked.
+    pub poll_ms: u64 = 20,
+    /// `closeAndJoin`'s default budget.
+    pub join_budget_ms: u64 = 7000,
+}
+
+/// The tool use ids in a `PostToolBatch` hook input.
+pub fn batch_tool_use_ids(input: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if input.get_view("tool_calls") is .Some(calls) && calls.is_array() {
+        for i in 0..calls.len() {
+            if calls.at_view(i) is .Some(call) && blood_meridian.adapters.str_prop(call, "tool_use_id") is .Some(id) {
+                out.push(id)
+            }
+        }
+    }
+    out
+}
+
+priv fn publish(events: std.sync.Channel<TransportEvent>, move ev: TransportEvent) needs { TransportWake } {
+    let _sent = events.send(move ev)
+    TransportWake.wake()
+}
+
+/// Why the spawn failed, mapped to what Meridian's gate makes of it.
+priv fn spawn_failure(command: str, err: std.sys.IoError) -> (ProcessEnd, Option<str>, Option<str>) {
+    match err.kind {
+        .NotFound => (.Code(127), .Some("env: $command: No such file or directory\n"), .None),
+        .Denied => (.Code(126), .Some("env: $command: Permission denied\n"), .None),
+        _ => (.NotStarted, .None, .Some("Failed to spawn Claude Code process: ${err.kind.message()}")),
+    }
+}
+
+/// Runs one query to its end. Publishes `Spawned`, then messages and replies,
+/// and always ends with `Finished`.
+pub fn run_query(plan: QueryPlan, commands: std.sync.Channel<TransportCommand>, events: std.sync.Channel<TransportEvent>, settings: RunnerSettings) needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, ControlHandler, TransportWake } {
+    let spec = plan.spawn.clone()
+    if !spec.cwd.is_empty() && !(std.sys.Fs.exists(spec.cwd) ?? false) {
+        publish(events, .Finished(TransportFinish { end: .Code(72), error: process_exit_error(.Code(72)), joined: true }))
+        return
+    }
+    let argv: Vec<str> = [spec.command.clone()]
+    for a in spec.args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = spec.cwd.clone()
+    cmd.env = .Some(spec.env.entries())
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = false
+    let spawned = try std.sys.spawn_io(cmd, opts)
+    match move spawned {
+        .Err(err) => {
+            let (end, stderr, message) = spawn_failure(spec.command, err)
+            if stderr is .Some(s) {
+                publish(events, .Stderr(s.clone()))
+            }
+            let error: Option<str> = if message is .Some(m) { .Some(m.clone()) } else { process_exit_error(end) }
+            publish(events, .Finished(TransportFinish { end, error, joined: true }))
+        },
+        .Ok(child) => {
+            let finish = drive(move child, plan, commands, events, settings)
+            publish(events, .Finished(finish))
+        },
+    }
+}
+
+/// The runner's view of the child between polls.
+@derive(Copy)
+priv struct RunState {
+    stdout_eof: bool = false,
+    stderr_eof: bool = false,
+    exit: Option<std.sys.Exit> = .None,
+    aborted: bool = false,
+    closed: bool = false,
+    stdin_closed: bool = false,
+}
+
+priv fn end_of(exit: Option<std.sys.Exit>) -> ProcessEnd {
+    match exit {
+        .Some(.Code { code }) => .Code(code),
+        .Some(.Signal { number }) => .Signal(number),
+        .Some(.Unknown) => .Unknown,
+        .None => .NotStarted,
+    }
+}
+
+priv fn signal_child(child: std.sys.IoChild, st: RunState, sig: i32) needs { std.sys.Process } {
+    if st.exit.is_some() {
+        return
+    }
+    std.sys.Process.kill(child.pid().to_u64(), sig) ?? ()
+}
+
+priv fn close_stdin(mut child: std.sys.IoChild, mut st: RunState, mut core: ControlCore) needs { std.sys.Process } {
+    if !st.stdin_closed {
+        child.close_stdin()
+        st.stdin_closed = true
+    }
+    core.note_input_ended()
+}
+
+priv fn write_line(mut child: std.sys.IoChild, st: RunState, line: str) {
+    if st.stdin_closed {
+        return
+    }
+    child.write_all(std.bytes.of_str(line)) ?? ()
+}
+
+/// Reads whatever stderr has ready and publishes it.
+priv fn pump_stderr(mut child: std.sys.IoChild, mut st: RunState, events: std.sync.Channel<TransportEvent>, timeout_ns: u64) needs { TransportWake } {
+    if st.stderr_eof {
+        return
+    }
+    let buf = std.bytes.Bytes.new()
+    let n = child.read_stderr_within(mut buf, timeout_ns) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .TimedOut) && !(kind is .Other { .. }) {
+                st.stderr_eof = true
+            }
+            return
+        },
+    }
+    if n == 0 {
+        st.stderr_eof = true
+        return
+    }
+    publish(events, .Stderr(std.text.from_utf8_lossy(buf.view_of())))
+}
+
+/// Answers one control request from the CLI.
+priv fn answer(mut child: std.sys.IoChild, st: RunState, request_id: str, move call: ControlCall) needs { ControlHandler } {
+    if st.closed {
+        return
+    }
+    let line: str = match move call {
+        .Hook(h) => {
+            if h.binding.hook == HookRef.StopAfterForwardedBatch {
+                let forwarded = false
+                for id in batch_tool_use_ids(h.input) {
+                    if ControlHandler.is_forwarded_tool_use(id) {
+                        forwarded = true
+                    }
+                }
+                control_reply_line(request_id, .Some(stop_batch_response(forwarded)))
+            } else {
+                match ControlHandler.hook_callback(h) {
+                    .Ok(r) => control_reply_line(request_id, r),
+                    .Err(e) => control_error_line(request_id, e),
+                }
+            }
+        },
+        .McpRequest { server, message } => {
+            match ControlHandler.mcp_request(server, message) {
+                .Ok(r) => control_reply_line(request_id, .Some(blood_meridian.adapters.obj([("mcp_response", r)]))),
+                .Err(e) => control_error_line(request_id, e),
+            }
+        },
+        .McpNotification { server, message } => {
+            ControlHandler.mcp_notification(server, message)
+            control_reply_line(request_id, .Some(mcp_notification_ack()))
+        },
+        .Reply(r) => control_reply_line(request_id, r),
+        .Refuse(e) => control_error_line(request_id, e),
+    }
+    write_line(mut child, st, line)
+}
+
+/// Carries out the core's steps.
+priv fn apply(mut child: std.sys.IoChild, mut st: RunState, mut core: ControlCore, move steps: Vec<Step>, events: std.sync.Channel<TransportEvent>) needs { std.sys.Process, ControlHandler, TransportWake } {
+    for s in move steps {
+        match move s {
+            .Write(l) => write_line(mut child, st, l),
+            .EndInput => close_stdin(mut child, mut st, mut core),
+            .Emit(m) => {
+                if !st.closed {
+                    publish(events, .Message(m))
+                }
+            },
+            .Initialized { ok, response, error } => publish(events, .Initialized { ok, response, error }),
+            .Replied { tag, ok, response, error } => publish(events, .Replied { tag, ok, response, error }),
+            .Dispatch { request_id, call } => answer(mut child, st, request_id, call),
+        }
+    }
+}
+
+/// Handles queued commands. Returns `true` once `Close` arrives.
+priv fn take_commands(mut child: std.sys.IoChild, mut st: RunState, mut core: ControlCore, commands: std.sync.Channel<TransportCommand>, events: std.sync.Channel<TransportEvent>) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Random, ControlHandler, TransportWake } {
+    loop {
+        let .Ok(cmd) = commands.try_recv() else { return false }
+        match move cmd {
+            .Request { tag, request, timeout_ms } => {
+                if st.exit.is_some() {
+                    publish(events, .Replied { tag, ok: false, response: .None, error: "Cannot write to terminated process" })
+                } else {
+                    let deadline: u64 = if timeout_ms == 0 { 0 } else { std.sys.Clock.now() + timeout_ms * 1_000_000 }
+                    let step = core.request(random_request_id(), tag, request, deadline)
+                    apply(mut child, mut st, mut core, [step], events)
+                }
+            },
+            .Write(l) => write_line(mut child, st, l),
+            .EndInput => close_stdin(mut child, mut st, mut core),
+            .Abort => {
+                st.aborted = true
+                signal_child(child, st, std.os.SIGTERM)
+            },
+            .Close => return true,
+        }
+    }
+}
+
+/// Waits up to `ms` for the child to exit, forwarding stderr meanwhile.
+priv fn wait_exit(mut child: std.sys.IoChild, mut st: RunState, events: std.sync.Channel<TransportEvent>, ms: u64, poll_ns: u64) -> bool needs { std.sys.Clock, TransportWake } {
+    if st.exit.is_some() {
+        return true
+    }
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        let left: u64 = if until > now { until - now } else { 0 }
+        let step: u64 = if left < poll_ns { left } else { poll_ns }
+        if (child.wait_within(step) ?? .None) is .Some(e) {
+            st.exit = .Some(e)
+            return true
+        }
+        pump_stderr(mut child, mut st, events, 0)
+        if left == 0 {
+            return false
+        }
+    }
+}
+
+/// Milliseconds left of `budget_ms` since `start_ns`.
+priv fn remaining_ms(start_ns: u64, budget_ms: u64) -> u64 needs { std.sys.Clock } {
+    let spent = (std.sys.Clock.now() - start_ns) / 1_000_000
+    if spent >= budget_ms { 0 } else { budget_ms - spent }
+}
+
+/// Meridian's `closeAndJoin`: 250 ms (a quarter of the budget at most), then
+/// SIGTERM and up to 2 s (half of what is left), then SIGKILL and the rest.
+priv fn close_and_join(mut child: std.sys.IoChild, mut st: RunState, events: std.sync.Channel<TransportEvent>, budget_ms: u64, poll_ns: u64) -> bool needs { std.sys.Process, std.sys.Clock, TransportWake } {
+    let start = std.sys.Clock.now()
+    if wait_exit(mut child, mut st, events, std.num.min(250u64, remaining_ms(start, budget_ms) / 4), poll_ns) {
+        return true
+    }
+    signal_child(child, st, std.os.SIGTERM)
+    if wait_exit(mut child, mut st, events, std.num.min(2000u64, remaining_ms(start, budget_ms) / 2), poll_ns) {
+        return true
+    }
+    signal_child(child, st, std.sys.SIGKILL)
+    wait_exit(mut child, mut st, events, remaining_ms(start, budget_ms), poll_ns)
+}
+
+/// The query from spawn to join. Consumes the child.
+priv fn drive(move child: std.sys.IoChild, plan: QueryPlan, commands: std.sync.Channel<TransportCommand>, events: std.sync.Channel<TransportEvent>, settings: RunnerSettings) -> TransportFinish needs { std.sys.Process, std.sys.Clock, std.sys.Random, ControlHandler, TransportWake } {
+    let poll_ns = settings.poll_ms * 1_000_000
+    let st = RunState {}
+    publish(events, .Spawned(child.pid()))
+    let core = ControlCore.new(plan)
+    let first = core.start(plan, random_request_id())
+    apply(mut child, mut st, mut core, first, events)
+    let framer = LineFramer.new()
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let close_asked = false
+    while !st.stdout_eof || st.exit.is_none() {
+        if take_commands(mut child, mut st, mut core, commands, events) {
+            close_asked = true
+            break
+        }
+        let timeouts = core.expire(std.sys.Clock.now())
+        apply(mut child, mut st, mut core, timeouts, events)
+        if st.stdout_eof {
+            if (child.wait_within(poll_ns) ?? .None) is .Some(e) {
+                st.exit = .Some(e)
+            }
+            pump_stderr(mut child, mut st, events, 0)
+            continue
+        }
+        buf.clear()
+        let got = child.read_stdout_within(mut buf, poll_ns) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut || kind is .Other { .. } {
+                    pump_stderr(mut child, mut st, events, 0)
+                    continue
+                }
+                0u64
+            },
+        }
+        let lines: Vec<str> = if got == 0 {
+            st.stdout_eof = true
+            framer.finish()
+        } else {
+            framer.push(buf.view_of())
+        }
+        for l in lines {
+            if parse_stdout_line(l) is .Some(inbound) {
+                let steps = core.on_inbound(inbound)
+                apply(mut child, mut st, mut core, steps, events)
+            }
+        }
+        pump_stderr(mut child, mut st, events, 0)
+    }
+    let finish = TransportFinish {}
+    if close_asked {
+        st.closed = true
+        close_stdin(mut child, mut st, mut core)
+        let failed = core.fail_pending("Query closed before response received")
+        apply(mut child, mut st, mut core, failed, events)
+        finish.joined = close_and_join(mut child, mut st, events, settings.join_budget_ms, poll_ns)
+        finish.closed = true
+    } else {
+        let failed = core.fail_pending(if st.aborted { ABORTED_MESSAGE } else { "Query closed before response received" })
+        apply(mut child, mut st, mut core, failed, events)
+        finish.joined = true
+        finish.error = final_error(st.aborted, process_exit_error(end_of(st.exit)), core.last_error_result_text())
+    }
+    // Forward what stderr still holds, without waiting on a descendant that keeps it open.
+    for _ in 0..64 {
+        if st.stderr_eof {
+            break
+        }
+        pump_stderr(mut child, mut st, events, 1_000_000)
+    }
+    finish.end = end_of(st.exit)
+    finish.aborted = st.aborted
+    finish.last_error_result_text = core.last_error_result_text()
+    child.abort()
+    finish
+}

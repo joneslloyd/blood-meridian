@@ -1,0 +1,255 @@
+namespace blood_meridian.transport
+
+// Parity with the pinned TS Agent SDK. `test-fixtures/transport/reference.json`
+// holds, per case, what Meridian's own buildQueryOptions plus SDK 0.2.141 sent
+// to a logging fake CLI (regenerate with `test-fixtures/transport/reference.sh`).
+// Each test rebuilds the case's QueryContext here and compares the argv, the
+// env (names, values and order), the cwd and the stdin lines.
+
+priv const REFERENCE: str = "test-fixtures/transport/reference.json"
+
+priv fn reference_case(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let all = std.json.Value.parse(std.sys.Fs.read_text(REFERENCE)?)?
+    for i in 0..all.len() {
+        let c = all.at(i)?
+        if c.get("name")?.as_str() == .Some(name.clone()) {
+            return c
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn str_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(x) {
+            out.push(x.as_str() ?? "")
+        }
+    }
+    out
+}
+
+/// A `[[name, value], ...]` list or a `{name: value}` object as a JsEnv.
+priv fn env_of(v: std.json.Value) -> JsEnv {
+    let e = JsEnv.new()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            e.set(keys[i], values[i].as_str())
+        }
+        return e
+    }
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(pair) {
+            let k = (pair.at_view(0) ?? .Null).as_str() ?? ""
+            e.set(k, (pair.at_view(1) ?? .Null).as_str())
+        }
+    }
+    e
+}
+
+/// The case's QueryContext, as reference.ts builds it.
+priv fn reference_ctx(name: str, c: std.json.Value) -> QueryContext fails { NotFound } {
+    let inputs = c.get("inputs")?
+    let parent = env_of(inputs.get("processEnv")?)
+    let profile = profile_env(env_of(inputs.get("modelDefaults")?), clean_env(parent), env_of(inputs.get("profileEnv")?))
+    let exe = "<fake>"
+    if name == "plain-stream" {
+        return QueryContext { model: "sonnet", working_directory: "/tmp", system_context: "You are terse.", claude_executable: exe, stream: true, clean_env: profile, mcp_server_name: "opencode", allowed_mcp_tools: ["mcp__opencode__read", "mcp__opencode__write"], blocked_tools: ["Read", "Write"], incompatible_tools: ["Task"] }
+    }
+    if name == "passthrough-resume" {
+        let overrides = JsEnv.new()
+        overrides.set_str("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-override")
+        overrides.set("CLAUDE_CONFIG_DIR", .None)
+        return QueryContext {
+            model: "opus[1m]", working_directory: "/tmp", passthrough: true, claude_executable: exe,
+            system_context: "Client system prompt.",
+            client_working_directory: .Some("/Users/client/project"),
+            resume_session_id: .Some("11111111-1111-4111-8111-111111111111"),
+            resume_session_at_uuid: .Some("22222222-2222-4222-8222-222222222222"),
+            fork_session_id: .Some("33333333-3333-4333-8333-333333333333"),
+            blocked_tools: ["Bash"],
+            effort: .Some("high"),
+            thinking: .Some(Thinking { kind: .Enabled, budget_tokens: .Some(4096.0), display: .Some("updates") }),
+            max_output_tokens: .Some(8192.7),
+            betas: ["context-1m-2025-08-07"],
+            fallback_model: .Some("sonnet"),
+            additional_directories: ["/srv/a", "/srv/b"],
+            clean_env: profile,
+            env_overrides: overrides,
+            shared_memory: true,
+            transcript_retention_days: 14.0,
+            memory: .Some(false),
+            dreaming: .Some(true),
+            web_fetch_preflight: .Some(false),
+            early_stop: .Some(true),
+            mcp_server_name: "opencode",
+            sdk_hooks: .Some([HookEvent { event: "PreToolUse", matchers: [HookMatcher { matcher: .Some(""), hooks: [HookRef.Client(0)] }] }]),
+            passthrough_mcp: .Some(PassthroughMcp { server_name: "srv", tool_names: ["mcp__srv__bash", "mcp__srv__read"] }),
+        }
+    }
+    if name == "passthrough-deferred" {
+        let schema = std.json.Value.parse("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"]}") ?? .Null
+        return QueryContext {
+            model: "claude-haiku-5-5", working_directory: "/tmp", passthrough: true, stream: true, claude_executable: exe,
+            has_deferred_tools: true,
+            shared_memory: true,
+            output_format: .Some(OutputFormat { kind: "json_schema", schema: .Some(schema) }),
+            thinking: .Some(Thinking { kind: .Adaptive, display: .Some("summarized") }),
+            max_budget_usd: .Some(0.25),
+            task_budget_total: .Some(50000.0),
+            sdk_debug: true,
+            setting_sources: .Some(["user", "project"]),
+            claude_ai_connectors: .Some(true),
+            clean_env: profile,
+            mcp_server_name: "opencode",
+        }
+    }
+    if name == "settings-preset" {
+        return QueryContext {
+            model: "sonnet", working_directory: "/tmp", claude_executable: exe,
+            setting_sources: .Some(["user", "project", "local"]),
+            claude_ai_connectors: .Some(true),
+            thinking: .Some(Thinking { kind: .Disabled }),
+            max_output_tokens: .Some(-1.0),
+            client_working_directory: .Some("/tmp"),
+            clean_env: profile,
+            mcp_server_name: "opencode",
+        }
+    }
+    if name == "no-system-prompt" {
+        return QueryContext {
+            model: "sonnet", working_directory: "/tmp", stream: true, claude_executable: exe,
+            code_system_prompt: .Some(false), is_undo: true,
+            resume_session_id: .Some("44444444-4444-4444-8444-444444444444"),
+            clean_env: profile,
+            mcp_server_name: "opencode",
+        }
+    }
+    fail NotFound {}
+}
+
+/// The stdin lines the SDK wrote, with the initialize request id removed.
+priv fn reference_stdin(c: std.json.Value) -> Vec<str> fails { NotFound } {
+    let out = str_list(c.get("stdin")?)
+    if out.len() > 0 {
+        let first = out[0].clone()
+        if first.starts_with("{\"request_id\":\"") {
+            let close = blood_meridian.adapters.find_from(first, "\",", 15)
+            let rewritten: str = "{\"request_id\":\"ID"
+            rewritten.push(first[close..])
+            std.mem.replace(mut out[0], rewritten)
+        }
+    }
+    out
+}
+
+/// What this port writes for the case, in the same form.
+priv fn our_stdin(o: SdkOptions, c: std.json.Value) -> Vec<str> fails { NotFound } {
+    let out: Vec<str> = []
+    let init = control_request_line("ID", initialize_request(o))
+    out.push(init.trim())
+    let prompt = c.get("inputs")?.get("prompt")?
+    if prompt.as_str() is .Some(text) {
+        out.push(text_prompt_line(text).trim())
+    } else {
+        for i in 0..prompt.len() {
+            out.push(message_prompt_line(prompt.at(i)?).trim())
+        }
+    }
+    out
+}
+
+/// Checks one reference case: argv, cwd, env and the stdin lines up to the prompt.
+priv fn check_reference_case(name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound, ThinkingIncompatible, OptionsRejected } {
+    let c = reference_case(name)?
+    let ctx = reference_ctx(name, c)?
+    let o = build_query_options(ctx, ProcessSwitches {})?
+    let spec = sdk_spawn_spec(o)?
+    let want = c.get("spawn")?
+    let want_args = str_list(want.get("args")?)
+    let want_env = env_of(want.get("env")?)
+    assert spec.command == "<fake>"
+    assert spec.cwd == (want.get("cwd")?.as_str() ?? "")
+    assert spec.args == want_args
+    assert spec.env.entries() == want_env.entries()
+    let ref_lines = reference_stdin(c)?
+    let ours = our_stdin(o, c)?
+    for i in 0..ours.len() {
+        assert ours[i] == ref_lines[i]
+    }
+    true
+}
+
+test "reference: plain streaming request" {
+    provide { std.sys.Host } {
+        assert check_reference_case("plain-stream")?
+    }
+}
+
+test "reference: passthrough resume with hooks, fork and env overrides" {
+    provide { std.sys.Host } {
+        assert check_reference_case("passthrough-resume")?
+    }
+}
+
+test "reference: passthrough with deferred tools and structured output" {
+    provide { std.sys.Host } {
+        assert check_reference_case("passthrough-deferred")?
+    }
+}
+
+test "reference: setting sources select the preset" {
+    provide { std.sys.Host } {
+        assert check_reference_case("settings-preset")?
+    }
+}
+
+test "reference: an explicitly disabled preset stays a plain string" {
+    provide { std.sys.Host } {
+        assert check_reference_case("no-system-prompt")?
+    }
+}
+
+test "a JavaScript CLI path runs under the executable" {
+    let o = SdkOptions { path_to_claude_code_executable: "/x/cli.js", cwd: "/w", model: "", max_turns: 0.0, permission_mode: "", system_prompt: .Text(""), settings: "{}", env: JsEnv.new() }
+    let s = sdk_spawn_spec(o) ?? SpawnSpec { command: "", args: [], cwd: "", env: JsEnv.new() }
+    assert s.command == "node"
+    assert s.args == ["/x/cli.js", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--settings", "{}"]
+    assert s.env.entries() == ["CLAUDE_CODE_ENTRYPOINT=sdk-ts"]
+}
+
+test "a fallback model equal to the model is refused" {
+    let o = SdkOptions { path_to_claude_code_executable: "/c", cwd: "/w", model: "sonnet", fallback_model: .Some("sonnet"), max_turns: 1.0, system_prompt: .Text(""), settings: "{}", env: JsEnv.new() }
+    let r = try sdk_cli_args(o)
+    assert r.is_err()
+}
+
+test "hook ids follow registration order across events and matchers" {
+    let hooks: Option<Vec<HookEvent>> = .Some([
+        HookEvent { event: "PreToolUse", matchers: [HookMatcher { hooks: [HookRef.Client(5), HookRef.Client(6)] }] },
+        HookEvent { event: "Empty" },
+        HookEvent { event: "PostToolBatch", matchers: [HookMatcher { matcher: .Some(""), hooks: [HookRef.StopAfterForwardedBatch], timeout: .Some(30.0) }] },
+    ])
+    let b = hook_bindings(hooks)
+    assert b.len() == 3
+    assert b[1].callback_id == "hook_1"
+    assert b[1].hook == HookRef.Client(6)
+    assert b[2].event == "PostToolBatch"
+    let o = SdkOptions { path_to_claude_code_executable: "/c", cwd: "/w", model: "", max_turns: 0.0, system_prompt: .Preset { append: .None }, settings: "{}", env: JsEnv.new(), hooks }
+    let line = control_request_line("r", initialize_request(o))
+    assert line == "{\"request_id\":\"r\",\"type\":\"control_request\",\"request\":{\"subtype\":\"initialize\",\"hooks\":{\"PreToolUse\":[{\"hookCallbackIds\":[\"hook_0\",\"hook_1\"]}],\"PostToolBatch\":[{\"matcher\":\"\",\"hookCallbackIds\":[\"hook_2\"],\"timeout\":30}]}}}\n"
+}
+
+test "control response lines match the SDK's JSON" {
+    assert control_error_line("a\"b", "No hook callback found for ID: x") == "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"a\\\"b\",\"error\":\"No hook callback found for ID: x\"}}\n"
+    let resp = std.json.Value.parse("{\"decision\":\"block\",\"n\":1.50}") ?? .Null
+    assert control_success_line("cli_req_0", resp) == "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"cli_req_0\",\"response\":{\"decision\":\"block\",\"n\":1.5}}}\n"
+}
+
+test "request ids look like the SDK's" {
+    provide { std.sys.Random.Live } {
+        let id = random_request_id()
+        assert id.len() == 11
+        assert id != random_request_id()
+    }
+}

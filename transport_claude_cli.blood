@@ -1,0 +1,998 @@
+namespace blood_meridian.transport
+
+// The Claude CLI outside a query (upstream/src/proxy/models.ts and its
+// helpers): which executable to run, `claude --version`, `claude auth status`,
+// and the auth-status cache. Meridian runs these from Node's event loop with
+// shared, owned child processes; here each check is a blocking call meant for
+// a task thread, and the caches are plain values the caller keeps behind its
+// own lock. The pure model helpers come from `blood_meridian.models`.
+
+// ---- Short-lived CLI processes (authStatusProcess.ts) ----
+
+/// Why a short CLI run gave no usable answer.
+@derive(Eq)
+pub enum CliRunFailure {
+    /// It ran and ended; see `end`.
+    None,
+    /// It could not be started: Node's error code (`ENOENT`, `EACCES`, ...).
+    Spawn(str),
+    /// No answer within the timeout, so it was killed.
+    Timeout,
+    /// Output passed `maxBuffer` (`ERR_CHILD_PROCESS_STDIO_MAXBUFFER`).
+    MaxBuffer,
+    /// It would not die after SIGKILL: cleanup is unconfirmed.
+    Join,
+}
+
+/// One finished short CLI run.
+pub struct CliRun {
+    pub stdout: str = "",
+    pub stderr: str = "",
+    pub end: ProcessEnd = .NotStarted,
+    pub failure: CliRunFailure = .None,
+    pub elapsed_ms: u64 = 0,
+}
+
+/// Whether the run answered cleanly: exit 0 with nothing gone wrong.
+pub fn CliRun.succeeded(r: CliRun) -> bool {
+    r.failure == .None && r.end == .Code(0)
+}
+
+/// Node's error code for a failed spawn.
+pub fn node_spawn_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT",
+        .Denied => "EACCES",
+        .NotPermitted => "EPERM",
+        .NotDir => "ENOTDIR",
+        .IsDir => "EISDIR",
+        _ => "UNKNOWN",
+    }
+}
+
+priv fn kill_quiet(pid: u32, sig: i32) needs { std.sys.Process } {
+    std.sys.Process.kill(pid.to_u64(), sig) ?? ()
+}
+
+/// `startOwnedClaudeProcess` with `execFile`: runs `argv` (environment
+/// `env`, or this process's when `.None`), collects stdout and stderr up to
+/// `max_buffer` bytes each, and on timeout sends SIGTERM, then SIGKILL after
+/// 1 s, and gives up on the join 2 s later.
+pub fn run_cli_command(argv: Vec<str>, env: Option<Vec<str>>, timeout_ms: u64, max_buffer: u64) -> CliRun needs { std.sys.Process, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = env.clone()
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = false
+    let spawned = try std.sys.spawn_io(cmd, opts)
+    match move spawned {
+        .Err(e) => CliRun { failure: .Spawn(node_spawn_code(e.kind)) },
+        .Ok(child) => collect_cli_run(move child, started, timeout_ms, max_buffer),
+    }
+}
+
+/// Reads a started short run to its end; see `run_cli_command`.
+priv fn collect_cli_run(move child: std.sys.IoChild, started: u64, timeout_ms: u64, max_buffer: u64) -> CliRun needs { std.sys.Process, std.sys.Clock } {
+    let pid = child.pid()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let deadline = started + timeout_ms * 1_000_000
+    let failure: CliRunFailure = .None
+    let exit: Option<std.sys.Exit> = .None
+    let out_eof = false
+    let err_eof = false
+    let poll: u64 = 20_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            failure = .Timeout
+            break
+        }
+        if out.len() > max_buffer || err.len() > max_buffer {
+            failure = .MaxBuffer
+            break
+        }
+        if !out_eof {
+            let n = child.read_stdout_within(mut out, poll) catch {
+                std.sys.IoError { kind, .. } => if kind is .TimedOut || kind is .Other { .. } { 1u64 } else { 0u64 },
+            }
+            if n == 0 {
+                out_eof = true
+            }
+        }
+        if !err_eof {
+            let n = child.read_stderr_within(mut err, 0) catch {
+                std.sys.IoError { kind, .. } => if kind is .TimedOut || kind is .Other { .. } { 1u64 } else { 0u64 },
+            }
+            if n == 0 {
+                err_eof = true
+            }
+        }
+        if out_eof {
+            if (child.wait_within(if err_eof { poll } else { 0 }) ?? .None) is .Some(e) {
+                exit = .Some(e)
+                if err_eof {
+                    break
+                }
+            }
+        }
+    }
+    if failure != .None {
+        kill_quiet(pid, std.os.SIGTERM)
+        if (child.wait_within(1_000_000_000) ?? .None) is .Some(e) {
+            exit = .Some(e)
+        } else {
+            kill_quiet(pid, std.sys.SIGKILL)
+            if (child.wait_within(2_000_000_000) ?? .None) is .Some(e) {
+                exit = .Some(e)
+            } else {
+                failure = .Join
+            }
+        }
+    }
+    if exit.is_none() {
+        exit = child.wait_within(0) ?? .None
+    }
+    child.abort()
+    let end: ProcessEnd = match exit {
+        .Some(.Code { code }) => .Code(code),
+        .Some(.Signal { number }) => .Signal(number),
+        .Some(.Unknown) => .Unknown,
+        .None => .NotStarted,
+    }
+    let o = out.view_of()
+    let e = err.view_of()
+    CliRun {
+        stdout: std.text.from_utf8_lossy(o[0..std.num.min(o.len(), max_buffer)]),
+        stderr: std.text.from_utf8_lossy(e[0..std.num.min(e.len(), max_buffer)]),
+        end,
+        failure,
+        elapsed_ms: (std.sys.Clock.now() - started) / 1_000_000,
+    }
+}
+
+/// `exec(cmd)`: runs `script` through `/bin/sh -c`, inheriting the environment.
+pub fn run_shell_command(script: str, timeout_ms: u64, max_buffer: u64) -> CliRun needs { std.sys.Process, std.sys.Clock } {
+    run_cli_command(["/bin/sh", "-c", script.clone()], .None, timeout_ms, max_buffer)
+}
+
+// ---- `claude --version` (models.ts:995-1065, 1194-1277) ----
+
+/// The PATH lookup and probe budget, shared by every candidate.
+pub const CLAUDE_PROBE_TIMEOUT_MS: u64 = 45_000
+/// A PATH candidate this slow is still used, and the wait is reported.
+pub const CLAUDE_PROBE_SLOW_MS: u64 = 5_000
+/// How long a version shown in Settings may take.
+pub const CLAUDE_VERSION_READ_TIMEOUT_MS: u64 = 60_000
+/// Placeholder stubs from a failed postinstall are at most this big.
+pub const STUB_SIZE_THRESHOLD: u64 = 4096
+
+/// What `claude --version` established about a candidate.
+pub struct ClaudeProbeResult {
+    pub usable: bool,
+    pub elapsed_ms: u64 = 0,
+    pub reason: str = "",
+}
+
+/// `describeProbeFailure`: why a candidate gave no usable `--version` answer.
+pub fn describe_probe_failure(r: CliRun, timeout_ms: u64) -> str {
+    let secs = blood_meridian.adapters.js_format_number(timeout_ms.to_f64() / 1000.0)
+    match r.failure {
+        .Timeout => "no answer to `--version` within ${secs}s",
+        .Join => "Claude auth-status process cleanup is unconfirmed",
+        .MaxBuffer => "it could not be run (ERR_CHILD_PROCESS_STDIO_MAXBUFFER)",
+        .Spawn(code) => "it could not be run ($code)",
+        .None => match r.end {
+            .Code(n) => "`--version` exited with code $n",
+            .Signal(n) => "`--version` was terminated by ${signal_name(n)}",
+            _ => "Claude auth-status process did not exit successfully",
+        },
+    }
+}
+
+/// `probeClaudeVersion`: asks `candidate` for `--version`.
+pub fn probe_claude_version(candidate: str, timeout_ms: u64) -> ClaudeProbeResult needs { std.sys.Process, std.sys.Clock } {
+    let r = run_cli_command([candidate.clone(), "--version"], .None, timeout_ms, 16 * 1024)
+    if !r.succeeded() {
+        return ClaudeProbeResult { usable: false, reason: describe_probe_failure(r, timeout_ms) }
+    }
+    if blood_meridian.models.version_output_rejection(r.stdout) is .Some(reason) {
+        return ClaudeProbeResult { usable: false, reason }
+    }
+    ClaudeProbeResult { usable: true, elapsed_ms: r.elapsed_ms }
+}
+
+/// `(ms / 1000).toFixed(1)` for a whole number of milliseconds: a half-tenth
+/// rounds the way the double nearest `ms / 1000` lies, and up on an exact tie.
+pub fn seconds_to_fixed1(ms: u64) -> str {
+    let tenths = ms / 100
+    let rest = ms % 100
+    let up = if rest > 50 {
+        true
+    } else if rest < 50 {
+        false
+    } else {
+        // Exactly half a tenth: compare the double against ms/1000 exactly.
+        let d = ms.to_f64() / 1000.0
+        let bits = d.to_bits()
+        let exp = ((bits >> 52) & 0x7FF).to_i64() - 1075
+        let mant = (bits & 0x000F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000
+        // d = mant * 2^exp with exp < 0 here; compare 1000 * mant against ms * 2^-exp.
+        let k = (0 - exp).to_u64()
+        let scaled = mant * 1000
+        let q = scaled >> k
+        // toFixed picks the larger candidate on an exact tie.
+        q >= ms
+    }
+    let t = if up { tenths + 1 } else { tenths }
+    let out: str = ""
+    std.text.push_u64(mut out, t / 10)
+    out.push(".")
+    std.text.push_u64(mut out, t % 10)
+    out
+}
+
+/// `keepPathCandidate`: whether to use a PATH candidate, with the warning
+/// Meridian prints when it passes one over or waited long for it.
+pub fn keep_path_candidate(candidate: str, result: ClaudeProbeResult) -> (bool, Option<str>) {
+    if !result.usable {
+        return (false, .Some("[PROXY] Not using the claude found on PATH at $candidate: ${result.reason}. Falling back to the next Claude Code installation; set MERIDIAN_CLAUDE_PATH to choose one explicitly."))
+    }
+    if result.elapsed_ms >= CLAUDE_PROBE_SLOW_MS {
+        return (true, .Some("[PROXY] The claude found on PATH at $candidate took ${seconds_to_fixed1(result.elapsed_ms)}s to answer `--version`, likely a cold start; using it."))
+    }
+    (true, .None)
+}
+
+// ---- Executable resolution (models.ts:899-1600, claudeExecutablePreference.ts) ----
+
+/// Which resolver step found the executable; shown at startup and in `/health`.
+@derive(Copy, Eq, Show)
+pub enum ClaudeExecutableSource {
+    Env,
+    Custom,
+    Bundled,
+    PlatformPackage,
+    PathLookup,
+    LegacyCliJs,
+}
+
+/// The source's name as Meridian reports it.
+pub fn ClaudeExecutableSource.as_str(s: ClaudeExecutableSource) -> str {
+    match s {
+        .Env => "env",
+        .Custom => "custom",
+        .Bundled => "bundled",
+        .PlatformPackage => "platform-package",
+        .PathLookup => "path-lookup",
+        .LegacyCliJs => "legacy-cli-js",
+    }
+}
+
+pub struct ClaudeExecutableInfo {
+    pub path: str,
+    pub source: ClaudeExecutableSource,
+}
+
+/// The executable choice saved in Settings.
+@derive(Copy, Eq, Show)
+pub enum ClaudeExecutableMode {
+    System,
+    Bundled,
+    Custom,
+}
+
+pub struct ClaudeExecutablePreference {
+    pub mode: ClaudeExecutableMode = .System,
+    pub custom_path: Option<str> = .None,
+}
+
+/// `resolveClaudeExecutablePreference(settings.claudeExecutable,
+/// settings.claudeExecutablePath)`; a non-string value is `.None`.
+pub fn resolve_claude_executable_preference(mode: Option<str>, custom_path: Option<str>) -> ClaudeExecutablePreference {
+    if mode == .Some("bundled") {
+        return ClaudeExecutablePreference { mode: .Bundled }
+    }
+    if mode == .Some("custom") && custom_path is .Some(p) {
+        let t = blood_meridian.adapters.js_trim(p)
+        if !t.is_empty() {
+            return ClaudeExecutablePreference { mode: .Custom, custom_path: .Some(t) }
+        }
+    }
+    ClaudeExecutablePreference {}
+}
+
+/// `preferenceKey`.
+pub fn preference_key(p: ClaudeExecutablePreference) -> str {
+    match p.mode {
+        .System => "system",
+        .Bundled => "bundled",
+        .Custom => "custom:${p.custom_path.clone() ?? "undefined"}",
+    }
+}
+
+/// Where and how to look for the executable.
+pub struct ResolverInputs {
+    /// `process.env.MERIDIAN_CLAUDE_PATH`, raw (`""` counts as unset).
+    pub claude_path: Option<str> = .None,
+    pub preference: ClaudeExecutablePreference = ClaudeExecutablePreference {},
+    /// The `node_modules` directories Node would resolve packages from, in
+    /// order (Meridian's install). Empty: no packaged binary.
+    pub package_dirs: Vec<str> = [],
+    /// `process.platform` and `process.arch`.
+    pub platform: str = "darwin",
+    pub arch: str = "arm64",
+    pub probe_timeout_ms: u64 = 45_000,
+    /// The CLI's synchronous resolver: `which` without a shell, and no
+    /// legacy `cli.js` step.
+    pub sync: bool = false,
+}
+
+/// The resolver's answer and the warnings it printed.
+pub struct Resolution {
+    pub info: Option<ClaudeExecutableInfo> = .None,
+    pub warnings: Vec<str> = [],
+}
+
+/// The message when no step finds an executable.
+pub const NO_CLAUDE_EXECUTABLE: str = "Could not find Claude Code executable. Install via: npm install -g @anthropic-ai/claude-code, or set MERIDIAN_CLAUDE_PATH=/path/to/claude to point at an existing binary."
+
+/// `existsSync`, which follows symlinks.
+pub fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    if p.is_empty() {
+        return false
+    }
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))).is_ok()
+}
+
+/// `statSync(p).size`, following symlinks.
+priv fn file_size(p: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) else { return .None }
+    .Some(st.len)
+}
+
+/// `resolvePackage(specifier)`: the first package directory holding it.
+priv fn resolve_package(inputs: ResolverInputs, specifier: str) -> Option<str> needs { std.sys.Fs } {
+    for d in inputs.package_dirs {
+        let p = std.path.join(d, specifier)
+        if path_exists(p) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn dirname(p: str) -> str {
+    std.path.parent(p) ?? "."
+}
+
+/// `tryBundledBinary`: `@anthropic-ai/claude-code/bin/claude.exe`, unless it
+/// is the placeholder stub.
+pub fn try_bundled_binary(inputs: ResolverInputs) -> Option<str> needs { std.sys.Fs } {
+    let .Some(pkg) = resolve_package(inputs, "@anthropic-ai/claude-code/package.json") else { return .None }
+    let bundled = std.path.join(std.path.join(dirname(pkg), "bin"), "claude.exe")
+    if !path_exists(bundled) {
+        return .None
+    }
+    let size = file_size(bundled) ?? 0
+    if size <= STUB_SIZE_THRESHOLD {
+        return .None
+    }
+    .Some(bundled)
+}
+
+/// `tryPlatformPackage`: `@anthropic-ai/claude-code-<platform>-<arch>[-musl]`.
+pub fn try_platform_package(inputs: ResolverInputs) -> Option<str> needs { std.sys.Fs } {
+    let bin = if inputs.platform == "win32" { "claude.exe" } else { "claude" }
+    let candidates: Vec<str> = ["@anthropic-ai/claude-code-${inputs.platform}-${inputs.arch}"]
+    if inputs.platform == "linux" {
+        candidates.push("@anthropic-ai/claude-code-${inputs.platform}-${inputs.arch}-musl")
+    }
+    for pkg in candidates {
+        if resolve_package(inputs, "$pkg/package.json") is .Some(pj) {
+            let c = std.path.join(dirname(pj), bin)
+            if path_exists(c) {
+                return .Some(c)
+            }
+        }
+    }
+    .None
+}
+
+/// `tryPackaged`: the bundled binary, else the platform package.
+pub fn try_packaged(inputs: ResolverInputs) -> Option<ClaudeExecutableInfo> needs { std.sys.Fs } {
+    if try_bundled_binary(inputs) is .Some(p) {
+        return .Some(ClaudeExecutableInfo { path: p, source: .Bundled })
+    }
+    if try_platform_package(inputs) is .Some(p) {
+        return .Some(ClaudeExecutableInfo { path: p, source: .PlatformPackage })
+    }
+    .None
+}
+
+/// `existingPathCandidates`: the lookup's output lines that exist.
+pub fn existing_path_candidates(stdout: str, platform: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for raw in stdout.split("\n") {
+        let c = blood_meridian.adapters.js_trim(if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() })
+        if c.is_empty() || (platform == "win32" && c.starts_with("/")) {
+            continue
+        }
+        if path_exists(c) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// `which claude` (or `where claude`), as the async resolver (a shell, 2 s)
+/// or the sync one (`execFileSync`, 2 s) runs it.
+priv fn lookup_on_path(inputs: ResolverInputs) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let finder = if inputs.platform == "win32" { "where" } else { "which" }
+    let r = if inputs.sync { run_cli_command([finder, "claude"], .None, 2000, 64 * 1024) } else { run_shell_command("$finder claude", 2000, 64 * 1024) }
+    if r.succeeded() { .Some(r.stdout) } else { .None }
+}
+
+/// `tryPathLookup`: the first PATH candidate that answers like Claude Code,
+/// within one shared budget.
+pub fn try_path_lookup(inputs: ResolverInputs, mut warnings: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() / 1_000_000 + inputs.probe_timeout_ms
+    let .Some(stdout) = lookup_on_path(inputs) else { return .None }
+    for c in existing_path_candidates(stdout, inputs.platform) {
+        let now = std.sys.Clock.now() / 1_000_000
+        let remaining: u64 = if deadline > now { deadline - now } else { 0 }
+        if remaining == 0 {
+            warnings.push("[PROXY] Not probing the claude found on PATH at $c: the ${inputs.probe_timeout_ms / 1000}s PATH lookup/probe budget is exhausted. Falling back to the next Claude Code installation; set MERIDIAN_CLAUDE_PATH to choose one explicitly.")
+            break
+        }
+        let (keep, warn) = keep_path_candidate(c, probe_claude_version(c, remaining))
+        if warn is .Some(w) {
+            warnings.push(w.clone())
+        }
+        if keep {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// `resolveClaudeExecutableWithSource` (or `resolveClaudeExecutableSync`
+/// when `inputs.sync`): env override, Settings' custom path, then PATH and
+/// the packaged binary in the order the preference gives.
+pub fn resolve_claude_executable(inputs: ResolverInputs) -> Resolution needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let warnings: Vec<str> = []
+    if inputs.claude_path is .Some(p) && !p.is_empty() && path_exists(p) {
+        return Resolution { info: .Some(ClaudeExecutableInfo { path: p.clone(), source: .Env }) }
+    }
+    let pref = inputs.preference.clone()
+    if pref.mode == .Custom && pref.custom_path is .Some(cp) && !cp.is_empty() {
+        if path_exists(cp) {
+            return Resolution { info: .Some(ClaudeExecutableInfo { path: cp.clone(), source: .Custom }) }
+        }
+        warnings.push("[PROXY] The Claude Code executable chosen in Settings, $cp, does not exist; using the System order instead. Choose it again in Settings once it is back.")
+    }
+    if pref.mode == .Bundled {
+        if try_packaged(inputs) is .Some(info) {
+            return Resolution { info: .Some(info), warnings }
+        }
+        if try_path_lookup(inputs, mut warnings) is .Some(p) {
+            return Resolution { info: .Some(ClaudeExecutableInfo { path: p, source: .PathLookup }), warnings }
+        }
+    } else {
+        if try_path_lookup(inputs, mut warnings) is .Some(p) {
+            return Resolution { info: .Some(ClaudeExecutableInfo { path: p, source: .PathLookup }), warnings }
+        }
+        if try_packaged(inputs) is .Some(info) {
+            return Resolution { info: .Some(info), warnings }
+        }
+    }
+    // The legacy SDK cli.js step runs only under Bun (and only the async
+    // resolver); Meridian runs on Node, so it never applies.
+    Resolution { warnings }
+}
+
+/// The resolved executable, kept until the preference or
+/// `MERIDIAN_CLAUDE_PATH` changes or the file disappears
+/// (`acquireClaudeResolution`).
+pub struct ExecutableCache {
+    pub info: Option<ClaudeExecutableInfo> = .None,
+    pub key: str = "",
+}
+
+/// `JSON.stringify([preferenceKey(preference), envPath ?? null])`.
+pub fn executable_cache_key(inputs: ResolverInputs) -> str {
+    let env: str = if inputs.claude_path is .Some(p) { blood_meridian.adapters.js_quote(p) } else { "null" }
+    "[${blood_meridian.adapters.js_quote(preference_key(inputs.preference))},$env]"
+}
+
+/// `resolveClaudeExecutableInfoAsync`: the cached answer while it still
+/// applies, else a fresh resolution. Fails with Meridian's message when
+/// nothing is found.
+pub fn ExecutableCache.resolve(mut c: ExecutableCache, inputs: ResolverInputs, mut warnings: Vec<str>) -> Result<ClaudeExecutableInfo, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let key = executable_cache_key(inputs)
+    if c.key == key && c.info is .Some(info) && path_exists(info.path) {
+        return .Ok(info.clone())
+    }
+    c.info = .None
+    let r = resolve_claude_executable(inputs)
+    for w in r.warnings {
+        warnings.push(w.clone())
+    }
+    let .Some(info) = r.info else { return .Err(NO_CLAUDE_EXECUTABLE) }
+    c.info = .Some(info.clone())
+    c.key = key
+    .Ok(info)
+}
+
+/// What `readClaudeVersion` says about one executable.
+pub enum ClaudeVersionAnswer {
+    Version(str),
+    Error(str),
+}
+
+/// A version remembered per file (`claudeVersionAnswers`): ten minutes, or
+/// until the file's identity changes; at most 128 files.
+pub struct VersionCache {
+    pub paths: Vec<str> = [],
+    pub stamps: Vec<str> = [],
+    pub versions: Vec<str> = [],
+    pub at_ms: Vec<u64> = [],
+}
+
+priv fn file_stamp(p: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) else { return .None }
+    .Some("${st.dev}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}")
+}
+
+/// `readClaudeVersion`: the Claude Code version `path` reports.
+pub fn VersionCache.read(mut c: VersionCache, path: str, timeout_ms: u64, now_ms: u64) -> ClaudeVersionAnswer needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let .Some(stamp) = file_stamp(path) else { return .Error("it does not exist") }
+    for i in 0..c.paths.len() {
+        if c.paths[i] == path && c.stamps[i] == stamp && now_ms - c.at_ms[i] < 600_000 {
+            return .Version(c.versions[i].clone())
+        }
+    }
+    let r = run_cli_command([path.clone(), "--version"], .None, timeout_ms, 16 * 1024)
+    if file_stamp(path) != .Some(stamp.clone()) {
+        return .Error("executable changed during its version check; retry")
+    }
+    if !r.succeeded() {
+        return .Error(describe_probe_failure(r, timeout_ms))
+    }
+    let .Some(version) = blood_meridian.models.claude_version_from_output(r.stdout) else {
+        return .Error(blood_meridian.models.version_output_rejection(r.stdout) ?? "`--version` printed nothing")
+    }
+    if position_of(c.paths, path) is .Some(i) {
+        let _p = c.paths.remove(i) ?? ""
+        let _s = c.stamps.remove(i) ?? ""
+        let _v = c.versions.remove(i) ?? ""
+        let _a = c.at_ms.remove(i) ?? 0
+    }
+    c.paths.push(path.clone())
+    c.stamps.push(stamp)
+    c.versions.push(version.clone())
+    c.at_ms.push(now_ms)
+    if c.paths.len() > 128 {
+        let _p = c.paths.remove(0) ?? ""
+        let _s = c.stamps.remove(0) ?? ""
+        let _v = c.versions.remove(0) ?? ""
+        let _a = c.at_ms.remove(0) ?? 0
+    }
+    .Version(version)
+}
+
+priv fn position_of(v: Vec<str>, want: str) -> Option<u64> {
+    for i in 0..v.len() {
+        if v[i] == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `claudeCodePackageVersion`: the version in a Claude Code `package.json`.
+pub fn claude_code_package_version(pkg_json: str) -> Option<str> needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(pkg_json)
+    let .Some(text) = read else { return .None }
+    let .Some(v) = blood_meridian.adapters.js_parse(text) else { return .None }
+    let .Some(name) = blood_meridian.adapters.str_prop(v, "name") else { return .None }
+    if !name.starts_with("@anthropic-ai/claude-code") {
+        return .None
+    }
+    blood_meridian.adapters.str_prop(v, "version")
+}
+
+/// `packagedVersion`: the npm version a packaged binary was installed from.
+pub fn packaged_version(binary: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = dirname(binary)
+    if claude_code_package_version(std.path.join(dir, "package.json")) is .Some(v) {
+        return .Some(v)
+    }
+    claude_code_package_version(std.path.normalize(std.path.join(std.path.join(dir, ".."), "package.json")))
+}
+
+/// `bundledClaudeCodeVersion`.
+pub fn bundled_claude_code_version(inputs: ResolverInputs) -> Option<str> needs { std.sys.Fs } {
+    let .Some(pj) = resolve_package(inputs, "@anthropic-ai/claude-code/package.json") else { return .None }
+    claude_code_package_version(pj)
+}
+
+/// One choice Settings shows (`ClaudeExecutableCandidate`).
+pub struct ClaudeExecutableCandidate {
+    pub path: Option<str> = .None,
+    pub source: Option<ClaudeExecutableSource> = .None,
+    pub version: Option<str> = .None,
+    pub detail: Option<str> = .None,
+}
+
+/// `describeClaudeExecutableCandidates`: what system and bundled mode would
+/// each run, with versions. Returns `(system, bundled)`.
+pub fn describe_claude_executable_candidates(inputs: ResolverInputs, mut versions: VersionCache, now_ms: u64) -> (ClaudeExecutableCandidate, ClaudeExecutableCandidate) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let bundled: ClaudeExecutableCandidate = if try_packaged(inputs) is .Some(p) {
+        ClaudeExecutableCandidate { path: .Some(p.path.clone()), source: .Some(p.source), version: packaged_version(p.path) }
+    } else {
+        ClaudeExecutableCandidate { detail: .Some("not installed: @anthropic-ai/claude-code is missing or its postinstall did not run") }
+    }
+    let on_path: Vec<str> = []
+    let finder = if inputs.platform == "win32" { "where claude" } else { "which claude" }
+    let r = run_shell_command(finder, 2000, 64 * 1024)
+    if r.succeeded() {
+        on_path = existing_path_candidates(r.stdout, inputs.platform)
+    }
+    let first_failure: Option<str> = .None
+    for c in on_path {
+        match versions.read(c, CLAUDE_VERSION_READ_TIMEOUT_MS, now_ms) {
+            .Version(v) => return (ClaudeExecutableCandidate { path: .Some(c.clone()), source: .Some(.PathLookup), version: .Some(v) }, bundled),
+            .Error(e) => {
+                if first_failure.is_none() {
+                    first_failure = .Some("$c: $e")
+                }
+            },
+        }
+    }
+    let detail: str = if first_failure is .Some(f) { "no claude on PATH answers like Claude Code ($f)" } else { "no claude on PATH" }
+    (ClaudeExecutableCandidate { detail: .Some(detail) }, bundled)
+}
+
+// ---- `claude auth status` (claudeAuthProbe.ts, models.ts:122-897) ----
+
+/// How long a successful auth check is trusted.
+pub const AUTH_STATUS_CACHE_TTL_MS: u64 = 60_000
+/// How long one `claude auth status` may run before it is killed.
+pub const AUTH_STATUS_SPAWN_TIMEOUT_MS: u64 = 90_000
+/// How long a caller with no cached answer waits for the check in flight.
+pub const AUTH_STATUS_WAIT_MS: u64 = 5_000
+
+/// upstreamReachability.ts's `classifyConnectionFailure`: the kind of
+/// connection failure an `API Error:` line reports (`dns`, `refused`,
+/// `reset`, `unroutable`, `proxy`, `tls`, `timeout`, `connection`).
+pub fn classify_connection_failure(text: str) -> Option<str> {
+    if text.is_empty() {
+        return .None
+    }
+    let lower = blood_meridian.adapters.js_lower(text).replace("\u{2019}", "'")
+    let phrases: Vec<(str, str, bool)> = [
+        ("can't reach the api server", "dns", true),
+        ("connection refused", "refused", true),
+        ("connection dropped", "reset", true),
+        ("no internet route", "unroutable", true),
+        ("couldn't connect through your proxy", "proxy", true),
+        ("unable to connect to api: ssl", "tls", false),
+        ("unable to connect to api: self-signed", "tls", false),
+        ("unable to connect to api", "connection", true),
+    ]
+    let lines = lower.split("\n")
+    for ph in phrases {
+        for line in lines {
+            let .Some(rest) = after_api_error_prefix(line) else { continue }
+            if !rest.starts_with(ph.0) {
+                continue
+            }
+            let tail: str = rest[ph.0.len()..].clone()
+            if ph.2 {
+                if tail.len() > 0 && is_word_byte(tail.byte(0)) {
+                    continue
+                }
+            }
+            if ph.1 == "tls" {
+                return .Some("tls")
+            }
+            let code = first_paren_code(tail)
+            if code == .Some("etimedout") {
+                return .None
+            }
+            if code is .Some(c) && connection_code_kind(c) is .Some(k) {
+                return .Some(k)
+            }
+            return .Some(ph.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// The text after `[ \t]*(?:(error|claude code returned an error result|subprocess stderr):[ \t]*)*api error:[ \t]*`.
+priv fn after_api_error_prefix(line: str) -> Option<str> {
+    let s: str = line.clone()
+    loop {
+        let t: str = skip_blanks(s)
+        let stripped = for p in ["error:", "claude code returned an error result:", "subprocess stderr:"] {
+            if t.starts_with(p) {
+                s = t[p.len()..].clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !stripped {
+            s = t
+            break
+        }
+    }
+    if !s.starts_with("api error:") {
+        return .None
+    }
+    .Some(skip_blanks(s["api error:".len()..].clone()))
+}
+
+priv fn skip_blanks(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1
+    }
+    s[i..].clone()
+}
+
+/// The first `(code)` of `[a-z0-9_]+` in `s`.
+priv fn first_paren_code(s: str) -> Option<str> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '(' {
+            let j = i + 1
+            while j < s.len() && ((s.byte(j) >= 'a' && s.byte(j) <= 'z') || (s.byte(j) >= '0' && s.byte(j) <= '9') || s.byte(j) == '_') {
+                j += 1
+            }
+            if j > i + 1 && j < s.len() && s.byte(j) == ')' {
+                return .Some(s[i + 1..j].clone())
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn connection_code_kind(code: str) -> Option<str> {
+    let table: Vec<(str, str)> = [
+        ("enotfound", "dns"), ("eai_again", "dns"), ("failedtoopensocket", "dns"),
+        ("econnrefused", "refused"), ("connectionrefused", "refused"),
+        ("econnreset", "reset"), ("epipe", "reset"), ("econnaborted", "reset"), ("connectionclosed", "reset"), ("err_socket_closed", "reset"), ("und_err_socket", "reset"),
+        ("enetunreach", "unroutable"), ("enetdown", "unroutable"), ("ehostunreach", "unroutable"), ("ehostdown", "unroutable"),
+        ("und_err_connect_timeout", "timeout"), ("err_proxy_tunnel", "proxy"),
+    ]
+    for e in table {
+        if e.0 == code {
+            return .Some(e.1.clone())
+        }
+    }
+    .None
+}
+
+/// `readClaudeAuthStatus`'s verdict on a finished `claude auth status`.
+pub enum AuthProbe {
+    Verified { logged_in: bool, payload: std.json.Value },
+    Unverified { reason: str, connection_failure: Option<str> },
+}
+
+/// claudeAuthProbe.ts's `readClaudeAuthStatus`.
+pub fn read_claude_auth_status(exit_code: u8, stdout: str, stderr: str) -> AuthProbe {
+    let cf = classify_connection_failure(stderr) ?? classify_connection_failure(stdout) ?? ""
+    if !cf.is_empty() {
+        return .Unverified { reason: "provider connection failure ($cf)", connection_failure: .Some(cf) }
+    }
+    let .Some(raw) = blood_meridian.adapters.js_parse(stdout) else {
+        return .Unverified { reason: if exit_code == 0 { "`claude auth status` answered with output that is not JSON" } else { "`claude auth status` exited with code $exit_code" }, connection_failure: .None }
+    }
+    let logged: Option<bool> = if raw.is_object() && raw.get_view("loggedIn") is .Some(l) { l.as_bool() } else { .None }
+    if exit_code != 0 && !(exit_code == 1 && logged == .Some(false)) {
+        let reported: str = if logged is .Some(b) { " reporting loggedIn: ${if b { "true" } else { "false" }}" } else { "" }
+        return .Unverified { reason: "`claude auth status` exited with code $exit_code$reported", connection_failure: .None }
+    }
+    let .Some(b) = logged else {
+        return .Unverified { reason: "`claude auth status` did not report a boolean loggedIn", connection_failure: .None }
+    }
+    .Verified { logged_in: b, payload: raw }
+}
+
+/// What one `claude auth status` run established (`startAuthStatusRefresh`).
+pub enum AuthCheck {
+    /// Exit 0 with JSON: the parsed answer.
+    Answered(std.json.Value),
+    /// Exit 1 with a complete `loggedIn: false`: a logout.
+    LoggedOut,
+    /// No usable answer, and why, in Meridian's words.
+    Failed(str),
+}
+
+/// `describeAuthStatusFailure` for a run that did not answer.
+pub fn describe_auth_status_failure(r: CliRun) -> str {
+    match r.failure {
+        .Timeout => "no answer within ${AUTH_STATUS_SPAWN_TIMEOUT_MS / 1000}s, so the check was killed",
+        .Join => "Claude auth-status process cleanup is unconfirmed; no replacement check will start",
+        .MaxBuffer => "could not run `claude auth status` (ERR_CHILD_PROCESS_STDIO_MAXBUFFER)",
+        .Spawn(code) => "could not run `claude auth status` ($code)",
+        .None => match r.end {
+            .Signal(n) => "`claude auth status` was terminated by ${signal_name(n)}",
+            .Code(n) => "`claude auth status` exited with code $n",
+            _ => "Claude auth-status process did not exit successfully",
+        },
+    }
+}
+
+/// Runs `claude auth status` with `executable` (or reports the resolver's
+/// failure), in this process's environment plus `env_overrides`.
+pub fn run_auth_status_check(executable: Result<str, str>, parent_env: JsEnv, env_overrides: Option<JsEnv>) -> AuthCheck needs { std.sys.Process, std.sys.Clock } {
+    let path = match executable {
+        .Ok(p) => p.clone(),
+        .Err(e) => {
+            let first = (e.split("\n"))[0].clone()
+            return .Failed(blood_meridian.models.js_slice_utf16(first, 200))
+        },
+    }
+    let env: Option<Vec<str>> = if env_overrides is .Some(o) {
+        let merged = JsEnv { names: parent_env.names.clone(), values: parent_env.values.clone() }
+        merged.spread(o)
+        .Some(merged.entries())
+    } else {
+        .None
+    }
+    let r = run_cli_command([path, "auth", "status"], env, AUTH_STATUS_SPAWN_TIMEOUT_MS, 1024 * 1024)
+    if r.succeeded() {
+        if blood_meridian.adapters.js_parse(r.stdout) is .Some(v) {
+            return .Answered(v)
+        }
+        return .Failed("`claude auth status` answered with output that is not JSON")
+    }
+    if r.failure == .None && r.end is .Code(n) && n != 0 {
+        return match read_claude_auth_status(n, r.stdout, r.stderr) {
+            .Verified { .. } => .LoggedOut,
+            .Unverified { reason, .. } => .Failed(reason),
+        }
+    }
+    .Failed(describe_auth_status_failure(r))
+}
+
+/// One account's cached auth status (`AuthCache`).
+pub struct AuthCacheEntry {
+    pub status: Option<std.json.Value> = .None,
+    pub last_known_good: Option<std.json.Value> = .None,
+    pub at_ms: u64 = 0,
+    pub is_failure: bool = false,
+    pub failures: u64 = 0,
+    pub last_success_at_ms: u64 = 0,
+    /// The credential file's mtime when read-only credentials apply, else 0.
+    pub cred_mtime_ms: u64 = 0,
+    /// A refresh is running for this account.
+    pub refreshing: bool = false,
+}
+
+/// What a caller does on `getClaudeAuthStatusAsync`.
+pub enum AuthLookup {
+    /// A fresh answer: return it.
+    Fresh(Option<std.json.Value>),
+    /// Stale or missing. Return `previous` when it is `.Some` (stale while
+    /// revalidate); otherwise wait up to `AUTH_STATUS_WAIT_MS` for the
+    /// refresh. Start the refresh only when `start` (one at a time).
+    Refresh { previous: Option<std.json.Value>, start: bool },
+}
+
+/// Per-account auth caches; the default account is the key `""`.
+pub struct AuthStatusCache {
+    pub entries: Map<str, AuthCacheEntry> = Map.new(),
+    pub warned: Map<str, str> = Map.new(),
+}
+
+/// `authContextLabel`.
+pub fn auth_context_label(profile_id: Option<str>) -> str {
+    if profile_id is .Some(p) && !p.is_empty() { "profile \"$p\"" } else { "the default account" }
+}
+
+priv fn cache_key(profile_id: Option<str>) -> str {
+    if profile_id is .Some(p) { p.clone() } else { "" }
+}
+
+/// `getAuthCacheInfo`: `(lastCheckedAt, lastSuccessAt, isFailure)`.
+pub fn AuthStatusCache.info(c: AuthStatusCache, profile_id: Option<str>) -> (u64, u64, bool) {
+    let .Some(e) = c.entries.get_view(cache_key(profile_id)) else { return (0, 0, false) }
+    (e.at_ms, e.last_success_at_ms, e.is_failure)
+}
+
+/// Decides what a lookup at `now_ms` does, marking the refresh started.
+pub fn AuthStatusCache.lookup(mut c: AuthStatusCache, profile_id: Option<str>, now_ms: u64, cred_mtime_ms: u64) -> AuthLookup {
+    let key = cache_key(profile_id)
+    let e = c.entries.remove(key) ?? AuthCacheEntry {}
+    let ttl = if e.is_failure { blood_meridian.models.auth_status_failure_ttl_ms(e.failures) } else { AUTH_STATUS_CACHE_TTL_MS }
+    let previous: Option<std.json.Value> = if e.status.is_some() { e.status.clone() } else { e.last_known_good.clone() }
+    if e.at_ms > 0 && now_ms - e.at_ms < ttl && cred_mtime_ms == e.cred_mtime_ms {
+        c.entries.insert(key, move e)
+        return .Fresh(previous)
+    }
+    let start = !e.refreshing
+    e.refreshing = true
+    c.entries.insert(key, move e)
+    .Refresh { previous, start }
+}
+
+/// `expireAuthStatusCache`: the next lookup refreshes; last known good stays.
+pub fn AuthStatusCache.expire(mut c: AuthStatusCache) {
+    c.entries.for_each_mut { _k, mut e => e.at_ms = 0 }
+}
+
+/// Records a finished refresh and returns the answer for whoever waited,
+/// plus the warnings Meridian prints.
+pub fn AuthStatusCache.finish(mut c: AuthStatusCache, profile_id: Option<str>, move check: AuthCheck, now_ms: u64, started_ms: u64, cred_mtime_ms: u64) -> (Option<std.json.Value>, Vec<str>) {
+    let key = cache_key(profile_id)
+    let label = auth_context_label(profile_id)
+    let warnings: Vec<str> = []
+    let e = c.entries.remove(key) ?? AuthCacheEntry {}
+    e.refreshing = false
+    let ever_answered = e.last_known_good.is_some()
+    let answer: Option<std.json.Value> = match move check {
+        .Answered(v) => {
+            let _w = c.warned.remove(key)
+            let elapsed = now_ms - started_ms
+            if e.failures > 0 {
+                let s = if e.failures == 1 { "" } else { "s" }
+                warnings.push("[PROXY] Verified Claude auth status for $label after ${e.failures} failed check$s (this one took ${seconds_to_fixed1(elapsed)}s)")
+            } else if !ever_answered && elapsed > AUTH_STATUS_WAIT_MS {
+                warnings.push("[PROXY] Claude auth status for $label took ${seconds_to_fixed1(elapsed)}s to answer; it read as unverified until then")
+            }
+            e.status = .Some(v.clone())
+            e.last_known_good = .Some(v.clone())
+            e.at_ms = now_ms
+            e.is_failure = false
+            e.failures = 0
+            e.last_success_at_ms = now_ms
+            e.cred_mtime_ms = cred_mtime_ms
+            .Some(v)
+        },
+        .LoggedOut => {
+            let base: std.json.Value = e.last_known_good.clone() ?? blood_meridian.adapters.obj([])
+            let status = blood_meridian.adapters.with_prop(base, "loggedIn", .Bool(false))
+            warnings.push("[PROXY] Claude auth status for $label exited with code 1 reporting loggedIn: false; login required")
+            e.status = .Some(status.clone())
+            e.last_known_good = .Some(status.clone())
+            e.at_ms = now_ms
+            e.is_failure = false
+            e.failures = 0
+            e.cred_mtime_ms = cred_mtime_ms
+            .Some(status)
+        },
+        .Failed(reason) => {
+            let failures = e.failures + 1
+            let retry = blood_meridian.models.auth_status_failure_ttl_ms(failures)
+            let quiet = c.warned.get_view(key) is .Some(prev) && prev == reason && (failures & (failures - 1)) != 0
+            c.warned.insert(key.clone(), reason.clone())
+            if !quiet {
+                let serving = if ever_answered { "serving the last known status" } else { "no status known yet" }
+                warnings.push("[PROXY] Could not verify Claude auth status for $label: $reason ($failures in a row; $serving; next check in ${(retry + 500) / 1000}s)")
+            }
+            e.is_failure = true
+            e.failures = failures
+            e.at_ms = now_ms
+            e.status = .None
+            e.cred_mtime_ms = cred_mtime_ms
+            e.last_known_good.clone()
+        },
+    }
+    c.entries.insert(key, move e)
+    (answer, warnings)
+}
+
+/// The `loggedIn`, `subscriptionType` and `email` of a cached status.
+pub fn auth_status_fields(status: std.json.Value) -> (Option<bool>, Option<str>, Option<str>) {
+    let logged: Option<bool> = if status.get_view("loggedIn") is .Some(l) { l.as_bool() } else { .None }
+    (logged, blood_meridian.adapters.str_prop(status, "subscriptionType"), blood_meridian.adapters.str_prop(status, "email"))
+}

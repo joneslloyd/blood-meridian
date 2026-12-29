@@ -1,0 +1,165 @@
+namespace blood_meridian.transport
+
+// The Claude CLI checks against the shell fixtures in test-fixtures/transport/.
+// The real Claude CLI is never run.
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.path.resolve("test-fixtures/transport/$name")?
+}
+
+test "toFixed(1) matches Node, ties included" {
+    let cases: Vec<(u64, str)> = [(1250, "1.3"), (1050, "1.1"), (1150, "1.1"), (2050, "2.0"), (4950, "5.0"), (5000, "5.0"), (12345, "12.3"), (999, "1.0"), (50, "0.1"), (150, "0.1")]
+    for c in cases {
+        assert seconds_to_fixed1(c.0) == c.1
+    }
+}
+
+test "the executable preference reads Settings the way Meridian does" {
+    assert resolve_claude_executable_preference(.Some("bundled"), .None).mode == .Bundled
+    let custom = resolve_claude_executable_preference(.Some("custom"), .Some("  /x/claude "))
+    assert custom.mode == .Custom && custom.custom_path == .Some("/x/claude")
+    assert resolve_claude_executable_preference(.Some("custom"), .Some("   ")).mode == .System
+    assert resolve_claude_executable_preference(.Some("odd"), .None).mode == .System
+    assert preference_key(custom) == "custom:/x/claude"
+    let inputs = ResolverInputs { preference: custom }
+    assert executable_cache_key(inputs) == "[\"custom:/x/claude\",null]"
+    assert executable_cache_key(ResolverInputs { claude_path: .Some("/c") }) == "[\"system\",\"/c\"]"
+}
+
+test "keepPathCandidate warns on a rejected or slow candidate" {
+    let (keep, warn) = keep_path_candidate("/a/claude", ClaudeProbeResult { usable: false, reason: "`--version` exited with code 2" })
+    assert !keep
+    assert warn == .Some("[PROXY] Not using the claude found on PATH at /a/claude: `--version` exited with code 2. Falling back to the next Claude Code installation; set MERIDIAN_CLAUDE_PATH to choose one explicitly.")
+    let (slow_keep, slow_warn) = keep_path_candidate("/a/claude", ClaudeProbeResult { usable: true, elapsed_ms: 6250 })
+    assert slow_keep
+    assert slow_warn == .Some("[PROXY] The claude found on PATH at /a/claude took 6.3s to answer `--version`, likely a cold start; using it.")
+    assert keep_path_candidate("/a/claude", ClaudeProbeResult { usable: true, elapsed_ms: 10 }).1.is_none()
+}
+
+test "connection failures are classified from API Error lines only" {
+    assert classify_connection_failure("API Error: Connection refused (ECONNREFUSED)") == .Some("refused")
+    assert classify_connection_failure("Error: API Error: Unable to connect to API (ENOTFOUND)") == .Some("dns")
+    assert classify_connection_failure("x\n  api error: unable to connect to api: SSL handshake") == .Some("tls")
+    assert classify_connection_failure("API Error: Unable to connect to API (ETIMEDOUT)").is_none()
+    assert classify_connection_failure("my database said connection refused").is_none()
+    assert classify_connection_failure("API Error: Can\u{2019}t reach the API server").is_some()
+}
+
+test "readClaudeAuthStatus separates logouts from failures" {
+    assert read_claude_auth_status(0, "{\"loggedIn\":true}", "") is .Verified { logged_in, .. } && logged_in
+    assert read_claude_auth_status(1, "{\"loggedIn\":false}", "") is .Verified { logged_in, .. } && !logged_in
+    assert read_claude_auth_status(1, "{\"loggedIn\":true}", "") is .Unverified { reason, .. } && reason == "`claude auth status` exited with code 1 reporting loggedIn: true"
+    assert read_claude_auth_status(2, "nope", "") is .Unverified { reason, .. } && reason == "`claude auth status` exited with code 2"
+    assert read_claude_auth_status(0, "nope", "") is .Unverified { reason, .. } && reason == "`claude auth status` answered with output that is not JSON"
+    assert read_claude_auth_status(0, "{}", "") is .Unverified { reason, .. } && reason == "`claude auth status` did not report a boolean loggedIn"
+    assert read_claude_auth_status(1, "", "API Error: Connection dropped (ECONNRESET)") is .Unverified { reason, .. } && reason == "provider connection failure (reset)"
+}
+
+test "the auth cache serves fresh answers, revalidates stale ones, and backs off failures" {
+    let c = AuthStatusCache {}
+    assert c.lookup(.None, 1000, 0) is .Refresh { previous, start } && previous.is_none() && start
+    assert c.lookup(.None, 1001, 0) is .Refresh { start, .. } && !start
+    let good = std.json.Value.parse("{\"loggedIn\":true,\"subscriptionType\":\"max\"}") ?? .Null
+    let (answer, warns) = c.finish(.None, .Answered(good), 2000, 1000, 0)
+    assert answer.is_some() && warns.is_empty()
+    assert c.lookup(.None, 61_999, 0) is .Fresh(_)
+    assert c.lookup(.None, 62_000, 0) is .Refresh { previous, start } && previous.is_some() && start
+    let (kept, w1) = c.finish(.None, .Failed("`claude auth status` exited with code 5"), 63_000, 62_000, 0)
+    assert kept.is_some()
+    assert w1 == ["[PROXY] Could not verify Claude auth status for the default account: `claude auth status` exited with code 5 (1 in a row; serving the last known status; next check in 5s)"]
+    assert c.info(.None) == (63_000u64, 2000u64, true)
+    assert c.lookup(.None, 67_999, 0) is .Fresh(_)
+    assert c.lookup(.None, 68_000, 0) is .Refresh { .. }
+    let (_k2, w2) = c.finish(.None, .Failed("`claude auth status` exited with code 5"), 69_000, 68_000, 0)
+    assert w2.len() == 1
+    assert c.lookup(.None, 79_000, 0) is .Refresh { .. }
+    let (_k3, w3) = c.finish(.None, .Failed("`claude auth status` exited with code 5"), 80_000, 79_000, 0)
+    assert w3.is_empty()
+    assert c.lookup(.None, 100_000, 0) is .Refresh { .. }
+    let (back, w4) = c.finish(.None, .Answered(std.json.Value.parse("{\"loggedIn\":true}") ?? .Null), 101_500, 100_000, 0)
+    assert back.is_some()
+    assert w4 == ["[PROXY] Verified Claude auth status for the default account after 3 failed checks (this one took 1.5s)"]
+}
+
+test "a logout keeps the last known fields with loggedIn false" {
+    let c = AuthStatusCache {}
+    let _l = c.lookup(.Some("work"), 1, 0)
+    let _a = c.finish(.Some("work"), .Answered(std.json.Value.parse("{\"loggedIn\":true,\"email\":\"e\"}") ?? .Null), 2, 1, 0)
+    c.expire()
+    assert c.lookup(.Some("work"), 3, 0) is .Refresh { .. }
+    let (status, warns) = c.finish(.Some("work"), .LoggedOut, 4, 3, 0)
+    let .Some(s) = status else {
+        assert false
+        return
+    }
+    assert auth_status_fields(s) == (.Some(false), .None, .Some("e"))
+    assert warns == ["[PROXY] Claude auth status for profile \"work\" exited with code 1 reporting loggedIn: false; login required"]
+}
+
+test "version probes accept Claude Code and explain everything else" {
+    provide { std.sys.Host } {
+        let ok = probe_claude_version(fixture("fake-version")?, 10_000)
+        assert ok.usable
+        let other = probe_claude_version(fixture("fake-not-claude")?, 10_000)
+        assert !other.usable && other.reason == "`--version` printed \"some-other-tool 1.0\", which is not a Claude Code version"
+        let broken = probe_claude_version(fixture("fake-broken")?, 10_000)
+        assert !broken.usable && broken.reason == "`--version` exited with code 2"
+        let missing = probe_claude_version("/nonexistent/claude", 10_000)
+        assert !missing.usable && missing.reason == "it could not be run (ENOENT)"
+        let versions = VersionCache {}
+        assert versions.read(fixture("fake-version")?, 10_000, 1) is .Version(v) && v == "2.1.284"
+        assert versions.read("/nonexistent/claude", 10_000, 1) is .Error(e) && e == "it does not exist"
+    }
+}
+
+test "resolution: env override, custom path, then the packaged binary" {
+    provide { std.sys.Host } {
+        let fake = fixture("fake-version")?
+        let env = resolve_claude_executable(ResolverInputs { claude_path: .Some(fake.clone()) })
+        assert env.info is .Some(i) && i.source == .Env && i.path == fake
+        let custom = resolve_claude_executable(ResolverInputs { claude_path: .Some("/nonexistent/claude"), preference: ClaudeExecutablePreference { mode: .Custom, custom_path: .Some(fake.clone()) } })
+        assert custom.info is .Some(i) && i.source == .Custom
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.path.parent(dir.join("probe")?) ?? ""
+        let pkg = std.path.join(root, "@anthropic-ai/claude-code-darwin-arm64")
+        std.sys.Fs.make_dir_all(pkg)?
+        std.sys.Fs.write(std.path.join(pkg, "package.json"), std.bytes.of_str("{\"name\":\"@anthropic-ai/claude-code-darwin-arm64\",\"version\":\"2.1.284\"}"))?
+        std.sys.Fs.write(std.path.join(pkg, "claude"), std.bytes.of_str("x"))?
+        let stub = std.path.join(root, "@anthropic-ai/claude-code/bin")
+        std.sys.Fs.make_dir_all(stub)?
+        std.sys.Fs.write(std.path.join(root, "@anthropic-ai/claude-code/package.json"), std.bytes.of_str("{}"))?
+        std.sys.Fs.write(std.path.join(stub, "claude.exe"), std.bytes.of_str("stub"))?
+        let inputs = ResolverInputs { preference: ClaudeExecutablePreference { mode: .Custom, custom_path: .Some("/gone/claude") }, package_dirs: [root.clone()], platform: "darwin", arch: "arm64" }
+        let packaged = try_packaged(inputs)
+        assert packaged is .Some(i) && i.source == .PlatformPackage && i.path == std.path.join(pkg, "claude")
+        assert packaged_version(std.path.join(pkg, "claude")) == .Some("2.1.284")
+        let bundled = resolve_claude_executable(ResolverInputs { preference: ClaudeExecutablePreference { mode: .Bundled }, package_dirs: [root.clone()] })
+        assert bundled.info is .Some(i) && i.source == .PlatformPackage
+        let cache = ExecutableCache {}
+        let warnings: Vec<str> = []
+        assert cache.resolve(ResolverInputs { claude_path: .Some(fake.clone()) }, mut warnings) is .Ok(i) && i.path == fake
+        assert cache.resolve(ResolverInputs { claude_path: .Some("/nonexistent/claude"), package_dirs: [] , probe_timeout_ms: 0 }, mut warnings) is .Err(e) && e == NO_CLAUDE_EXECUTABLE
+    }
+}
+
+test "claude auth status runs through the resolved executable" {
+    provide { std.sys.Host } {
+        let fake = fixture("fake-auth")?
+        let parent = JsEnv.from_pairs([("PATH", "/usr/bin:/bin")])
+        assert auth_with(fake, parent, "in") is .Answered(v) && auth_status_fields(v).1 == .Some("max")
+        assert auth_with(fake, parent, "out") is .LoggedOut
+        assert auth_with(fake, parent, "conn") is .Failed(r) && r == "provider connection failure (refused)"
+        assert auth_with(fake, parent, "garbage") is .Failed(r) && r == "`claude auth status` answered with output that is not JSON"
+        assert auth_with(fake, parent, "crash") is .Failed(r) && r == "`claude auth status` exited with code 5"
+        assert run_auth_status_check(.Err(NO_CLAUDE_EXECUTABLE), parent, .None) is .Failed(r) && r == js_slice_200(NO_CLAUDE_EXECUTABLE)
+    }
+}
+
+priv fn auth_with(fake: str, parent: JsEnv, mode: str) -> AuthCheck needs { std.sys.Process, std.sys.Clock } {
+    run_auth_status_check(.Ok(fake.clone()), parent, .Some(JsEnv.from_pairs([("FAKE_AUTH_MODE", mode.clone())])))
+}
+
+priv fn js_slice_200(s: str) -> str {
+    blood_meridian.models.js_slice_utf16(s, 200)
+}

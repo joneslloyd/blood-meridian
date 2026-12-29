@@ -1,0 +1,289 @@
+namespace blood_meridian.transport
+
+// The runner against `test-fixtures/transport/fake-claude`, a Bun script that
+// speaks the CLI side of the protocol and logs its argv, env and stdin. The
+// real Claude CLI is never run.
+
+priv const FAKE_CLI: str = "test-fixtures/transport/fake-claude"
+
+/// Answers hooks and MCP requests the way reference.ts's callbacks did.
+priv layer ControlHandler.Scripted: ControlHandler {
+    fn hook_callback(call: HookCall) -> Result<Option<std.json.Value>, str> {
+        if call.binding.hook == HookRef.Client(0) {
+            return .Ok(.Some(blood_meridian.adapters.obj([("decision", blood_meridian.adapters.jstr("block")), ("reason", blood_meridian.adapters.jstr("captured"))])))
+        }
+        .Err("unexpected hook")
+    }
+
+    fn is_forwarded_tool_use(_tool_use_id: str) -> bool {
+        false
+    }
+
+    fn mcp_request(_server: str, message: std.json.Value) -> Result<std.json.Value, str> {
+        let id: std.json.Value = if message.get_view("id") is .Some(i) { i.to_owned() } else { .Null }
+        let err = blood_meridian.adapters.obj([("code", std.json.Value.from_i64(-32601)), ("message", blood_meridian.adapters.jstr("Method not found"))])
+        .Ok(blood_meridian.adapters.obj([("jsonrpc", blood_meridian.adapters.jstr("2.0")), ("id", id), ("error", err)]))
+    }
+
+    fn mcp_notification(_server: str, _message: std.json.Value) {}
+}
+
+/// What the test thread does when the first stream event arrives.
+@derive(Copy, Eq)
+priv enum React {
+    Nothing,
+    Interrupt,
+    Close,
+}
+
+/// A plan that runs the fake CLI in `mode`, logging to `log`.
+priv fn fake_plan(mode: str, log: str, extra: Vec<(str, str)>, move prompt: PromptInput, hooks: bool) -> QueryPlan needs { std.sys.Fs } fails { std.sys.IoError, OptionsRejected } {
+    let env = JsEnv.from_pairs([("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"), ("HOME", "/home/fake"), ("FAKE_CLI_LOG", log.clone()), ("FAKE_CLI_MODE", mode.clone())])
+    for p in extra {
+        env.set_str(p.0, p.1)
+    }
+    let o = SdkOptions {
+        path_to_claude_code_executable: std.path.resolve(FAKE_CLI)?,
+        cwd: "/tmp", model: "sonnet", max_turns: 1.0, system_prompt: .Text("s"), settings: "{}", env,
+        sdk_mcp_servers: ["srv"],
+        hooks: if hooks { .Some([HookEvent { event: "PreToolUse", matchers: [HookMatcher { matcher: .Some(""), hooks: [HookRef.Client(0)] }] }]) } else { .None },
+    }
+    plan_query(o, move prompt)?
+}
+
+/// Runs `plan` on a pool thread and returns every event, reacting once to
+/// the first stream event.
+priv fn run_fake(plan: QueryPlan, react: React) -> Vec<TransportEvent> needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, ControlHandler } {
+    let commands = std.sync.Channel.new<TransportCommand>(0)
+    let events = std.sync.Channel.new<TransportEvent>(0)
+    let got: Vec<TransportEvent> = []
+    scope {
+        let task = fork {
+            provide { TransportWake.Quiet } {
+                run_query(plan, commands, events, RunnerSettings {})
+            }
+        }
+        let reacted = false
+        loop {
+            let ev = events.recv() catch {
+                std.sync.ChannelClosed {} => break,
+            }
+            if !reacted && ev is .Message(m) && m.kind == .StreamEvent {
+                reacted = true
+                if react == .Interrupt {
+                    let _s = commands.send(.Request { tag: 1, request: blood_meridian.adapters.obj([("subtype", blood_meridian.adapters.jstr("interrupt"))]), timeout_ms: 5000 })
+                } else if react == .Close {
+                    let _s = commands.send(.Close)
+                }
+            }
+            let done = ev is .Finished(_)
+            got.push(move ev)
+            if done {
+                break
+            }
+        }
+        task.join_ok()
+    }
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+    got
+}
+
+priv fn finish_of(events: Vec<TransportEvent>) -> TransportFinish {
+    for e in events {
+        if e is .Finished(f) {
+            return f.clone()
+        }
+    }
+    TransportFinish { error: .Some("no Finished event") }
+}
+
+priv fn message_types(events: Vec<TransportEvent>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events {
+        if e is .Message(m) {
+            out.push(m.type_name.clone())
+        }
+    }
+    out
+}
+
+priv fn stderr_text(events: Vec<TransportEvent>) -> str {
+    let out: str = ""
+    for e in events {
+        if e is .Stderr(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// The fake CLI's log records of `kind`.
+priv fn log_records(path: str, kind: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<std.json.Value> = []
+    for l in std.sys.Fs.read_text(path)?.lines() {
+        if blood_meridian.adapters.js_parse(l) is .Some(v) && blood_meridian.adapters.str_prop(v, "kind") == .Some(kind.clone()) {
+            out.push(v)
+        }
+    }
+    out
+}
+
+test "a full turn: initialize, a hook callback, an MCP request, messages, clean exit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ControlHandler.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let log = dir.join("cli.log")?
+        let plan = fake_plan("hooks", log, [], .Text("hello"), true)?
+        let events = run_fake(plan, .Nothing)
+        let f = finish_of(events)
+        assert f.error.is_none()
+        assert f.end == .Code(0)
+        assert f.joined
+        assert message_types(events) == ["system", "stream_event", "assistant", "rate_limit_event", "result"]
+        let init_ok = false
+        for e in events {
+            if e is .Initialized { ok, .. } {
+                init_ok = ok
+            }
+        }
+        assert init_ok
+        let stdin = log_records(log, "stdin")?
+        assert stdin.len() == 4
+        assert blood_meridian.adapters.str_prop(stdin[2], "line") == .Some("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"cli_req_0\",\"response\":{\"decision\":\"block\",\"reason\":\"captured\"}}}")
+        assert blood_meridian.adapters.str_prop(stdin[3], "line") == .Some("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"cli_req_1\",\"response\":{\"mcp_response\":{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}}}}")
+        assert log_records(log, "stdin-end")?.len() == 1
+        let spawn = log_records(log, "spawn")?
+        assert spawn.len() == 1
+        assert blood_meridian.adapters.str_prop(spawn[0], "cwd") == .Some("/private/tmp") || blood_meridian.adapters.str_prop(spawn[0], "cwd") == .Some("/tmp")
+    }
+}
+
+test "the passthrough reference case sends the TS SDK's argv, env and every stdin line" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ControlHandler.Scripted } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let log = dir.join("cli.log")?
+        let c = reference_case("passthrough-resume")?
+        let ctx = reference_ctx("passthrough-resume", c)?
+        ctx.claude_executable = std.path.resolve(FAKE_CLI)?
+        ctx.env_overrides.set_str("FAKE_CLI_LOG", log)
+        ctx.env_overrides.set_str("FAKE_CLI_MODE", "hooks")
+        let o = build_query_options(ctx, ProcessSwitches {})?
+        let prompt = c.get("inputs")?.get("prompt")?
+        let msgs: Vec<std.json.Value> = []
+        for i in 0..prompt.len() {
+            msgs.push(prompt.at(i)?)
+        }
+        let plan = plan_query(o, .Messages(msgs))?
+        let events = run_fake(plan, .Nothing)
+        assert finish_of(events).error.is_none()
+        let want = reference_stdin(c)?
+        let stdin = log_records(log, "stdin")?
+        assert stdin.len() == want.len()
+        for i in 0..stdin.len() {
+            let line = blood_meridian.adapters.str_prop(stdin[i], "line") ?? ""
+            let normalized: str = if i == 0 {
+                let close = blood_meridian.adapters.find_from(line, "\",", 15)
+                let r: str = "{\"request_id\":\"ID"
+                r.push(line[close..])
+                r
+            } else {
+                line.clone()
+            }
+            assert normalized == want[i]
+        }
+        let spawn = log_records(log, "spawn")?
+        let want_args = str_list(c.get("spawn")?.get("args")?)
+        assert str_list(spawn[0].get("argv")?) == want_args
+        let want_names = env_of(c.get("spawn")?.get("env")?).defined_names()
+        want_names.push("FAKE_CLI_LOG")
+        want_names.push("FAKE_CLI_MODE")
+        assert str_list(spawn[0].get("envOrder")?) == want_names
+    }
+}
+
+test "an interrupt is answered and the turn ends with an error result" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ControlHandler.Refuse } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let log = dir.join("cli.log")?
+        let events = run_fake(fake_plan("slow", log, [], .Text("go"), false)?, .Interrupt)
+        let replied = false
+        for e in events {
+            if e is .Replied { tag, ok, .. } && tag == 1 && ok {
+                replied = true
+            }
+        }
+        assert replied
+        let f = finish_of(events)
+        assert f.error.is_none()
+        assert f.last_error_result_text == .Some("interrupted")
+        let lines = log_records(log, "stdin")?
+        assert lines.len() == 3
+        let third = blood_meridian.adapters.str_prop(lines[2], "line") ?? ""
+        assert third.starts_with("{\"request_id\":\"")
+        assert third.ends_with("\",\"type\":\"control_request\",\"request\":{\"subtype\":\"interrupt\"}}")
+    }
+}
+
+test "a crash surfaces its stderr and exit code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ControlHandler.Refuse } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let log = dir.join("cli.log")?
+        let events = run_fake(fake_plan("crash", log, [("FAKE_CLI_STDERR", "fatal: boom\n")], .Text("go"), false)?, .Nothing)
+        let f = finish_of(events)
+        assert f.error == .Some("Claude Code process exited with code 3")
+        assert f.end == .Code(3)
+        assert stderr_text(events) == "fatal: boom\n"
+    }
+}
+
+test "a 1 MiB line in small CRLF chunks arrives whole and non-JSON lines are skipped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ControlHandler.Refuse } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let log = dir.join("cli.log")?
+        let events = run_fake(fake_plan("longline", log, [], .Text("go"), false)?, .Nothing)
+        assert finish_of(events).error.is_none()
+        assert message_types(events) == ["system", "stream_event", "assistant", "rate_limit_event", "result"]
+        for e in events {
+            if e is .Message(m) && m.kind == .Assistant {
+                let text = blood_meridian.adapters.js_stringify(m.raw)
+                assert text.len() > 1048576
+            }
+        }
+    }
+}
+
+test "close escalates to SIGKILL when the CLI ignores SIGTERM" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ControlHandler.Refuse } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let log = dir.join("cli.log")?
+        let started = std.sys.Clock.now()
+        let events = run_fake(fake_plan("slow", log, [("FAKE_CLI_IGNORE_TERM", "1")], .Text("go"), false)?, .Close)
+        let f = finish_of(events)
+        let took_ms = (std.sys.Clock.now() - started) / 1_000_000
+        assert f.closed
+        assert f.joined
+        assert f.end == .Signal(9)
+        assert f.error.is_none()
+        assert took_ms >= 2200 && took_ms < 7000
+        assert log_records(log, "sigterm-ignored")?.len() == 1
+        assert log_records(log, "stdin-end")?.len() == 1
+    }
+}
+
+test "the gate's failure exits: missing cwd and missing command" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ControlHandler.Refuse } {
+        let o = SdkOptions { path_to_claude_code_executable: "/nonexistent/claude", cwd: "/tmp", model: "m", max_turns: 1.0, system_prompt: .Text("s"), settings: "{}", env: JsEnv.from_pairs([("PATH", "/usr/bin:/bin")]) }
+        let missing_cmd = run_fake(plan_query(o, .Text("x"))?, .Nothing)
+        assert finish_of(missing_cmd).error == .Some("Claude Code process exited with code 127")
+        assert stderr_text(missing_cmd) == "env: /nonexistent/claude: No such file or directory\n"
+        let p = SdkOptions { path_to_claude_code_executable: "/bin/cat", cwd: "/nonexistent-dir", model: "m", max_turns: 1.0, system_prompt: .Text("s"), settings: "{}", env: JsEnv.new() }
+        let missing_cwd = run_fake(plan_query(p, .Text("x"))?, .Nothing)
+        assert finish_of(missing_cwd).end == .Code(72)
+    }
+}

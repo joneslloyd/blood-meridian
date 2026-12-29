@@ -1,0 +1,416 @@
+namespace blood_meridian.transport
+
+// The Agent SDK's `Query` control protocol as a state machine with no I/O.
+// It decides what to write to the CLI's stdin, when to close stdin, which
+// messages reach the consumer, how each control request from the CLI is
+// answered, and the error the query ends with. `transport_process.blood`
+// drives it against a real child.
+
+/// A query's prompt: a string (`query({ prompt: "..." })`) or an iterable of
+/// SDK user messages, each written as `JSON.stringify(message)`.
+pub enum PromptInput {
+    Text(str),
+    Messages(Vec<std.json.Value>),
+}
+
+/// Everything needed to run one query: the spawn, the first stdin lines and
+/// the rules for the rest.
+pub struct QueryPlan {
+    pub spawn: SpawnSpec,
+    /// The `initialize` request body, written first.
+    pub initialize: std.json.Value,
+    /// The prompt's stdin lines, written right after `initialize`.
+    pub prompt_lines: Vec<str>,
+    /// A string prompt: stdin closes after the first result.
+    pub single_user_turn: bool,
+    /// `hasBidirectionalNeeds`: in-process MCP servers or hooks, so a streamed
+    /// prompt keeps stdin open until the first result.
+    pub bidirectional: bool,
+    pub hooks: Vec<HookBinding>,
+    pub sdk_mcp_servers: Vec<str>,
+}
+
+/// The plan for `query({ prompt, options })`.
+pub fn plan_query(o: SdkOptions, move prompt: PromptInput) -> QueryPlan fails { OptionsRejected } {
+    let spawn = sdk_spawn_spec(o)?
+    let lines: Vec<str> = []
+    let single = false
+    match move prompt {
+        .Text(t) => {
+            lines.push(text_prompt_line(t))
+            single = true
+        },
+        .Messages(ms) => {
+            for m in ms {
+                lines.push(message_prompt_line(m))
+            }
+        },
+    }
+    let has_hooks = if o.hooks is .Some(h) { !h.is_empty() } else { false }
+    QueryPlan {
+        spawn,
+        initialize: initialize_request(o),
+        prompt_lines: lines,
+        single_user_turn: single,
+        bidirectional: !o.sdk_mcp_servers.is_empty() || has_hooks,
+        hooks: hook_bindings(o.hooks),
+        sdk_mcp_servers: o.sdk_mcp_servers.clone(),
+    }
+}
+
+/// A hook callback the CLI asked for.
+pub struct HookCall {
+    pub binding: HookBinding,
+    /// The hook input (`HookInput`), as the CLI sent it.
+    pub input: std.json.Value,
+    pub tool_use_id: Option<str> = .None,
+}
+
+/// How to answer one control request from the CLI.
+pub enum ControlCall {
+    /// Run a registered hook.
+    Hook(HookCall),
+    /// Pass a JSON-RPC request to an in-process MCP server and answer with
+    /// `{ mcp_response: <its response> }`.
+    McpRequest { server: str, message: std.json.Value },
+    /// Deliver a JSON-RPC notification; the answer is fixed.
+    McpNotification { server: str, message: std.json.Value },
+    /// Answer at once with this response.
+    Reply(Option<std.json.Value>),
+    /// Answer at once with this error.
+    Refuse(str),
+}
+
+/// The response the SDK gives an MCP notification.
+pub fn mcp_notification_ack() -> std.json.Value {
+    std.json.Value.parse("{\"mcp_response\":{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":0}}") ?? .Null
+}
+
+/// `stopAfterForwardedBatch`: ends the query once a batch the client was
+/// forwarded has resolved.
+pub fn stop_after_forwarded_batch(input: std.json.Value, is_forwarded: (str) -> bool) -> std.json.Value {
+    let forwarded = false
+    if input.get_view("tool_calls") is .Some(calls) && calls.is_array() {
+        for i in 0..calls.len() {
+            if calls.at_view(i) is .Some(call) && blood_meridian.adapters.str_prop(call, "tool_use_id") is .Some(id) {
+                if is_forwarded(id) {
+                    forwarded = true
+                }
+            }
+        }
+    }
+    stop_batch_response(forwarded)
+}
+
+/// `stopAfterForwardedBatch`'s answer: stop when the batch was forwarded.
+pub fn stop_batch_response(forwarded: bool) -> std.json.Value {
+    if !forwarded {
+        return blood_meridian.adapters.obj([])
+    }
+    blood_meridian.adapters.obj([("continue", .Bool(false)), ("stopReason", blood_meridian.adapters.jstr(FORWARDED_BATCH_STOP_REASON))])
+}
+
+/// A request this side sent and still waits for.
+pub struct PendingRequest {
+    /// The consumer's tag, or `.None` for `initialize`.
+    pub tag: Option<u64>,
+    pub subtype: str,
+    /// Monotonic deadline in ns; 0 waits forever, as the TS SDK does.
+    pub deadline_ns: u64,
+}
+
+/// What the core asks the driver to do.
+pub enum Step {
+    /// Write this line to the CLI's stdin.
+    Write(str),
+    /// Close the CLI's stdin.
+    EndInput,
+    /// Hand this message to the consumer.
+    Emit(SdkMessage),
+    /// The `initialize` request was answered.
+    Initialized { ok: bool, response: Option<std.json.Value>, error: str },
+    /// A consumer request was answered (or timed out).
+    Replied { tag: u64, ok: bool, response: Option<std.json.Value>, error: str },
+    /// Answer the CLI's control request `request_id` as `call` says.
+    Dispatch { request_id: str, call: ControlCall },
+}
+
+/// The SDK `Query`'s state for one CLI process.
+pub struct ControlCore {
+    priv pending: Map<str, PendingRequest>,
+    priv hooks: Vec<HookBinding>,
+    priv servers: Vec<str>,
+    priv single_user_turn: bool,
+    priv wait_first_result: bool,
+    priv first_result: bool,
+    priv input_ended: bool,
+    priv last_error_result_text: Option<str>,
+    priv cancelled: Set<str>,
+}
+
+pub fn ControlCore.new(plan: QueryPlan) -> ControlCore {
+    ControlCore {
+        pending: Map.new(),
+        hooks: plan.hooks.clone(),
+        servers: plan.sdk_mcp_servers.clone(),
+        single_user_turn: plan.single_user_turn,
+        wait_first_result: false,
+        first_result: false,
+        input_ended: false,
+        last_error_result_text: .None,
+        cancelled: [],
+    }
+}
+
+/// The lines that open the session, and whether stdin closes right after:
+/// `initialize` (with `init_id`), then the prompt. A streamed prompt closes
+/// stdin once written unless the query has bidirectional needs.
+pub fn ControlCore.start(mut c: ControlCore, plan: QueryPlan, init_id: str) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    c.pending.insert(init_id.clone(), PendingRequest { tag: .None, subtype: "initialize", deadline_ns: 0 })
+    steps.push(.Write(control_request_line(init_id, plan.initialize)))
+    for l in plan.prompt_lines {
+        steps.push(.Write(l.clone()))
+    }
+    if !plan.single_user_turn {
+        if plan.prompt_lines.len() > 0 && plan.bidirectional {
+            c.wait_first_result = true
+        } else {
+            c.input_ended = true
+            steps.push(.EndInput)
+        }
+    }
+    steps
+}
+
+/// Sends a control request for the consumer, answered by `Replied { tag }`.
+/// `deadline_ns` of 0 waits forever.
+pub fn ControlCore.request(mut c: ControlCore, request_id: str, tag: u64, request: std.json.Value, deadline_ns: u64) -> Step {
+    let subtype = blood_meridian.adapters.str_prop(request, "subtype") ?? ""
+    c.pending.insert(request_id.clone(), PendingRequest { tag: .Some(tag), subtype, deadline_ns })
+    .Write(control_request_line(request_id, request))
+}
+
+/// The consumer closed stdin itself.
+pub fn ControlCore.note_input_ended(mut c: ControlCore) {
+    c.input_ended = true
+}
+
+/// Whether stdin has been closed.
+pub fn ControlCore.input_ended(c: ControlCore) -> bool {
+    c.input_ended
+}
+
+/// Whether a result has arrived.
+pub fn ControlCore.first_result_received(c: ControlCore) -> bool {
+    c.first_result
+}
+
+/// The `lastErrorResultText` the query would end with.
+pub fn ControlCore.last_error_result_text(c: ControlCore) -> Option<str> {
+    c.last_error_result_text.clone()
+}
+
+/// Requests past their deadline, answered as timed out.
+pub fn ControlCore.expire(mut c: ControlCore, now_ns: u64) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    let expired: Vec<str> = []
+    c.pending.for_each { id, p =>
+        if p.deadline_ns != 0 && now_ns >= p.deadline_ns {
+            expired.push(id.clone())
+        }
+    }
+    for id in expired {
+        if c.pending.remove(id) is .Some(p) {
+            let error = "Control request timeout: ${p.subtype}"
+            if p.tag is .Some(tag) {
+                steps.push(.Replied { tag, ok: false, response: .None, error })
+            } else {
+                steps.push(.Initialized { ok: false, response: .None, error })
+            }
+        }
+    }
+    steps
+}
+
+/// Every request still waiting, failed with `error` (`cleanup`).
+pub fn ControlCore.fail_pending(mut c: ControlCore, error: str) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    let ids: Vec<str> = [k.clone() for k in c.pending.keys_view()]
+    for id in ids {
+        if c.pending.remove(id) is .Some(p) {
+            if p.tag is .Some(tag) {
+                steps.push(.Replied { tag, ok: false, response: .None, error: error.clone() })
+            } else {
+                steps.push(.Initialized { ok: false, response: .None, error: error.clone() })
+            }
+        }
+    }
+    steps
+}
+
+/// How the SDK answers a control request from the CLI (`processControlRequest`).
+pub fn ControlCore.route(c: ControlCore, subtype: str, request: std.json.Value) -> ControlCall {
+    if subtype == "can_use_tool" {
+        return .Refuse("canUseTool callback is not provided.")
+    }
+    if subtype == "hook_callback" {
+        let id = blood_meridian.adapters.str_prop(request, "callback_id") ?? "undefined"
+        for b in c.hooks {
+            if b.callback_id == id {
+                let input: std.json.Value = if request.get_view("input") is .Some(i) { i.to_owned() } else { .Null }
+                return .Hook(HookCall { binding: b.clone(), input, tool_use_id: blood_meridian.adapters.str_prop(request, "tool_use_id") })
+            }
+        }
+        return .Refuse("No hook callback found for ID: $id")
+    }
+    if subtype == "mcp_message" {
+        let server = blood_meridian.adapters.str_prop(request, "server_name") ?? "undefined"
+        if !c.servers.contains(server) {
+            return .Refuse("SDK MCP server not found: $server")
+        }
+        let message: std.json.Value = if request.get_view("message") is .Some(m) { m.to_owned() } else { .Null }
+        let has_method = message.get_view("method").is_some()
+        let id_set = if message.get_view("id") is .Some(i) { !i.is_null() } else { false }
+        if has_method && id_set {
+            return .McpRequest { server, message }
+        }
+        return .McpNotification { server, message }
+    }
+    if subtype == "elicitation" {
+        return .Reply(.Some(blood_meridian.adapters.obj([("action", blood_meridian.adapters.jstr("decline"))])))
+    }
+    if subtype == "oauth_token_refresh" {
+        return .Refuse("getOAuthToken callback is not provided.")
+    }
+    .Refuse("Unsupported control request subtype: $subtype")
+}
+
+/// The CLI cancelled its request `request_id`.
+pub fn ControlCore.cancel(mut c: ControlCore, request_id: str) {
+    let _added = c.cancelled.insert(request_id.clone())
+}
+
+/// Whether the CLI cancelled its request `request_id`.
+pub fn ControlCore.was_cancelled(c: ControlCore, request_id: str) -> bool {
+    c.cancelled.contains(request_id)
+}
+
+/// Routes one stdout line (`Query.readMessages`).
+pub fn ControlCore.on_inbound(mut c: ControlCore, move inbound: Inbound) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    match move inbound {
+        .ControlResponse { request_id, success, response, error, pending_permission_requests } => {
+            let .Some(p) = c.pending.remove(request_id) else { return steps }
+            if p.tag is .Some(tag) {
+                steps.push(.Replied { tag, ok: success, response, error: error.clone() })
+            } else {
+                steps.push(.Initialized { ok: success, response, error: error.clone() })
+            }
+            if !success && pending_permission_requests is .Some(list) {
+                for i in 0..list.len() {
+                    if list.at_view(i) is .Some(r) {
+                        let req: std.json.Value = if r.get_view("request") is .Some(x) { x.to_owned() } else { .Null }
+                        if blood_meridian.adapters.str_prop(req, "subtype") == .Some("can_use_tool") {
+                            let id = blood_meridian.adapters.str_prop(r, "request_id") ?? ""
+                            steps.push(.Dispatch { request_id: id, call: c.route("can_use_tool", req) })
+                        }
+                    }
+                }
+            }
+        },
+        .ControlRequest { request_id, subtype, request } => {
+            let call = c.route(subtype, request)
+            steps.push(.Dispatch { request_id, call })
+        },
+        .ControlCancel { request_id } => c.cancel(request_id),
+        .KeepAlive => {},
+        .TranscriptMirror => {},
+        .Message(m) => {
+            if m.result_info() is .Some(info) {
+                c.last_error_result_text = error_result_text(info)
+                c.first_result = true
+                if (c.single_user_turn || c.wait_first_result) && !c.input_ended {
+                    c.input_ended = true
+                    steps.push(.EndInput)
+                }
+            } else if !m.is_system("session_state_changed") {
+                c.last_error_result_text = .None
+            }
+            steps.push(.Emit(m))
+        },
+    }
+    steps
+}
+
+/// The line answering the CLI's control request with `response` (omitted
+/// when `.None`, as `JSON.stringify` drops `undefined`).
+pub fn control_reply_line(request_id: str, response: Option<std.json.Value>) -> str {
+    let .Some(r) = response else {
+        let out: str = "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":"
+        out.push(blood_meridian.adapters.js_quote(request_id))
+        out.push("}}\n")
+        return out
+    }
+    control_success_line(request_id, r)
+}
+
+/// How a CLI process ended, as the SDK sees it.
+@derive(Copy, Eq, Show)
+pub enum ProcessEnd {
+    /// Never started.
+    NotStarted,
+    Code(u8),
+    Signal(u8),
+    Unknown,
+}
+
+/// The POSIX name of signal `n` on this host, as Node reports it.
+pub fn signal_name(n: u8) -> str {
+    let mac = std.os.target() is .MacOs
+    match n {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => if mac { "SIGEMT" } else { "SIGBUS" },
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        10 => if mac { "SIGBUS" } else { "SIGUSR1" },
+        11 => "SIGSEGV",
+        12 => if mac { "SIGSYS" } else { "SIGUSR2" },
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        _ => "SIG$n",
+    }
+}
+
+/// `getProcessExitError`: the SDK's error for an exit, or `.None` for success.
+pub fn process_exit_error(end: ProcessEnd) -> Option<str> {
+    match end {
+        .Code(0) => .None,
+        .Code(n) => .Some("Claude Code process exited with code $n"),
+        .Signal(n) => .Some("Claude Code process terminated by signal ${signal_name(n)}"),
+        .Unknown => .None,
+        .NotStarted => .None,
+    }
+}
+
+/// The SDK's message when the abort controller fired.
+pub const ABORTED_MESSAGE: str = "Claude Code process aborted by user"
+
+/// The error the message iterator ends with: an abort, else the exit error,
+/// replaced by the last error result's text when there is one.
+pub fn final_error(aborted: bool, exit_error: Option<str>, last_error_result_text: Option<str>) -> Option<str> {
+    if aborted {
+        return .Some(ABORTED_MESSAGE)
+    }
+    let .Some(e) = exit_error else { return .None }
+    if last_error_result_text is .Some(t) {
+        return .Some("Claude Code returned an error result: $t")
+    }
+    .Some(e.clone())
+}

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Answers `auth status` as FAKE_AUTH_MODE says: in, out (exit 1, loggedIn
+# false), conn (an API connection error on stderr), garbage, or crash.
+[ "$1 $2" = "auth status" ] || { echo "unexpected args: $*" >&2; exit 64; }
+case "${FAKE_AUTH_MODE:-in}" in
+  in) echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}' ;;
+  out) echo '{"loggedIn":false}'; exit 1 ;;
+  conn) echo 'API Error: Connection refused (ECONNREFUSED)' >&2; exit 1 ;;
+  garbage) echo 'not json' ;;
+  crash) exit 5 ;;
+esac

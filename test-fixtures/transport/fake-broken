@@ -1,0 +1,4 @@
+#!/bin/sh
+# A broken installation: `--version` fails.
+echo "segfault-ish" >&2
+exit 2

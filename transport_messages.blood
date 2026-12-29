@@ -1,0 +1,268 @@
+namespace blood_meridian.transport
+
+// The CLI's stdout as the Agent SDK reads it: Node `readline` lines (`\n`,
+// `\r\n` or a lone `\r` ends one), blank lines skipped, each parsed with
+// `JSON.parse`, lines that are not JSON dropped. Each parsed line is either
+// control traffic, which the transport handles, or an SDK message for the
+// consumer. SDK messages keep their full JSON, so a variant this port does not
+// type is passed on, not dropped.
+
+/// Splits a byte stream into lines the way Node's `readline` does.
+pub struct LineFramer {
+    priv acc: std.bytes.Bytes,
+}
+
+pub fn LineFramer.new() -> LineFramer {
+    LineFramer { acc: std.bytes.Bytes.with_capacity(65536) }
+}
+
+/// The bytes not yet ended by a line terminator.
+pub fn LineFramer.pending(f: LineFramer) -> u64 {
+    f.acc.len()
+}
+
+/// Appends `chunk` and returns every line it completes, decoded as UTF-8
+/// with replacement characters. A trailing `\r` waits for the next chunk in
+/// case a `\n` follows.
+pub fn LineFramer.push(mut f: LineFramer, chunk: [u8]) -> Vec<str> {
+    f.acc.push_bytes(chunk)
+    f.take(false)
+}
+
+/// Ends the stream: returns the last, unterminated line, if any.
+pub fn LineFramer.finish(mut f: LineFramer) -> Vec<str> {
+    f.take(true)
+}
+
+priv fn LineFramer.take(mut f: LineFramer, eof: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = f.acc.view_of()
+    let n = bytes.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        if c == '\n' {
+            out.push(std.text.from_utf8_lossy(bytes[start..i]))
+            i += 1
+            start = i
+        } else if c == '\r' {
+            if i + 1 == n && !eof {
+                break
+            }
+            out.push(std.text.from_utf8_lossy(bytes[start..i]))
+            i += if i + 1 < n && bytes[i + 1] == '\n' { 2 } else { 1 }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if eof && start < n {
+        out.push(std.text.from_utf8_lossy(bytes[start..n]))
+        start = n
+    }
+    f.acc.consume(start)
+    out
+}
+
+/// The SDK message types in `sdk.d.ts` (`SDKMessage`), by their `type`.
+@derive(Copy, Eq, Show)
+pub enum SdkMessageKind {
+    Assistant,
+    /// `SDKUserMessage` and `SDKUserMessageReplay` (`isReplay: true`).
+    User,
+    Result,
+    /// `SDKPartialAssistantMessage`: one raw API stream event.
+    StreamEvent,
+    /// Every `type: "system"` message; `subtype` says which.
+    System,
+    ToolProgress,
+    AuthStatus,
+    ToolUseSummary,
+    RateLimitEvent,
+    PromptSuggestion,
+    /// A `type` this port does not know; kept whole.
+    Other,
+}
+
+/// `SdkMessageKind` for a `type` value.
+pub fn sdk_message_kind(type_name: str) -> SdkMessageKind {
+    match type_name {
+        "assistant" => .Assistant,
+        "user" => .User,
+        "result" => .Result,
+        "stream_event" => .StreamEvent,
+        "system" => .System,
+        "tool_progress" => .ToolProgress,
+        "auth_status" => .AuthStatus,
+        "tool_use_summary" => .ToolUseSummary,
+        "rate_limit_event" => .RateLimitEvent,
+        "prompt_suggestion" => .PromptSuggestion,
+        _ => .Other,
+    }
+}
+
+/// One SDK message from the CLI, with the fields every variant shares.
+pub struct SdkMessage {
+    pub kind: SdkMessageKind,
+    /// The raw `type` (empty when missing or not a string).
+    pub type_name: str,
+    pub subtype: Option<str> = .None,
+    pub uuid: Option<str> = .None,
+    pub session_id: Option<str> = .None,
+    pub parent_tool_use_id: Option<str> = .None,
+    /// The whole message as `JSON.parse` read it.
+    pub raw: std.json.Value,
+}
+
+/// A parsed stdout line, as `Query.readMessages` routes it.
+pub enum Inbound {
+    /// The answer to a request this side sent.
+    ControlResponse {
+        request_id: str,
+        success: bool,
+        /// `response.response` on success.
+        response: Option<std.json.Value>,
+        /// `response.error` on failure.
+        error: str,
+        /// `response.pending_permission_requests`, when present.
+        pending_permission_requests: Option<std.json.Value>,
+    },
+    /// A request from the CLI (`can_use_tool`, `hook_callback`, `mcp_message`, ...).
+    ControlRequest { request_id: str, subtype: str, request: std.json.Value },
+    ControlCancel { request_id: str },
+    KeepAlive,
+    /// Session-store mirroring, which Meridian does not enable.
+    TranscriptMirror,
+    Message(SdkMessage),
+}
+
+/// `v[key]`, or `null` when `v` has no such key.
+priv fn field_or_null(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+priv fn str_field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+/// Classifies one stdout line. `.None` for a blank line or one that is not
+/// JSON, which the SDK skips.
+pub fn parse_stdout_line(line: str) -> Option<Inbound> {
+    if blood_meridian.adapters.js_trim(line).is_empty() {
+        return .None
+    }
+    let .Some(v) = blood_meridian.adapters.js_parse(line) else { return .None }
+    let type_name = str_field(v, "type") ?? ""
+    if type_name == "control_response" {
+        let resp = field_or_null(v, "response")
+        let ok = str_field(resp, "subtype") == .Some("success")
+        return .Some(.ControlResponse {
+            request_id: str_field(resp, "request_id") ?? "",
+            success: ok,
+            response: if ok { .Some(field_or_null(resp, "response")) } else { .None },
+            error: str_field(resp, "error") ?? "",
+            pending_permission_requests: if resp.get_view("pending_permission_requests") is .Some(p) { .Some(p.to_owned()) } else { .None },
+        })
+    }
+    if type_name == "control_request" {
+        let req = field_or_null(v, "request")
+        return .Some(.ControlRequest { request_id: str_field(v, "request_id") ?? "", subtype: str_field(req, "subtype") ?? "", request: req })
+    }
+    if type_name == "control_cancel_request" {
+        return .Some(.ControlCancel { request_id: str_field(v, "request_id") ?? "" })
+    }
+    if type_name == "keep_alive" {
+        return .Some(.KeepAlive)
+    }
+    if type_name == "transcript_mirror" {
+        return .Some(.TranscriptMirror)
+    }
+    .Some(.Message(SdkMessage {
+        kind: sdk_message_kind(type_name),
+        type_name: type_name.clone(),
+        subtype: str_field(v, "subtype"),
+        uuid: str_field(v, "uuid"),
+        session_id: str_field(v, "session_id"),
+        parent_tool_use_id: str_field(v, "parent_tool_use_id"),
+        raw: v,
+    }))
+}
+
+/// The fields of a `result` message (`SDKResultSuccess` / `SDKResultError`).
+pub struct ResultInfo {
+    /// `success`, `error_during_execution`, `error_max_turns`, ...
+    pub subtype: str,
+    pub is_error: bool,
+    /// `result` (success only).
+    pub result: Option<str> = .None,
+    /// `errors` (error subtypes only).
+    pub errors: Vec<str> = [],
+    pub stop_reason: Option<str> = .None,
+    pub num_turns: Option<u64> = .None,
+    pub total_cost_usd: Option<f64> = .None,
+    pub session_id: Option<str> = .None,
+}
+
+/// A `result` message's fields, or `.None` for another message.
+pub fn SdkMessage.result_info(m: SdkMessage) -> Option<ResultInfo> {
+    if m.kind != .Result {
+        return .None
+    }
+    let errors: Vec<str> = []
+    if m.raw.get_view("errors") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(e) {
+                errors.push(blood_meridian.adapters.js_to_string(e))
+            }
+        }
+    }
+    .Some(ResultInfo {
+        subtype: m.subtype.clone() ?? "",
+        is_error: blood_meridian.adapters.prop_true(m.raw, "is_error"),
+        result: str_field(m.raw, "result"),
+        errors,
+        stop_reason: str_field(m.raw, "stop_reason"),
+        num_turns: if m.raw.get_view("num_turns") is .Some(n) { n.as_u64() } else { .None },
+        total_cost_usd: if m.raw.get_view("total_cost_usd") is .Some(n) { n.as_f64() } else { .None },
+        session_id: m.session_id.clone(),
+    })
+}
+
+/// The `stream_event` payload (a raw Anthropic stream event), or `.None`.
+pub fn SdkMessage.stream_event(m: SdkMessage) -> Option<std.json.Value> {
+    if m.kind != .StreamEvent {
+        return .None
+    }
+    if m.raw.get_view("event") is .Some(e) { .Some(e.to_owned()) } else { .None }
+}
+
+/// The API message inside an `assistant` or `user` message, or `.None`.
+pub fn SdkMessage.inner_message(m: SdkMessage) -> Option<std.json.Value> {
+    if m.kind != .Assistant && m.kind != .User {
+        return .None
+    }
+    if m.raw.get_view("message") is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+/// Whether this is a `user` message the CLI replayed (`isReplay: true`).
+pub fn SdkMessage.is_replay(m: SdkMessage) -> bool {
+    m.kind == .User && blood_meridian.adapters.prop_true(m.raw, "isReplay")
+}
+
+/// Whether this is the `system` message with `subtype`.
+pub fn SdkMessage.is_system(m: SdkMessage, subtype: str) -> bool {
+    m.kind == .System && m.subtype == .Some(subtype.clone())
+}
+
+/// The text the SDK keeps from an error result (`lastErrorResultText`): the
+/// `result` of an errored success, else the `errors` joined by `"; "`.
+pub fn error_result_text(info: ResultInfo) -> Option<str> {
+    if !info.is_error {
+        return .None
+    }
+    if info.subtype == "success" {
+        return .Some(info.result.clone() ?? "undefined")
+    }
+    .Some(std.text.join(info.errors, "; "))
+}

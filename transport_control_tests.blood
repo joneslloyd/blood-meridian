@@ -1,0 +1,143 @@
+namespace blood_meridian.transport
+
+priv fn tiny_options(hooks: Option<Vec<HookEvent>>, servers: Vec<str>) -> SdkOptions {
+    SdkOptions { path_to_claude_code_executable: "/c", cwd: "/w", model: "m", max_turns: 1.0, system_prompt: .Text("s"), settings: "{}", env: JsEnv.new(), hooks: hooks.clone(), sdk_mcp_servers: servers.clone() }
+}
+
+priv fn writes(steps: Vec<Step>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in steps {
+        if s is .Write(l) {
+            out.push(l.trim())
+        }
+    }
+    out
+}
+
+priv fn ends_input(steps: Vec<Step>) -> bool {
+    for s in steps {
+        if s is .EndInput {
+            return true
+        }
+    }
+    false
+}
+
+priv fn inbound(line: str) -> Inbound {
+    parse_stdout_line(line) ?? .KeepAlive
+}
+
+priv const RESULT_LINE: str = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s\"}"
+
+test "a string prompt writes initialize then the prompt, and ends input on the first result" {
+    let .Ok(plan) = try plan_query(tiny_options(.None, ["opencode"]), .Text("hi")) else {
+        assert false
+        return
+    }
+    let c = ControlCore.new(plan)
+    let start = c.start(plan, "init1")
+    let w = writes(start)
+    assert w.len() == 2
+    assert w[0] == "{\"request_id\":\"init1\",\"type\":\"control_request\",\"request\":{\"subtype\":\"initialize\",\"sdkMcpServers\":[\"opencode\"],\"systemPrompt\":[\"s\"]}}"
+    assert w[1] == "{\"type\":\"user\",\"session_id\":\"\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},\"parent_tool_use_id\":null}"
+    assert !ends_input(start)
+    let init = c.on_inbound(inbound("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"init1\",\"response\":{\"models\":[]}}}"))
+    assert init.len() == 1 && init[0] is .Initialized { ok, .. } && ok
+    let r = c.on_inbound(inbound(RESULT_LINE))
+    assert ends_input(r)
+    assert c.input_ended()
+    assert !ends_input(c.on_inbound(inbound(RESULT_LINE)))
+}
+
+test "a streamed prompt without bidirectional needs ends input at once" {
+    let msgs: Vec<std.json.Value> = [std.json.Value.parse("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"a\"},\"parent_tool_use_id\":null}") ?? .Null]
+    let o = tiny_options(.None, [])
+    let .Ok(plan) = try plan_query(o, .Messages(msgs)) else {
+        assert false
+        return
+    }
+    let c = ControlCore.new(plan)
+    assert ends_input(c.start(plan, "i"))
+}
+
+test "a streamed prompt with an MCP server waits for the first result" {
+    let msgs: Vec<std.json.Value> = [std.json.Value.parse("{\"type\":\"user\"}") ?? .Null]
+    let .Ok(plan) = try plan_query(tiny_options(.None, ["srv"]), .Messages(msgs)) else {
+        assert false
+        return
+    }
+    let c = ControlCore.new(plan)
+    assert !ends_input(c.start(plan, "i"))
+    assert ends_input(c.on_inbound(inbound(RESULT_LINE)))
+}
+
+test "control requests from the CLI are routed as the SDK routes them" {
+    let hooks: Option<Vec<HookEvent>> = .Some([HookEvent { event: "PreToolUse", matchers: [HookMatcher { hooks: [HookRef.Client(9)] }] }])
+    let .Ok(plan) = try plan_query(tiny_options(hooks, ["srv"]), .Text("x")) else {
+        assert false
+        return
+    }
+    let c = ControlCore.new(plan)
+    let hook = c.on_inbound(inbound("{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"hook_callback\",\"callback_id\":\"hook_0\",\"input\":{\"a\":1},\"tool_use_id\":\"t\"}}"))
+    assert hook[0] is .Dispatch { call: .Hook(h), .. } && h.binding.hook == HookRef.Client(9) && h.tool_use_id == .Some("t")
+    let missing = c.on_inbound(inbound("{\"type\":\"control_request\",\"request_id\":\"r2\",\"request\":{\"subtype\":\"hook_callback\",\"callback_id\":\"hook_7\"}}"))
+    assert missing[0] is .Dispatch { call: .Refuse(e), .. } && e == "No hook callback found for ID: hook_7"
+    let req = c.on_inbound(inbound("{\"type\":\"control_request\",\"request_id\":\"r3\",\"request\":{\"subtype\":\"mcp_message\",\"server_name\":\"srv\",\"message\":{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"tools/list\"}}}"))
+    assert req[0] is .Dispatch { call: .McpRequest { server, .. }, .. } && server == "srv"
+    let note = c.on_inbound(inbound("{\"type\":\"control_request\",\"request_id\":\"r4\",\"request\":{\"subtype\":\"mcp_message\",\"server_name\":\"srv\",\"message\":{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"notifications/initialized\"}}}"))
+    assert note[0] is .Dispatch { call: .McpNotification { .. }, .. }
+    let unknown_server = c.on_inbound(inbound("{\"type\":\"control_request\",\"request_id\":\"r5\",\"request\":{\"subtype\":\"mcp_message\",\"server_name\":\"other\",\"message\":{}}}"))
+    assert unknown_server[0] is .Dispatch { call: .Refuse(e), .. } && e == "SDK MCP server not found: other"
+    let perm = c.on_inbound(inbound("{\"type\":\"control_request\",\"request_id\":\"r6\",\"request\":{\"subtype\":\"can_use_tool\"}}"))
+    assert perm[0] is .Dispatch { call: .Refuse(e), .. } && e == "canUseTool callback is not provided."
+    let odd = c.on_inbound(inbound("{\"type\":\"control_request\",\"request_id\":\"r7\",\"request\":{\"subtype\":\"brand_new\"}}"))
+    assert odd[0] is .Dispatch { call: .Refuse(e), .. } && e == "Unsupported control request subtype: brand_new"
+    assert control_reply_line("r4", .Some(mcp_notification_ack())) == "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"r4\",\"response\":{\"mcp_response\":{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":0}}}}\n"
+    assert control_reply_line("r1", .None) == "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"r1\"}}\n"
+}
+
+test "consumer requests correlate by id and time out by deadline" {
+    let .Ok(plan) = try plan_query(tiny_options(.None, []), .Text("x")) else {
+        assert false
+        return
+    }
+    let c = ControlCore.new(plan)
+    let w = c.request("q1", 7, blood_meridian.adapters.obj([("subtype", blood_meridian.adapters.jstr("interrupt"))]), 0)
+    assert w is .Write(l) && l == "{\"request_id\":\"q1\",\"type\":\"control_request\",\"request\":{\"subtype\":\"interrupt\"}}\n"
+    let _t = c.request("q2", 8, blood_meridian.adapters.obj([("subtype", blood_meridian.adapters.jstr("set_model"))]), 100)
+    let exp = c.expire(150)
+    assert exp.len() == 1 && exp[0] is .Replied { tag, ok, error, .. } && tag == 8 && !ok && error == "Control request timeout: set_model"
+    let r = c.on_inbound(inbound("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"q1\",\"response\":{}}}"))
+    assert r[0] is .Replied { tag, ok, .. } && tag == 7 && ok
+    assert c.on_inbound(inbound("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"q1\"}}")).is_empty()
+}
+
+test "the last error result survives only session_state_changed" {
+    let .Ok(plan) = try plan_query(tiny_options(.None, []), .Text("x")) else {
+        assert false
+        return
+    }
+    let c = ControlCore.new(plan)
+    let _a = c.on_inbound(inbound("{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"boom\"]}"))
+    let _b = c.on_inbound(inbound("{\"type\":\"system\",\"subtype\":\"session_state_changed\"}"))
+    assert c.last_error_result_text() == .Some("boom")
+    let _d = c.on_inbound(inbound("{\"type\":\"assistant\",\"message\":{}}"))
+    assert c.last_error_result_text().is_none()
+}
+
+test "exit errors read as the SDK words them" {
+    assert process_exit_error(.Code(0)).is_none()
+    assert process_exit_error(.Code(3)) == .Some("Claude Code process exited with code 3")
+    assert process_exit_error(.Signal(15)) == .Some("Claude Code process terminated by signal SIGTERM")
+    assert final_error(false, .Some("Claude Code process exited with code 1"), .Some("bad")) == .Some("Claude Code returned an error result: bad")
+    assert final_error(true, .Some("x"), .Some("bad")) == .Some(ABORTED_MESSAGE)
+    assert final_error(false, .None, .Some("bad")).is_none()
+}
+
+test "stopAfterForwardedBatch stops only on a forwarded batch" {
+    let input = std.json.Value.parse("{\"tool_calls\":[{\"tool_use_id\":\"a\"},{\"tool_use_id\":\"b\"}]}") ?? .Null
+    let hit = stop_after_forwarded_batch(input) { id => id == "b" }
+    assert blood_meridian.adapters.js_stringify(hit) == "{\"continue\":false,\"stopReason\":\"Passthrough tool calls were forwarded to the client.\"}"
+    let miss = stop_after_forwarded_batch(input) { id => id == "z" }
+    assert blood_meridian.adapters.js_stringify(miss) == "{}"
+}
