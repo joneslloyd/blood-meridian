@@ -48,6 +48,7 @@ Each item is done when the harness shows no differences for it:
 | H2 | Harness scenarios for P5, P6, P7, P1b and plugins, extracted from upstream's tests and E2E procedures. | H1. | running |
 | BM1 | Memory and startup benchmark: both implementations, same sandbox and workload, footprint idle, under load, and after. | H1. | running |
 | R1 | Put the benchmark results front and centre in the README, directly under the banner: Meridian against Blood Meridian on idle and peak memory, startup time and size on disk, measured with `tools/bench/` on the same workload, with the method linked. Only full, like-for-like numbers, never the partial pre-P4 ones. | BM1, P4. | todo |
+| CI1 | GitHub Actions CI: Blood check, lint, test and build; the harness self-check; the tracker's tests. | H1. | running |
 | P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7, PL1. | todo |
 
 ## Phase 3: later
@@ -60,5 +61,5 @@ These items wait for phase 2:
 | L1 | Antigravity backend: the `agy` CLI process, probes, and wiring. | P8, L1a. | todo |
 | L2a | ChatGPT backend, pure logic: translation, catalogue, credentials, refresh decisions, seats and usage. | C1, T2. | running |
 | L2 | ChatGPT backend: HTTP, login, seat CLI, and wiring. | P8, L2a. | todo |
-| L3 | A sidecar process (Bun or Node) that hosts arbitrary JavaScript plugins with no native rewrite, started only when `plugins.json` lists one. | P8, PL1. | todo |
+| L3 | A sidecar process (Bun or Node) that hosts arbitrary JavaScript plugins with no native rewrite, started only when `plugins.json` lists one. | PL1. | running |
 | L4 | Scheduled upstream tracking: diff new Meridian releases, re-extract fixtures, list port work. | H1. | done |
