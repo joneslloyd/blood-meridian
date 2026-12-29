@@ -1,0 +1,416 @@
+namespace blood_meridian.ui
+
+// JavaScript value semantics the server-rendered pages rely on. Meridian
+// renders its pages on Node, so `String(n)`, `n.toFixed(d)`, `Math.round`,
+// `n.toLocaleString()`, `new Date(ms).toLocaleString()`, `.length` and
+// `padEnd` decide the bytes. These reproduce them for the values the pages
+// carry.
+
+/// The locale Node formats `toLocaleString()` in. Node takes it from the
+/// environment (`LC_ALL`, then `LC_MESSAGES`, then `LANG`); an unset
+/// environment is `en-US`. Only the two English forms are reproduced.
+@derive(Copy, Eq)
+pub enum UiLocale {
+    EnUs
+    EnGb
+}
+
+/// The locale Node would pick from these environment values, first set one
+/// wins. `en_GB*` is British English; anything else is formatted as `en-US`.
+pub fn ui_locale_from_env(lc_all: Option<str>, lc_messages: Option<str>, lang: Option<str>) -> UiLocale {
+    let chosen: str = ""
+    if lc_all is .Some(s) && !s.is_empty() {
+        chosen = s.clone()
+    } else if lc_messages is .Some(s) && !s.is_empty() {
+        chosen = s.clone()
+    } else if lang is .Some(s) && !s.is_empty() {
+        chosen = s.clone()
+    }
+    if chosen.starts_with("en_GB") || chosen.starts_with("en-GB") { .EnGb } else { .EnUs }
+}
+
+/// How a page converts epoch milliseconds to local wall-clock time: the
+/// offset from UTC, in minutes, in force at that instant (what
+/// `-new Date(ms).getTimezoneOffset()` answers). Callers supply the time zone.
+pub struct LocalClock {
+    pub locale: UiLocale = .EnUs
+    /// `(from_ms, offset_minutes)` transitions, ascending; the last one at or
+    /// before an instant applies. Empty means UTC.
+    pub offsets: Vec<(f64, i64)> = []
+}
+
+pub fn LocalClock.utc() -> LocalClock {
+    LocalClock {}
+}
+
+/// A clock whose offset never changes.
+pub fn LocalClock.fixed(locale: UiLocale, offset_minutes: i64) -> LocalClock {
+    LocalClock { locale, offsets: [(-8.64e15, offset_minutes)] }
+}
+
+pub fn LocalClock.offset_at(c: LocalClock, ms: f64) -> i64 {
+    let off: i64 = 0
+    for t in c.offsets {
+        if t.0 <= ms {
+            off = t.1
+        }
+    }
+    off
+}
+
+/// Shortest round-trip digits of a finite, positive number:
+/// the value is `0.DIGITS × 10^point`.
+priv struct Shortest {
+    digits: str
+    point: i64
+}
+
+priv fn shortest(x: f64) -> Shortest {
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    let digits: str = ""
+    let int_len: i64 = 0
+    let seen_dot = false
+    let exp: i64 = 0
+    let exp_neg = false
+    let in_exp = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if in_exp {
+            if b == '-' {
+                exp_neg = true
+            } else if b >= '0' && b <= '9' {
+                exp = exp * 10 + (b - '0').to_i64()
+            }
+        } else if b == 'e' || b == 'E' {
+            in_exp = true
+        } else if b == '.' {
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            digits.push_byte(b)
+            if !seen_dot {
+                int_len += 1
+            }
+        }
+    }
+    if exp_neg {
+        exp = 0 - exp
+    }
+    let lead: u64 = 0
+    while lead < digits.len() && digits.byte(lead) == '0' {
+        lead += 1
+    }
+    let end: u64 = digits.len()
+    while end > lead && digits.byte(end - 1) == '0' {
+        end -= 1
+    }
+    let kept: str = digits[lead..end].clone()
+    Shortest { digits: kept, point: int_len + exp - lead.to_i64() }
+}
+
+priv fn push_zeros(mut s: str, n: i64) {
+    let i: i64 = 0
+    while i < n {
+        s.push("0")
+        i += 1
+    }
+}
+
+priv fn is_negative_zero(x: f64) -> bool {
+    x == 0.0 && (x.to_bits() >> 63) == 1
+}
+
+/// `String(x)` for a JavaScript number.
+pub fn js_number(x: f64) -> str {
+    if x.is_nan() {
+        return "NaN"
+    }
+    if !x.is_finite() {
+        return if x > 0.0 { "Infinity" } else { "-Infinity" }
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    let out: str = ""
+    let v = x
+    if x < 0.0 {
+        out.push("-")
+        v = 0.0 - x
+    }
+    let sh = shortest(v)
+    let k = sh.digits.len().to_i64()
+    let n = sh.point
+    if k <= n && n <= 21 {
+        out.push(sh.digits)
+        push_zeros(mut out, n - k)
+    } else if 0 < n && n <= 21 {
+        let cut = n.to_u64()
+        out.push(sh.digits[0..cut])
+        out.push(".")
+        out.push(sh.digits[cut..])
+    } else if -6 < n && n <= 0 {
+        out.push("0.")
+        push_zeros(mut out, 0 - n)
+        out.push(sh.digits)
+    } else {
+        let e = n - 1
+        out.push(sh.digits[0..1])
+        if k > 1 {
+            out.push(".")
+            out.push(sh.digits[1..])
+        }
+        out.push("e")
+        if e >= 0 {
+            out.push("+")
+            std.text.push_i64(mut out, e)
+        } else {
+            std.text.push_i64(mut out, e)
+        }
+    }
+    out
+}
+
+/// `x.toFixed(digits)` for a JavaScript number.
+pub fn js_to_fixed(x: f64, digits: u64) -> str {
+    if !x.is_finite() {
+        return js_number(x)
+    }
+    if x >= 1e21 || x <= -1e21 {
+        return js_number(x)
+    }
+    if x == 0.0 {
+        return std.text.fmt_f64_fixed(0.0, digits)
+    }
+    std.text.fmt_f64_fixed(x, digits)
+}
+
+/// `Math.round(x)`: the nearest integer, halves toward +∞.
+pub fn js_round(x: f64) -> f64 {
+    if !x.is_finite() {
+        return x
+    }
+    let f = x.floor()
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
+/// `Math.floor(x)`.
+pub fn js_floor(x: f64) -> f64 {
+    if !x.is_finite() {
+        return x
+    }
+    x.floor()
+}
+
+/// `n.toLocaleString()` in English: grouped thousands, at most three
+/// fraction digits, halves rounded away from zero.
+pub fn js_locale_number(x: f64) -> str {
+    if x.is_nan() {
+        return "NaN"
+    }
+    if !x.is_finite() {
+        return if x > 0.0 { "∞" } else { "-∞" }
+    }
+    let out: str = ""
+    let v = x
+    if x < 0.0 || is_negative_zero(x) {
+        out.push("-")
+        v = 0.0 - x
+    }
+    if v == 0.0 {
+        out.push("0")
+        return out
+    }
+    let sh = shortest(v)
+    let ds: Vec<u8> = []
+    for i in 0..sh.digits.len() {
+        ds.push(sh.digits.byte(i) - '0')
+    }
+    let point = sh.point
+    let keep = point + 3
+    if keep < 0 {
+        ds = []
+    } else if keep < ds.len().to_i64() {
+        let cut = keep.to_u64()
+        let up = ds[cut] >= 5
+        ds.truncate(cut)
+        if up {
+            let i = cut
+            let carry = true
+            while carry && i > 0 {
+                i -= 1
+                if ds[i] == 9 {
+                    ds[i] = 0
+                } else {
+                    ds[i] = ds[i] + 1
+                    carry = false
+                }
+            }
+            if carry {
+                let grown: Vec<u8> = [1]
+                for d in ds {
+                    grown.push(d)
+                }
+                ds = grown
+                point += 1
+            }
+        }
+    }
+    while ds.len() > 0 && ds[ds.len() - 1] == 0 && ds.len().to_i64() > point {
+        ds.truncate(ds.len() - 1)
+    }
+    if ds.is_empty() {
+        out.push("0")
+        return out
+    }
+    let int_part: str = ""
+    if point <= 0 {
+        int_part.push("0")
+    } else {
+        for i in 0..point.to_u64() {
+            let d: u8 = if i < ds.len() { ds[i] } else { 0 }
+            int_part.push_byte((d + '0') & 127)
+        }
+    }
+    let frac: str = ""
+    let i: i64 = point
+    while i < ds.len().to_i64() {
+        if i < 0 {
+            frac.push("0")
+        } else {
+            frac.push_byte((ds[i.to_u64()] + '0') & 127)
+        }
+        i += 1
+    }
+    let n = int_part.len()
+    for j in 0..n {
+        if j > 0 && (n - j) % 3 == 0 {
+            out.push(",")
+        }
+        out.push_byte(int_part.byte(j) & 127)
+    }
+    if !frac.is_empty() {
+        out.push(".")
+        out.push(frac)
+    }
+    out
+}
+
+priv fn push_2(mut s: str, n: i64) {
+    if n < 10 {
+        s.push("0")
+    }
+    std.text.push_i64(mut s, n)
+}
+
+/// `new Date(ms).toLocaleString()` on Node in `clock`'s locale and zone.
+pub fn js_date_locale(ms: f64, clock: LocalClock) -> str {
+    if !ms.is_finite() || ms > 8.64e15 || ms < -8.64e15 {
+        return "Invalid Date"
+    }
+    let t = ms.floor().to_i64() + clock.offset_at(ms) * 60000
+    let day_ms: i64 = 86400000
+    let days = if t >= 0 { t / day_ms } else { (t - day_ms + 1) / day_ms }
+    let rem = t - days * day_ms
+    let date = std.time.civil_from_days(days)
+    let secs = rem / 1000
+    let hour = secs / 3600
+    let minute = (secs / 60) % 60
+    let second = secs % 60
+    let out: str = ""
+    match clock.locale {
+        .EnUs => {
+            std.text.push_i64(mut out, date.month.to_i64())
+            out.push("/")
+            std.text.push_i64(mut out, date.day.to_i64())
+            out.push("/")
+            std.text.push_i64(mut out, date.year.to_i64())
+            out.push(", ")
+            let h12 = if hour % 12 == 0 { 12 } else { hour % 12 }
+            std.text.push_i64(mut out, h12)
+            out.push(":")
+            push_2(mut out, minute)
+            out.push(":")
+            push_2(mut out, second)
+            out.push(if hour < 12 { " AM" } else { " PM" })
+        }
+        .EnGb => {
+            push_2(mut out, date.day.to_i64())
+            out.push("/")
+            push_2(mut out, date.month.to_i64())
+            out.push("/")
+            std.text.push_i64(mut out, date.year.to_i64())
+            out.push(", ")
+            push_2(mut out, hour)
+            out.push(":")
+            push_2(mut out, minute)
+            out.push(":")
+            push_2(mut out, second)
+        }
+    }
+    out
+}
+
+/// `s.length`: UTF-16 code units.
+pub fn utf16_len(s: str) -> u64 {
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        units += if d.c >= 0x10000 { 2 } else { 1 }
+        at += d.len
+    }
+    units
+}
+
+/// `s.padEnd(width)` with spaces.
+pub fn js_pad_end(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    let n = utf16_len(s)
+    let i = n
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+/// `s.padStart(width)` with spaces.
+pub fn js_pad_start(s: str, width: u64) -> str {
+    let out: str = ""
+    let i = utf16_len(s)
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+/// The pages' HTML escape: `& < > " '`, with `'` as `&#39;`.
+pub fn escape_html(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let rep: str = if b == '&' {
+            "&amp;"
+        } else if b == '<' {
+            "&lt;"
+        } else if b == '>' {
+            "&gt;"
+        } else if b == '"' {
+            "&quot;"
+        } else if b == '\'' {
+            "&#39;"
+        } else {
+            ""
+        }
+        if !rep.is_empty() {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 1
+        }
+    }
+    out.push(s[start..])
+    out
+}

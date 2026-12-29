@@ -1,0 +1,115 @@
+namespace blood_meridian.ui
+
+// settingRow.ts: one row on /settings and its env-override line. The page
+// runs the serialized JavaScript of these functions (inside
+// SETTINGS_PAGE_HTML); this port serves the same logic to Blood callers,
+// such as a native renderer, and pins it against upstream.
+
+/// How the resolver used an env var (`EnvSourceView.use`). Absent is `Value`.
+@derive(Copy, Eq)
+pub enum EnvUse {
+    Value
+    Default
+    Ignored
+}
+
+/// `EnvSourceView`: the env var that decides a setting.
+pub struct EnvSource {
+    /// The variable actually read; an empty name means no override.
+    pub name: str
+    /// Its raw value; `.None` when credential-like or unknown.
+    pub value: Option<str> = .None
+    pub secret: bool = false
+    pub use_: EnvUse = .Value
+}
+
+priv fn truthy(s: Option<str>) -> bool {
+    if s is .Some(v) {
+        return !v.is_empty()
+    }
+    false
+}
+
+/// `envOverrideText`: the override line, or `.None` when no env var decides
+/// the setting. `in_use` and `saved` are display strings; empty counts as
+/// unset, as in JavaScript.
+pub fn env_override_text(source: Option<EnvSource>, in_use: Option<str>, saved: Option<str>) -> Option<str> {
+    let .Some(record) = source else { return .None }
+    if record.name.is_empty() {
+        return .None
+    }
+    let hidden = record.secret
+    let value: Option<str> = if hidden { .None } else { record.value.clone() }
+    if record.use_ == .Ignored {
+        let problem: str = if hidden {
+            "not usable"
+        } else if value is .Some(v) && v.is_empty() {
+            "empty"
+        } else if value is .Some(v) {
+            "not a valid number (${v})"
+        } else {
+            "not a valid number"
+        }
+        let fallback: str = if saved is .Some(s) && !s.is_empty() {
+            "saved setting $s used"
+        } else if in_use is .Some(u) && !u.is_empty() {
+            "default $u used"
+        } else {
+            "default used"
+        }
+        return .Some("${record.name} is set but $problem; $fallback")
+    }
+    let unusable = record.use_ == .Default
+    let origin: str = if hidden {
+        "${record.name} (env, set; value hidden)"
+    } else if value is .Some(v) && v.is_empty() {
+        "${record.name} (env, set but empty)"
+    } else if value is .Some(v) {
+        let note = if unusable { ", not a positive number" } else { "" }
+        "${record.name}=$v (env$note)"
+    } else {
+        let note = if unusable { ", not usable" } else { "" }
+        "${record.name} (env$note)"
+    }
+    let shown: Option<str> = if in_use is .Some(u) && !u.is_empty() && unusable { .Some("$u (default)") } else { in_use.clone() }
+    let head: str = if shown is .Some(s) && !s.is_empty() { "In use: $s, from $origin" } else { "In use: from $origin" }
+    let tail: str = if saved is .Some(s) && !s.is_empty() { "; saved setting $s is ignored" } else { "; no setting saved here" }
+    .Some("$head$tail")
+}
+
+/// `SettingRowView`.
+pub struct SettingRowView {
+    pub label: str
+    /// The control's markup, inserted as is.
+    pub control_html: str
+    /// Plain text, escaped here.
+    pub desc: Option<str> = .None
+    /// Status lines' markup, each already escaped by the caller.
+    pub status_html: Vec<str> = []
+    /// Plain-text override line from `env_override_text`, escaped here.
+    pub env_text: Option<str> = .None
+    /// The control's id, so clicking the label focuses it.
+    pub for_id: Option<str> = .None
+}
+
+/// `settingRowHtml`.
+pub fn setting_row_html(row: SettingRowView) -> str {
+    let html: str = "<div class=\"setting-row\"><div class=\"setting-head\"><label class=\"setting-label\""
+    if row.for_id is .Some(id) && !id.is_empty() {
+        html.push(" for=\"${escape_html(id)}\"")
+    }
+    html.push(">${escape_html(row.label)}</label><div class=\"setting-control\">${row.control_html}</div></div>")
+    if truthy(row.desc) {
+        html.push("<div class=\"setting-desc\">${escape_html(row.desc ?? "")}</div>")
+    }
+    for status in row.status_html {
+        if !status.is_empty() {
+            html.push("<div class=\"setting-status\">$status</div>")
+        }
+    }
+    if truthy(row.env_text) {
+        html.push("<div class=\"setting-env\">${escape_html(row.env_text ?? "")}</div>")
+    }
+    html.push("</div>")
+    html
+}

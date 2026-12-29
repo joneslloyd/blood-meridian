@@ -1,0 +1,428 @@
+namespace blood_meridian.ui
+
+// Upstream unit tests for the pages, ported case by case. Each test names the
+// upstream file and case it comes from. Byte-for-byte parity lives in
+// ui_golden_tests.blood; these pin the behaviour the upstream authors chose
+// to state.
+
+// --- page-layout.test.ts ----------------------------------------------------------
+
+test "page-layout.test.ts: anything but a known layout means contained" {
+    assert resolve_page_layout(.None) == .Contained
+    assert resolve_page_layout(.Some("wide")) == .Wide
+    for v in ["WIDE", "full", ""] {
+        assert resolve_page_layout(.Some(v.clone())) == .Contained
+    }
+    assert page_layout_names() == ["contained", "wide"]
+}
+
+test "page-layout.test.ts: serves a contained page unchanged" {
+    assert with_page_layout(LANDING_HTML, .Contained) == LANDING_HTML
+}
+
+test "page-layout.test.ts: marks the root element of a wide page, and nothing else" {
+    let wide = with_page_layout(LANDING_HTML, .Wide)
+    assert wide.starts_with("<!DOCTYPE html>\n<html data-layout=\"wide\" lang=\"en\">")
+    assert wide.replace(" data-layout=\"wide\"", "") == LANDING_HTML
+}
+
+test "page-layout.test.ts: leaves a lowercase doctype alone" {
+    assert with_page_layout(PROVIDER_PAGE_HTML, .Wide).starts_with("<!doctype html><html data-layout=\"wide\" lang=\"en\">")
+}
+
+test "page-layout.test.ts: no page carries a layout attribute until one is chosen" {
+    for page in [LANDING_HTML, PROFILE_PAGE_HTML, SETTINGS_PAGE_HTML, DASHBOARD_HTML, PROVIDER_PAGE_HTML] {
+        assert !page.contains("<html data-layout")
+        assert with_page_layout(page, .Wide).contains("<html data-layout=\"wide\"")
+    }
+}
+
+// --- profile-usage.test.ts -------------------------------------------------------
+
+test "profile-usage.test.ts: labelForWindow maps every documented window and falls back" {
+    assert label_for_window("five_hour") == "5h"
+    assert label_for_window("seven_day_oauth_apps") == "7d Apps"
+    assert label_for_window("seven_day_omelette") == "7d Omelette"
+    assert label_for_window("twelve_minute_extra") == "Twelve Minute Extra"
+    assert label_for_window("brand_new_bucket") == "Brand New Bucket"
+    assert label_for_window("hourly") == "Hourly"
+    assert label_for_window("") == ""
+}
+
+test "profile-usage.test.ts: classifyUtilization tiers" {
+    assert classify_utilization(.Some(0.0)) == .Ok
+    assert classify_utilization(.Some(0.59)) == .Ok
+    assert classify_utilization(.Some(0.6)) == .Warn
+    assert classify_utilization(.Some(0.84)) == .Warn
+    assert classify_utilization(.Some(0.85)) == .High
+    assert classify_utilization(.Some(1.0)) == .High
+    assert classify_utilization(.None) == .Ok
+    assert classify_utilization(.Some(0.0 / 0.0)) == .Ok
+}
+
+test "profile-usage.test.ts: formatResetCountdown" {
+    let now = 1754600000000.0
+    assert format_reset_countdown(.None, now) == ""
+    assert format_reset_countdown(.Some(now - 1000.0), now) == "resetting…"
+    assert format_reset_countdown(.Some(now), now) == "resetting…"
+    assert format_reset_countdown(.Some(now + 300000.0), now) == "in 5m"
+    assert format_reset_countdown(.Some(now + 30000.0), now) == "in 1m"
+    assert format_reset_countdown(.Some(now + 7200000.0 + 840000.0), now) == "in 2h 14m"
+    assert format_reset_countdown(.Some(now + 82800000.0 + 3540000.0), now) == "in 23h 59m"
+    assert format_reset_countdown(.Some(now + 86400000.0), now) == "in 1d"
+    assert format_reset_countdown(.Some(now + 29.0 * 3600000.0), now) == "in 1d 5h"
+    assert format_reset_countdown(.Some(now + 7.0 * 86400000.0), now) == "in 7d"
+}
+
+test "profile-usage.test.ts: formatExtraUsage" {
+    assert format_extra_usage(.None).is_none()
+    assert format_extra_usage(.Some(ExtraUsage { is_enabled: false, monthly_limit: 50.0, used_credits: 10.0, currency: "$$" })).is_none()
+    assert format_extra_usage(.Some(ExtraUsage { is_enabled: true, monthly_limit: 0.0, used_credits: 0.0, currency: "$$" })).is_none()
+    let a = format_extra_usage(.Some(ExtraUsage { is_enabled: true, monthly_limit: 100.0, used_credits: 42.5, currency: "$$" }))
+    assert a is .Some(x) && x.used == "$$42.50" && x.limit == "$$100.00" && x.utilization_pct == 43.0 && x.status == .Ok
+    let b = format_extra_usage(.Some(ExtraUsage { is_enabled: true, monthly_limit: 50.0, used_credits: 25.0, currency: "" }))
+    assert b is .Some(x) && x.used == "25.00" && x.limit == "50.00"
+    let c = format_extra_usage(.Some(ExtraUsage { is_enabled: true, monthly_limit: 100.0, used_credits: 90.0, currency: "$$" }))
+    assert c is .Some(x) && x.utilization_pct == 90.0 && x.status == .High && x.over.is_none()
+    let d = format_extra_usage(.Some(ExtraUsage { is_enabled: true, monthly_limit: 5.0, used_credits: 5.39, currency: "USD" }))
+    assert d is .Some(x) && x.used == "$$5.39" && x.limit == "$$5.00" && x.over == .Some("$$0.39") && x.utilization_pct == 108.0 && x.status == .High
+    let e = format_extra_usage(.Some(ExtraUsage { is_enabled: true, monthly_limit: 20.0, used_credits: 5.0, currency: "EUR" }))
+    assert e is .Some(x) && x.used == "EUR 5.00"
+}
+
+test "profile-usage.test.ts: computeWeeklyPace" {
+    let day = 86400000.0
+    let week = 7.0 * day
+    let reset = 10.0 * week
+    assert compute_weekly_pace(.None, .Some(reset), reset - 3.0 * day).is_none()
+    assert compute_weekly_pace(.Some(0.5), .None, reset - 3.0 * day).is_none()
+    let half = compute_weekly_pace(.Some(0.5), .Some(reset), reset - 3.5 * day)
+    assert half is .Some(p) && p.expected_pct == 50.0 && p.actual_pct == 50.0 && p.delta_pct == 0.0 && p.status == .On
+    let ahead = compute_weekly_pace(.Some(0.6), .Some(reset), reset - 5.25 * day)
+    assert ahead is .Some(p) && p.expected_pct == 25.0 && p.actual_pct == 60.0 && p.delta_pct == 35.0 && p.status == .Ahead
+    let under = compute_weekly_pace(.Some(0.3), .Some(reset), reset - 1.75 * day)
+    assert under is .Some(p) && p.expected_pct == 75.0 && p.actual_pct == 30.0 && p.status == .Under
+    let proj = compute_weekly_pace(.Some(0.3), .Some(reset), reset - 3.5 * day)
+    assert proj is .Some(p) && p.projected_pct == .Some(60.0)
+    let early = compute_weekly_pace(.Some(0.02), .Some(reset), reset - week + 0.02 * week)
+    assert early is .Some(p) && p.projected_pct.is_none()
+    let past = compute_weekly_pace(.Some(0.9), .Some(reset), reset + day)
+    assert past is .Some(p) && p.expected_pct == 100.0
+}
+
+// --- setting-row.test.ts -------------------------------------------------------------
+
+priv fn env(name: str, value: Option<str>, use_: EnvUse) -> Option<EnvSource> {
+    .Some(EnvSource { name: name.clone(), value: value.clone(), use_ })
+}
+
+test "setting-row.test.ts: envOverrideText" {
+    assert env_override_text(env("MERIDIAN_TELEMETRY_RETENTION_DAYS", .Some("30"), .Value), .Some("30 days"), .Some("14 days")) == .Some("In use: 30 days, from MERIDIAN_TELEMETRY_RETENTION_DAYS=30 (env); saved setting 14 days is ignored")
+    assert env_override_text(env("MERIDIAN_ROUTING", .Some("priority"), .Value), .Some("priority"), .None) == .Some("In use: priority, from MERIDIAN_ROUTING=priority (env); no setting saved here")
+    assert env_override_text(.None, .Some("7 days"), .Some("7 days")).is_none()
+    assert env_override_text(.Some(EnvSource { name: "MERIDIAN_API_KEY", secret: true }), .None, .None) == .Some("In use: from MERIDIAN_API_KEY (env, set; value hidden); no setting saved here")
+    let leak = env_override_text(.Some(EnvSource { name: "MERIDIAN_HOOK_TOKEN", value: .Some("s3cr3t-value"), secret: true }), .None, .None) ?? ""
+    assert !leak.contains("s3cr3t-value")
+    assert env_override_text(env("MERIDIAN_TELEMETRY_PERSIST", .Some(""), .Value), .Some("memory"), .Some("SQLite")) == .Some("In use: memory, from MERIDIAN_TELEMETRY_PERSIST (env, set but empty); saved setting SQLite is ignored")
+    assert env_override_text(env("MERIDIAN_TELEMETRY_RETENTION_DAYS", .Some("abc"), .Ignored), .Some("14 days"), .Some("14 days")) == .Some("MERIDIAN_TELEMETRY_RETENTION_DAYS is set but not a valid number (abc); saved setting 14 days used")
+    assert env_override_text(env("MERIDIAN_TELEMETRY_RETENTION_DAYS", .Some(""), .Ignored), .Some("7 days"), .None) == .Some("MERIDIAN_TELEMETRY_RETENTION_DAYS is set but empty; default 7 days used")
+    assert env_override_text(env("MERIDIAN_TELEMETRY_SIZE", .Some("lots"), .Default), .Some("1,000 rows"), .Some("3,000 rows")) == .Some("In use: 1,000 rows (default), from MERIDIAN_TELEMETRY_SIZE=lots (env, not a positive number); saved setting 3,000 rows is ignored")
+    assert env_override_text(env("MERIDIAN_DIAGNOSTIC_LOG_SIZE", .Some(""), .Default), .Some("500 entries"), .None) == .Some("In use: 500 entries (default), from MERIDIAN_DIAGNOSTIC_LOG_SIZE (env, set but empty); no setting saved here")
+    assert env_override_text(env("MERIDIAN_CLAUDE_PATH", .None, .Value), .Some("/opt/claude 9.9.3"), .Some("system")) == .Some("In use: /opt/claude 9.9.3, from MERIDIAN_CLAUDE_PATH (env); saved setting system is ignored")
+}
+
+test "setting-row.test.ts: label and control share the head; desc, status and env follow" {
+    let html = setting_row_html(SettingRowView { label: "Retention", for_id: .Some("tel-retention"), control_html: "<input id=\"tel-retention\">", desc: .Some("How long rows are kept"), status_html: ["now: 30d"], env_text: .Some("In use: 30 days, from X=30 (env); saved setting 14 days is ignored") })
+    assert html.contains("<label class=\"setting-label\" for=\"tel-retention\">Retention</label><div class=\"setting-control\"><input id=\"tel-retention\"></div></div>")
+    let desc = html.find("setting-desc") ?? 0
+    let status = html.find("setting-status") ?? 0
+    let envline = html.find("setting-env") ?? 0
+    assert desc < status && status < envline
+}
+
+test "setting-row.test.ts: escapes the label, description and override text, and omits empty parts" {
+    let html = setting_row_html(SettingRowView { label: "<b>x</b>", control_html: "", desc: .Some("a & b"), env_text: .Some("\"quoted\" <tag>") })
+    assert html.contains("&lt;b&gt;x&lt;/b&gt;")
+    assert html.contains("a &amp; b")
+    assert html.contains("&quot;quoted&quot; &lt;tag&gt;")
+    let bare = setting_row_html(SettingRowView { label: "L", control_html: "" })
+    assert !bare.contains("setting-desc") && !bare.contains("setting-status") && !bare.contains("setting-env")
+}
+
+test "setting-row.test.ts: the settings page ships both views and no longer the old rows" {
+    assert SETTINGS_PAGE_HTML.contains("var envOverrideText = ")
+    assert SETTINGS_PAGE_HTML.contains("var settingRowHtml = ")
+    assert !SETTINGS_PAGE_HTML.contains("env override active")
+    assert !SETTINGS_PAGE_HTML.contains("feature-info")
+    assert SETTINGS_PAGE_HTML.contains("name: 'MERIDIAN_NO_UPDATE_CHECK'")
+    assert SETTINGS_PAGE_HTML.contains("name: 'MERIDIAN_CLAUDE_PATH'")
+}
+
+// --- provider-view.test.ts and provider-setup.test.ts -------------------------------
+
+priv fn sample_snapshot() -> ProviderSnapshot {
+    ProviderSnapshot { fetched_at: 1000.0, providers: [
+        ProviderUsage { id: .Claude, name: "Claude", enabled: true, status: "healthy", endpoint: "/v1/messages",
+            activity: .Some(ProviderActivity { requests: 2.0, errors: 0.0, input_tokens: 10.0, output_tokens: 2.0, cache_read_tokens: 0.0 }),
+            accounts: [ProviderAccount { id: "<script>alert(1)</script>", fetched_at: .Some(1000.0), windows: [ProviderWindow { kind: "5h", utilization: 0.25, resets_at: 900000.0 }] }] },
+        ProviderUsage { id: .Antigravity, name: "Antigravity", enabled: true, status: "unavailable", endpoint: "/antigravity/v1/messages", error: .Some("quota unavailable") },
+    ] }
+}
+
+priv fn tab_names(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let marker = "data-provider=\""
+    let rest: str = html.clone()
+    while (try rest.find(marker)).ok() is .Some(at) {
+        let tail: str = rest[at + marker.len()..].clone()
+        let end = tail.find("\"") ?? 0
+        out.push(tail[0..end].clone())
+        rest = tail
+    }
+    out
+}
+
+test "provider-view.test.ts: keeps unavailable providers visible and labels partial totals" {
+    let html = provider_overview(sample_snapshot(), .None, LocalClock.utc())
+    assert html.contains("totals are partial")
+    assert html.contains("quota unavailable")
+    assert html.contains("&lt;script&gt;")
+    assert !html.contains("<script>")
+}
+
+test "provider-view.test.ts: filters provider cards without changing account ownership" {
+    let html = provider_overview(sample_snapshot(), .Some(.Antigravity), LocalClock.utc())
+    assert html.contains("data-provider-card=\"antigravity\"")
+    assert !html.contains("data-provider-card=\"claude\"")
+    assert !html.contains("Manage Claude accounts")
+}
+
+test "provider-view.test.ts: offers a ChatGPT tab only where ChatGPT is served" {
+    assert tab_names(provider_overview(sample_snapshot(), .None, LocalClock.utc())) == ["all", "claude", "antigravity"]
+    let claude_only = provider_overview(sample_snapshot(), .Some(.Chatgpt), LocalClock.utc())
+    assert claude_only.contains("data-provider=\"all\" aria-pressed=\"true\"")
+    assert claude_only.contains("data-provider-card=\"claude\"")
+    let served = sample_snapshot()
+    served.providers.push(ProviderUsage { id: .Chatgpt, name: "ChatGPT", enabled: true, status: "healthy", endpoint: "/v1/messages" })
+    assert tab_names(provider_overview(served, .None, LocalClock.utc())) == ["all", "claude", "antigravity", "chatgpt"]
+    assert !provider_overview(served, .Some(.Chatgpt), LocalClock.utc()).contains("data-provider-card=\"claude\"")
+}
+
+test "provider-view.test.ts: rejects malformed provider data rather than rendering invented numbers" {
+    let bad = std.json.Value.parse("{\"fetchedAt\":1000,\"providers\":[{\"id\":\"antigravity\"}]}") catch { std.json.Bad { .. } => std.json.Value.Null }
+    let refused = try parse_provider_snapshot(bad)
+    assert refused.is_err()
+    let over = std.json.Value.parse("{\"fetchedAt\":1,\"providers\":[{\"id\":\"claude\",\"name\":\"C\",\"enabled\":true,\"status\":\"s\",\"endpoint\":\"e\",\"accounts\":[{\"id\":\"a\",\"windows\":[{\"type\":\"t\",\"utilization\":1.5,\"resetsAt\":0}]}]}]}") catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert (try parse_provider_snapshot(over)).is_err()
+}
+
+test "provider-setup.test.ts: renders only validated account models and explains missing model data" {
+    let html = provider_setup_html(.Some(["bad<script>", "gemini-test-high", "gemini-test-low"]), "/antigravity/v1/messages")
+    assert !html.contains("bad<script>")
+    assert html.contains("value=\"gemini-test-low\" selected")
+    assert html.contains("OpenCode V1")
+    assert !html.contains("name=\"agy-default\" checked")
+    assert provider_setup_html(.None, "/v1/messages").contains("when account models load")
+}
+
+// --- cli-dashboard.test.ts ---------------------------------------------------------
+
+priv const NOW: f64 = 1754600000000.0
+priv const HOUR: f64 = 3600000.0
+priv const DAY: f64 = 86400000.0
+
+priv fn healthy_fleet() -> CliDashboardInput {
+    CliDashboardInput {
+        host: "127.0.0.1",
+        port: 3456.0,
+        now: NOW,
+        health: .Some(HealthPayload { status: .Some("healthy"), auth: .Some(HealthAuth { logged_in: true, email: .Some("someone@example.com"), subscription_type: .Some("max") }), mode: .Some("internal") }),
+        profile_list: .Some(ProfileListPayload { routing: .Some("sticky"), profiles: [
+            ProfileListEntry { id: .Some("primary"), kind: .Some("claude-max"), is_active: true },
+            ProfileListEntry { id: .Some("weekend"), kind: .Some("claude-max") },
+            ProfileListEntry { id: .Some("borrowed"), kind: .Some("claude-max") },
+        ] }),
+        quota: .Some(QuotaPayload { profiles: [
+            QuotaProfile { id: .Some("primary"), windows: [
+                UsageWindow { kind: .Some("five_hour"), utilization: .Some(0.66), utilization_set: true, resets_at: .Some(NOW + 2.0 * HOUR + 840000.0) },
+                UsageWindow { kind: .Some("seven_day"), utilization: .Some(0.74), utilization_set: true, resets_at: .Some(NOW + 3.0 * DAY + 6.0 * HOUR) },
+            ] },
+            QuotaProfile { id: .Some("weekend") },
+            QuotaProfile { id: .Some("borrowed"), windows: [
+                UsageWindow { kind: .Some("seven_day"), utilization: .Some(0.3), utilization_set: true, resets_at: .Some(NOW + DAY) },
+                UsageWindow { kind: .Some("seven_day_opus"), utilization: .Some(0.91), utilization_set: true, resets_at: .Some(NOW + DAY) },
+            ] },
+        ] }),
+        summary: .Some(SummaryPayload { total_requests: .Some(1714.0), error_count: .Some(3.0), envelope_violation_count: .Some(0.0), p50: .Some(4200.0), p95: .Some(18300.0),
+            total_input_tokens: .Some(1240000.0), total_output_tokens: .Some(2300000.0), avg_cache_hit_rate: .Some(0.87), total_usd: .Some(312.45),
+            by_profile: [("primary", ProfileCost { requests: .Some(1700.0), estimated_usd: .Some(310.2) }), ("borrowed", ProfileCost { requests: .Some(14.0), estimated_usd: .Some(2.25) })] }),
+    }
+}
+
+priv fn count_of(hay: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let rest: str = hay.clone()
+    while (try rest.find(needle)).ok() is .Some(at) {
+        n += 1
+        rest = rest[at + needle.len()..].clone()
+    }
+    n
+}
+
+test "cli-dashboard.test.ts: a healthy fleet" {
+    let out = render_cli_dashboard(healthy_fleet(), false)
+    assert out.contains("primary") && out.contains("weekend") && out.contains("borrowed")
+    assert count_of(out, "ACTIVE") == 1
+    assert out.contains("Operational") && out.contains("primary claude-max")
+    assert out.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:3456")
+    assert out.contains("someone@example.com (max) · internal · port 3456")
+    assert out.contains("7d Opus") && out.contains("66%") && out.contains("74%") && out.contains("91%")
+    assert out.contains("138%") && out.contains("runs out before reset")
+    assert out.contains("-56%") && out.contains("~35% by reset")
+    assert out.contains("1714") && out.contains("3 errors") && out.contains("2.3M") && out.contains("1.2M in") && out.contains("87%")
+    assert out.contains("$$312") && out.contains("4.2s") && out.contains("p95 18.3s")
+    assert !out.contains("wire-contract violations")
+    assert out.contains("$$310") && out.contains("1700 requests · est. API value · 24h") && out.contains("14 requests · est. API value · 24h")
+    assert out.contains("no usage data yet") && out.contains("no traffic · 24h")
+}
+
+test "cli-dashboard.test.ts: aligns the figure column across every account" {
+    let out = render_cli_dashboard(healthy_fleet(), false)
+    let col: Option<u64> = .None
+    let rows: u64 = 0
+    for line in out.split("\n") {
+        if line.contains("░") || line.contains("█") {
+            rows += 1
+            let at = line.find("%") ?? 0
+            let units = utf16_len(line[0..at])
+            if col is .Some(c) {
+                assert c == units
+            }
+            col = .Some(units)
+        }
+    }
+    assert rows > 3
+}
+
+test "cli-dashboard.test.ts: missing fields render as unknown" {
+    let input = CliDashboardInput { host: "127.0.0.1", port: 3456.0, now: NOW,
+        health: .Some(HealthPayload { status: .Some("degraded") }),
+        profile_list: .Some(ProfileListPayload { profiles: [ProfileListEntry { id: .Some("primary"), is_active: true }] }),
+        quota: .Some(QuotaPayload { profiles: [QuotaProfile { id: .Some("primary") }] }),
+        summary: .Some(SummaryPayload { error_count: .Some(0.0) }) }
+    let out = render_cli_dashboard(input, false)
+    for line in out.split("\n") {
+        if line.contains("Requests") {
+            assert line.contains("—")
+        }
+        if line.contains("Cache Hit") {
+            assert line.contains("—")
+        }
+    }
+    assert out.contains("Median Response  —") && out.contains("p95 —")
+    assert out.contains("Degraded") && out.contains("primary") && out.contains("no usage data yet")
+}
+
+test "cli-dashboard.test.ts: says why a section is missing instead of showing it empty" {
+    let input = healthy_fleet()
+    input.profile_list = .None
+    input.quota = .None
+    input.summary = .None
+    input.unavailable_accounts = .Some("accounts unavailable — the running instance requires an API key")
+    input.unavailable_traffic = .Some("traffic unavailable — the running instance requires an API key")
+    let out = render_cli_dashboard(input, false)
+    assert out.contains("accounts unavailable") && out.contains("traffic unavailable")
+    assert !out.contains("$$0.00")
+}
+
+test "cli-dashboard.test.ts: priority routing renders pool position and exhaustion" {
+    let input = healthy_fleet()
+    if input.profile_list is .Some(pl) {
+        let p = pl.clone()
+        p.routing = .Some("priority")
+        p.profile_order = ["borrowed", "primary", "weekend"]
+        p.exhausted = [ExhaustedEntry { id: .Some("primary"), until: .Some(NOW + 2.0 * HOUR) }]
+        input.profile_list = .Some(p)
+    }
+    let out = render_cli_dashboard(input, false)
+    assert out.contains("#1 in pool") && out.contains("#2 in pool")
+    assert out.contains("exhausted · resets in 2h")
+    assert !out.contains("ACTIVE")
+}
+
+priv fn strip_ansi(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0x1b {
+            while i < s.len() && s.byte(i) != 'm' {
+                i += 1
+            }
+            i += 1
+        } else {
+            let start = i
+            i += 1
+            while i < s.len() && s.byte(i) != 0x1b {
+                i += 1
+            }
+            out.push(s[start..i])
+        }
+    }
+    out
+}
+
+test "cli-dashboard.test.ts: colour" {
+    let plain = render_cli_dashboard(healthy_fleet(), false)
+    assert !plain.contains("\u{1b}")
+    let colored = render_cli_dashboard(healthy_fleet(), true)
+    assert colored.contains("\u{1b}[38;5;")
+    assert strip_ansi(colored) == plain
+    for line in colored.split("\n") {
+        if line.contains("91%") {
+            assert line.contains("\u{1b}[38;5;203m")
+        }
+        if line.contains("-56%") {
+            assert line.contains("\u{1b}[38;5;71m")
+        }
+    }
+}
+
+test "cli-dashboard.test.ts: accounts come from configuration, not telemetry" {
+    let leftover = SummaryPayload { total_usd: .Some(0.17), by_profile: [("default", ProfileCost { requests: .Some(100.0), estimated_usd: .Some(0.0) }), ("former-seat", ProfileCost { requests: .Some(27.0), estimated_usd: .Some(0.17) })] }
+    let chatgpt_only = healthy_fleet()
+    chatgpt_only.health = .Some(HealthPayload { status: .Some("degraded"), mode: .Some("internal") })
+    chatgpt_only.profile_list = .Some(ProfileListPayload { chatgpt: true })
+    chatgpt_only.quota = .Some(QuotaPayload {})
+    chatgpt_only.summary = .Some(leftover.clone())
+    let out = render_cli_dashboard(chatgpt_only, false)
+    assert !out.contains("former-seat")
+    assert !out.contains("ACCOUNT")
+    let ambient = healthy_fleet()
+    ambient.profile_list = .Some(ProfileListPayload {})
+    ambient.quota = .Some(QuotaPayload {})
+    ambient.summary = .Some(leftover)
+    let out2 = render_cli_dashboard(ambient, false)
+    assert out2.contains("someone@example.com")
+    assert !out2.contains("former-seat")
+}
+
+// --- site-header.test.ts and telemetry-icon.test.ts (the parts about markup) ----------
+
+test "site-header.test.ts: every header page carries the shared header and theme" {
+    for page in [LANDING_HTML, DASHBOARD_HTML, PROFILE_PAGE_HTML, SETTINGS_PAGE_HTML, PROVIDER_PAGE_HTML] {
+        assert page.contains(PROFILE_BAR_HTML)
+        assert page.contains(THEME_CSS)
+    }
+}
+
+test "site-header.test.ts: the login callback page has no site header" {
+    let html = render_login_callback_page(LoginCallbackPageParams { ok: true, profile_id: .Some("work") })
+    assert !html.contains("meridian-header")
+    assert html.contains("Profile <strong>work</strong> is authenticated.")
+    let failed = render_login_callback_page(LoginCallbackPageParams { ok: false, message: .Some("<bad>") })
+    assert failed.contains("Login failed") && failed.contains("&lt;bad&gt;")
+}
+
+test "telemetry-icon.test.ts: the served icon is an SVG" {
+    assert ICON_SVG.contains("<svg")
+}

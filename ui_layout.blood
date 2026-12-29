@@ -1,0 +1,76 @@
+namespace blood_meridian.ui
+
+// pageLayout.ts: how much of the window Meridian's web pages may use. The
+// choice is the `layout` setting in settings.json and is applied while the
+// page is served, by marking the root element with `data-layout`.
+
+@derive(Copy, Eq)
+pub enum PageLayout {
+    Contained
+    Wide
+}
+
+/// `PAGE_LAYOUTS`, in upstream's order.
+pub fn page_layout_names() -> Vec<str> {
+    ["contained", "wide"]
+}
+
+pub fn PageLayout.name(l: PageLayout) -> str {
+    match l {
+        .Contained => "contained",
+        .Wide => "wide",
+    }
+}
+
+/// `isPageLayout`: only the exact lower-case names.
+pub fn is_page_layout(value: Option<str>) -> bool {
+    if value is .Some(v) {
+        return v == "contained" || v == "wide"
+    }
+    false
+}
+
+/// `resolvePageLayout`: anything unknown, including unset or a value that is
+/// not a string (pass `.None`), is contained.
+pub fn resolve_page_layout(value: Option<str>) -> PageLayout {
+    if value is .Some(v) && v == "wide" { .Wide } else { .Contained }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Whether a JavaScript `\s` or `>` starts at byte `at` of `html`.
+priv fn root_tag_continues(html: str, at: u64) -> bool {
+    if at >= html.len() {
+        return false
+    }
+    let d = std.text.decode_char(html, at)
+    d.c == 0x3e || blood_meridian.config.is_js_space(d.c)
+}
+
+/// `withPageLayout`: a contained page is returned unchanged; a wide page has
+/// its first `<html` tag (case-insensitive, followed by whitespace or `>`)
+/// rewritten to `<html data-layout="wide"`.
+pub fn with_page_layout(html: str, layout: PageLayout) -> str {
+    if layout == .Contained {
+        return html.clone()
+    }
+    let tag = "<html"
+    let n = html.len()
+    let i: u64 = 0
+    while i + 5 <= n {
+        let hit = for j in 0..5 {
+            if ascii_lower_byte(html.byte(i + j)) != tag.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if hit && root_tag_continues(html, i + 5) {
+            return "${html[0..i]}<html data-layout=\"${layout.name()}\"${html[i + 5..]}"
+        }
+        i += 1
+    }
+    html.clone()
+}

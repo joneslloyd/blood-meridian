@@ -1,0 +1,509 @@
+namespace blood_meridian.ui
+
+// providerView.ts and providerSetup.ts: the provider cards `GET
+// /providers/view` renders into PROVIDER_PAGE_HTML, and the Antigravity
+// client-setup form inside them. The command generator itself
+// (`providerSetupCommand`) runs only in the browser, serialized inside
+// PROVIDER_SETUP_JS, so it is not ported as Blood logic.
+
+@derive(Copy, Eq)
+pub enum ProviderId {
+    Claude
+    Antigravity
+    Chatgpt
+}
+
+pub fn ProviderId.name(id: ProviderId) -> str {
+    match id {
+        .Claude => "claude",
+        .Antigravity => "antigravity",
+        .Chatgpt => "chatgpt",
+    }
+}
+
+pub fn provider_id_from_name(s: str) -> Option<ProviderId> {
+    if s == "claude" {
+        return .Some(.Claude)
+    }
+    if s == "antigravity" {
+        return .Some(.Antigravity)
+    }
+    if s == "chatgpt" {
+        return .Some(.Chatgpt)
+    }
+    .None
+}
+
+/// `Option<ProviderId>` is `Option<ProviderId>`, where `.None` is `all`.
+/// `isOption<ProviderId>` plus the route's fallback: anything but a known name
+/// (or `all`) shows every provider.
+pub fn provider_filter_from_query(value: Option<str>) -> Option<ProviderId> {
+    let .Some(v) = value else { return .None }
+    provider_id_from_name(v)
+}
+
+pub struct ProviderWindow {
+    /// `type`.
+    pub kind: str
+    pub group: Option<str> = .None
+    pub utilization: f64
+    pub resets_at: f64
+}
+
+pub struct ProviderAccount {
+    pub id: str
+    pub label: Option<str> = .None
+    pub active: Option<bool> = .None
+    pub fetched_at: Option<f64> = .None
+    pub error: Option<str> = .None
+    pub windows: Vec<ProviderWindow> = []
+}
+
+pub struct ProviderCapability {
+    pub name: str
+    pub status: str
+    pub detail: str
+}
+
+@derive(Copy)
+pub struct ProviderActivity {
+    pub requests: f64
+    pub errors: f64
+    pub input_tokens: f64
+    pub output_tokens: f64
+    pub cache_read_tokens: f64
+}
+
+/// `ProviderUsage`.
+pub struct ProviderUsage {
+    pub id: ProviderId
+    pub name: str
+    pub enabled: bool
+    pub status: str
+    pub endpoint: str
+    pub error: Option<str> = .None
+    pub models: Option<Vec<str>> = .None
+    pub observed_since: Option<f64> = .None
+    pub capabilities: Option<Vec<ProviderCapability>> = .None
+    pub activity: Option<ProviderActivity> = .None
+    pub accounts: Vec<ProviderAccount> = []
+}
+
+/// `ProviderSnapshot`: what `/providers/status` answers.
+pub struct ProviderSnapshot {
+    pub providers: Vec<ProviderUsage>
+    pub fetched_at: f64
+}
+
+/// `parseProviderSnapshot` refused the value.
+@derive(Copy)
+pub struct InvalidProviderResponse {}
+
+priv fn pj_object(v: std.json.Value) -> std.json.Value fails { InvalidProviderResponse } {
+    if !v.is_object() {
+        fail InvalidProviderResponse {}
+    }
+    v.clone()
+}
+
+priv fn pj_field(o: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(v) = o.get_view(key) else { return .None }
+    .Some(v.to_owned())
+}
+
+priv fn pj_string(v: Option<std.json.Value>) -> str fails { InvalidProviderResponse } {
+    let .Some(x) = v else { fail InvalidProviderResponse {} }
+    let .Some(s) = x.as_str() else { fail InvalidProviderResponse {} }
+    s
+}
+
+priv fn pj_number(v: Option<std.json.Value>) -> f64 fails { InvalidProviderResponse } {
+    let .Some(x) = v else { fail InvalidProviderResponse {} }
+    if !x.is_number() {
+        fail InvalidProviderResponse {}
+    }
+    let .Some(n) = x.as_f64() else { fail InvalidProviderResponse {} }
+    if !n.is_finite() {
+        fail InvalidProviderResponse {}
+    }
+    n
+}
+
+priv fn pj_count(v: Option<std.json.Value>) -> f64 fails { InvalidProviderResponse } {
+    let n = pj_number(v)?
+    if n < 0.0 {
+        fail InvalidProviderResponse {}
+    }
+    n
+}
+
+priv fn pj_bool(v: Option<std.json.Value>) -> bool fails { InvalidProviderResponse } {
+    let .Some(x) = v else { fail InvalidProviderResponse {} }
+    let .Some(b) = x.as_bool() else { fail InvalidProviderResponse {} }
+    b
+}
+
+priv fn pj_array(v: Option<std.json.Value>) -> Vec<std.json.Value> fails { InvalidProviderResponse } {
+    let .Some(x) = v else { fail InvalidProviderResponse {} }
+    if !x.is_array() {
+        fail InvalidProviderResponse {}
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..x.len() {
+        if x.at_view(i) is .Some(e) {
+            out.push(e.to_owned())
+        }
+    }
+    out
+}
+
+priv fn pj_opt_string(v: Option<std.json.Value>) -> Option<str> fails { InvalidProviderResponse } {
+    if v.is_none() {
+        return .None
+    }
+    .Some(pj_string(v)?)
+}
+
+priv fn pj_opt_number(v: Option<std.json.Value>) -> Option<f64> fails { InvalidProviderResponse } {
+    if v.is_none() {
+        return .None
+    }
+    .Some(pj_number(v)?)
+}
+
+priv fn pj_window(value: std.json.Value) -> ProviderWindow fails { InvalidProviderResponse } {
+    let w = pj_object(value)?
+    let utilization = pj_count(pj_field(w, "utilization"))?
+    if utilization > 1.0 {
+        fail InvalidProviderResponse {}
+    }
+    ProviderWindow { kind: pj_string(pj_field(w, "type"))?, group: pj_opt_string(pj_field(w, "group"))?, utilization, resets_at: pj_number(pj_field(w, "resetsAt"))? }
+}
+
+priv fn pj_account(value: std.json.Value) -> ProviderAccount fails { InvalidProviderResponse } {
+    let a = pj_object(value)?
+    let id = pj_string(pj_field(a, "id"))?
+    let label = pj_opt_string(pj_field(a, "label"))?
+    let active_v = pj_field(a, "active")
+    let active: Option<bool> = if active_v.is_none() { .None } else { .Some(pj_bool(active_v)?) }
+    let fetched_at = pj_opt_number(pj_field(a, "fetchedAt"))?
+    let error = pj_opt_string(pj_field(a, "error"))?
+    let windows: Vec<ProviderWindow> = []
+    for w in pj_array(pj_field(a, "windows"))? {
+        windows.push(pj_window(w)?)
+    }
+    ProviderAccount { id, label, active, fetched_at, error, windows }
+}
+
+priv fn pj_provider(value: std.json.Value) -> ProviderUsage fails { InvalidProviderResponse } {
+    let p = pj_object(value)?
+    let id_v = pj_field(p, "id")
+    let id_name: str = ""
+    if id_v is .Some(x) && x.as_str() is .Some(s) {
+        id_name = s
+    }
+    let .Some(id) = provider_id_from_name(id_name) else { fail InvalidProviderResponse {} }
+    let activity_v = pj_field(p, "activity")
+    let name = pj_string(pj_field(p, "name"))?
+    let enabled = pj_bool(pj_field(p, "enabled"))?
+    let status = pj_string(pj_field(p, "status"))?
+    let endpoint = pj_string(pj_field(p, "endpoint"))?
+    let error = pj_opt_string(pj_field(p, "error"))?
+    let models_v = pj_field(p, "models")
+    let models: Option<Vec<str>> = .None
+    if models_v.is_some() {
+        let ms: Vec<str> = []
+        for m in pj_array(models_v)? {
+            ms.push(pj_string(.Some(m.clone()))?)
+        }
+        models = .Some(ms)
+    }
+    let observed_since = pj_opt_number(pj_field(p, "observedSince"))?
+    let caps_v = pj_field(p, "capabilities")
+    let capabilities: Option<Vec<ProviderCapability>> = .None
+    if caps_v.is_some() {
+        let cs: Vec<ProviderCapability> = []
+        for c in pj_array(caps_v)? {
+            let o = pj_object(c)?
+            cs.push(ProviderCapability { name: pj_string(pj_field(o, "name"))?, status: pj_string(pj_field(o, "status"))?, detail: pj_string(pj_field(o, "detail"))? })
+        }
+        capabilities = .Some(cs)
+    }
+    let activity: Option<ProviderActivity> = .None
+    if activity_v is .Some(av) {
+        let a = pj_object(av)?
+        activity = .Some(ProviderActivity {
+            requests: pj_count(pj_field(a, "requests"))?,
+            errors: pj_count(pj_field(a, "errors"))?,
+            input_tokens: pj_count(pj_field(a, "inputTokens"))?,
+            output_tokens: pj_count(pj_field(a, "outputTokens"))?,
+            cache_read_tokens: pj_count(pj_field(a, "cacheReadTokens"))?,
+        })
+    }
+    let accounts: Vec<ProviderAccount> = []
+    for a in pj_array(pj_field(p, "accounts"))? {
+        accounts.push(pj_account(a)?)
+    }
+    ProviderUsage { id, name, enabled, status, endpoint, error, models, observed_since, capabilities, activity, accounts }
+}
+
+/// `parseProviderSnapshot`: the desktop's dependency-free validation of a
+/// `/providers/status` answer. Refuses rather than invent numbers.
+pub fn parse_provider_snapshot(value: std.json.Value) -> ProviderSnapshot fails { InvalidProviderResponse } {
+    let input = pj_object(value)?
+    let fetched_at = pj_number(pj_field(input, "fetchedAt"))?
+    let providers: Vec<ProviderUsage> = []
+    for p in pj_array(pj_field(input, "providers"))? {
+        providers.push(pj_provider(p)?)
+    }
+    ProviderSnapshot { providers, fetched_at }
+}
+
+priv fn provider_label(id: ProviderId) -> str {
+    match id {
+        .Claude => "Claude",
+        .Antigravity => "Antigravity",
+        .Chatgpt => "ChatGPT",
+    }
+}
+
+priv fn provider_eyebrow(id: ProviderId) -> str {
+    match id {
+        .Claude => "Anthropic subscription",
+        .Antigravity => "Google subscription",
+        .Chatgpt => "OpenAI subscription",
+    }
+}
+
+priv fn provider_window_label(value: str) -> str {
+    if value == "gemini-weekly" || value == "3p-weekly" || value == "seven_day" || value == "7d" {
+        return "Weekly"
+    }
+    if value == "gemini-5h" || value == "3p-5h" || value == "five_hour" || value == "5h" {
+        return "5 hours"
+    }
+    if value == "30d" {
+        return "30 days"
+    }
+    value.replace("_", " ")
+}
+
+priv fn opt_truthy(s: Option<str>) -> bool {
+    if s is .Some(v) {
+        return !v.is_empty()
+    }
+    false
+}
+
+priv fn render_provider_window(data: ProviderSnapshot, p: ProviderUsage, account: ProviderAccount, w: ProviderWindow, clock: LocalClock) -> str {
+    let fetched = account.fetched_at ?? 0.0
+    let stale = opt_truthy(account.error) || fetched == 0.0 || fetched.is_nan() || data.fetched_at - fetched > 90000.0 || w.resets_at <= data.fetched_at
+    let value = js_round(w.utilization * 100.0)
+    let group: str = w.group ?? ""
+    let group_prefix: str = if group.is_empty() { "" } else { "$group · " }
+    let cls: str = if stale { "stale" } else if value >= 85.0 { "danger" } else if value >= 60.0 { "warning" } else { "" }
+    let aria_group: str = if group.is_empty() { p.name.clone() } else { group.clone() }
+    let stale_note = if stale { " · stale" } else { "" }
+    let reset_word = if stale { "Last known reset" } else { "Resets" }
+    "<div class=\"provider-quota\"><div><span>${escape_html(group_prefix)}${escape_html(provider_window_label(w.kind))}</span><strong>${js_number(value)}% used$stale_note</strong></div><progress max=\"1\" value=\"${js_number(w.utilization)}\" class=\"$cls\" aria-label=\"${escape_html(aria_group)} ${escape_html(w.kind)} usage\"></progress><small>$reset_word ${escape_html(js_date_locale(w.resets_at, clock))}</small></div>"
+}
+
+priv fn render_provider_account(data: ProviderSnapshot, p: ProviderUsage, account: ProviderAccount, clock: LocalClock) -> str {
+    let out: str = "<section class=\"provider-account\"><h3>"
+    let label: str = account.label ?? account.id.clone()
+    out.push(escape_html(label))
+    if account.active ?? false {
+        out.push(" <span class=\"provider-caption\">· Current account</span>")
+    }
+    out.push("</h3>")
+    if opt_truthy(account.error) {
+        let e: str = account.error ?? ""
+        out.push("<p class=\"provider-warning\">${escape_html(e)}")
+        if account.windows.len() > 0 {
+            out.push(" · Last known limits shown below.")
+        }
+        out.push("</p>")
+    }
+    let windows: str = ""
+    for w in account.windows {
+        windows.push(render_provider_window(data, p, account, w, clock))
+    }
+    if windows.is_empty() {
+        out.push("<p class=\"provider-caption\">No current quota data</p>")
+    } else {
+        out.push(windows)
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn render_provider_card(data: ProviderSnapshot, p: ProviderUsage, clock: LocalClock) -> str {
+    let out: str = "<article class=\"provider-card\" data-provider-card=\"${p.id.name()}\"><header><div><span class=\"provider-eyebrow\">${provider_eyebrow(p.id)}</span><h2>${escape_html(p.name)}</h2></div><span class=\"provider-state "
+    if p.status == "healthy" {
+        out.push("good")
+    }
+    let state: str = if p.enabled { p.status.clone() } else { "Not enabled" }
+    out.push("\">${escape_html(state)}</span></header>\n      ")
+    if !p.enabled {
+        let caption = match p.id {
+            .Antigravity => "Enable Antigravity alongside Claude in service settings.",
+            .Chatgpt => "Set MERIDIAN_CHATGPT_CREDENTIALS to enable ChatGPT on this service.",
+            .Claude => "Claude is not enabled on this service.",
+        }
+        out.push("<p class=\"provider-caption\">$caption</p></article>")
+        return out
+    }
+    out.push("<p class=\"provider-endpoint\">${escape_html(p.endpoint)}</p>")
+    if opt_truthy(p.error) {
+        let e: str = p.error ?? ""
+        out.push("<p class=\"provider-warning\" role=\"status\">${escape_html(e)}</p>")
+    }
+    out.push("\n      ")
+    if p.activity is .Some(a) {
+        out.push("<div class=\"provider-activity\"><span><strong>${js_locale_number(a.requests)}</strong> requests</span><span><strong>${js_locale_number(a.input_tokens + a.output_tokens)}</strong> tokens</span></div>")
+    } else {
+        out.push("<p class=\"provider-caption\">Activity unavailable</p>")
+    }
+    out.push("\n      ")
+    let accounts: str = ""
+    for account in p.accounts {
+        accounts.push(render_provider_account(data, p, account, clock))
+    }
+    if accounts.is_empty() {
+        out.push("<p class=\"provider-caption\">No account data available</p>")
+    } else {
+        out.push(accounts)
+    }
+    out.push("\n      ")
+    if p.capabilities is .Some(caps) && caps.len() > 0 {
+        out.push("<details class=\"provider-capabilities\"><summary>Capabilities and limits</summary><dl>")
+        for c in caps {
+            out.push("<div><dt>${escape_html(c.name)} <span>${escape_html(c.status)}</span></dt><dd>${escape_html(c.detail)}</dd></div>")
+        }
+        out.push("</dl></details>")
+    }
+    out.push("\n      ")
+    if p.models is .Some(models) && models.len() > 0 {
+        out.push("<details><summary>${models.len()} account models</summary><ul class=\"provider-models\">")
+        for m in models {
+            out.push("<li>${escape_html(m)}</li>")
+        }
+        out.push("</ul></details>")
+    }
+    out.push("\n      ")
+    if p.id == .Antigravity {
+        out.push(provider_setup_html(p.models, p.endpoint))
+    }
+    out.push("\n      ")
+    out.push(match p.id {
+        .Claude => "<a class=\"provider-link\" href=\"/profiles\" data-provider-page=\"/profiles\">Manage Claude accounts →</a>",
+        .Chatgpt => "<p class=\"provider-caption\">Pass-through to the ChatGPT Codex backend via /v1/responses. Reasoning arrives only as ChatGPT's short summaries.</p>",
+        .Antigravity => "<p class=\"provider-caption\">Uses the account signed in to Antigravity CLI. Client tools keep their own approval controls.</p>",
+    })
+    out.push("</article>")
+    out
+}
+
+/// `providerOverview`: the cards `/providers/view` returns. `clock` fixes the
+/// locale and time zone Node would format reset times in.
+pub fn provider_overview(data: ProviderSnapshot, filter: Option<ProviderId>, clock: LocalClock) -> str {
+    let has_chatgpt = false
+    for p in data.providers {
+        if p.id == .Chatgpt {
+            has_chatgpt = true
+        }
+    }
+    let tabs: Vec<ProviderId> = [.Claude, .Antigravity]
+    if has_chatgpt {
+        tabs.push(.Chatgpt)
+    }
+    let f: Option<ProviderId> = filter
+    if f is .Some(id) && !tabs.contains(id) {
+        f = .None
+    }
+    let out: str = "<div class=\"provider-tabs\" role=\"group\" aria-label=\"Provider filter\">"
+    out.push("<button data-provider=\"all\" aria-pressed=\"${f.is_none()}\">All providers</button>")
+    for id in tabs {
+        let pressed = f is .Some(x) && x == id
+        out.push("<button data-provider=\"${id.name()}\" aria-pressed=\"$pressed\">${provider_label(id)}</button>")
+    }
+    let active: u64 = 0
+    let measured: u64 = 0
+    let requests: f64 = 0.0
+    let tokens: f64 = 0.0
+    let errors: f64 = 0.0
+    for p in data.providers {
+        let shown = if f is .Some(x) { x == p.id } else { true }
+        if shown && p.enabled {
+            active += 1
+            if p.activity is .Some(a) {
+                measured += 1
+                requests = requests + a.requests
+                tokens = tokens + a.input_tokens + a.output_tokens
+                errors = errors + a.errors
+            }
+        }
+    }
+    out.push("</div>\n    <div class=\"provider-totals\" aria-label=\"Observed activity\"><div><span>Requests</span><strong>${total_text(measured, requests)}</strong></div><div><span>Input + output tokens</span><strong>${total_text(measured, tokens)}</strong></div><div><span>Errors</span><strong>${total_text(measured, errors)}</strong></div></div>\n    <p class=\"provider-caption\">Observed activity over the past hour. Subscription allowances stay separate.")
+    if measured < active {
+        out.push(" Some activity is unavailable; totals are partial.")
+    }
+    out.push("</p>\n    <div class=\"provider-grid\">")
+    for p in data.providers {
+        let shown = if f is .Some(x) { x == p.id } else { true }
+        if shown {
+            out.push(render_provider_card(data, p, clock))
+        }
+    }
+    out.push("</div>")
+    out
+}
+
+priv fn total_text(measured: u64, v: f64) -> str {
+    if measured > 0 { js_locale_number(v) } else { "—" }
+}
+
+/// `/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/`: an account model the setup form
+/// may offer.
+pub fn is_setup_model(m: str) -> bool {
+    let n = m.len()
+    if n == 0 || n > 200 {
+        return false
+    }
+    for i in 0..n {
+        let b = m.byte(i)
+        let alnum = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !alnum && (i == 0 || !(b == '.' || b == '_' || b == ':' || b == '-')) {
+            return false
+        }
+    }
+    true
+}
+
+/// `providerSetupHtml`: the Antigravity "Connect Pi or OpenCode" form.
+pub fn provider_setup_html(models: Option<Vec<str>>, route: str) -> str {
+    let available: Vec<str> = []
+    if models is .Some(ms) {
+        for m in ms {
+            if is_setup_model(m) {
+                available.push(m.clone())
+            }
+        }
+    }
+    if available.is_empty() {
+        return "<p class=\"provider-caption\">Client setup will be available when account models load.</p>"
+    }
+    let selected: str = available[0].clone()
+    for m in available {
+        if m.len() >= 11 && m.starts_with("gemini-") && m.ends_with("-low") {
+            selected = m.clone()
+            break
+        }
+    }
+    let options: str = ""
+    for m in available {
+        let sel = if m == selected { " selected" } else { "" }
+        options.push("<option value=\"${escape_html(m)}\"$sel>${escape_html(m)}</option>")
+    }
+    "<details class=\"provider-setup\" data-detail=\"antigravity-setup\"><summary>Connect Pi or OpenCode</summary>\n    <form class=\"provider-client-setup\" data-setup-route=\"${escape_html(route)}\">\n      <div class=\"provider-setup-fields\"><label>Client<select name=\"agy-client\"><option value=\"pi\">Pi</option><option value=\"opencode\">OpenCode V1</option></select></label>\n      <label>Account model<select name=\"agy-model\">$options</select></label></div>\n      <label class=\"provider-setup-default\"><input type=\"checkbox\" name=\"agy-default\"> Make this the client's default</label>\n      <details data-detail=\"antigravity-setup-auth\"><summary>Service authentication</summary><label>API-key environment variable <span>(optional)</span><input name=\"agy-key-env\" placeholder=\"MERIDIAN_CLIENT_KEY\" autocomplete=\"off\" spellcheck=\"false\"></label><p class=\"provider-caption\">If this Meridian service requires a key, set it in your client's environment and enter the variable name here.</p></details>\n      <label class=\"provider-setup-command\">Setup command<textarea data-setup-command readonly rows=\"4\" spellcheck=\"false\" aria-label=\"Antigravity client setup command\"></textarea></label>\n      <div class=\"provider-setup-actions\"><button type=\"button\" data-setup-copy>Copy command</button><span data-setup-status role=\"status\"></span></div>\n      <p class=\"provider-caption\">Run in a terminal with Meridian installed, then restart your client. Installs the provider and recovery integration; preserves other providers and tool permissions.</p>\n    </form></details>"
+}

@@ -1,0 +1,218 @@
+namespace blood_meridian.ui
+
+// profileUsage.ts: labels and formatting for OAuth usage windows, shared by
+// the terminal landing page. The browser pages carry their own copies of
+// these inside their constants.
+
+/// `WINDOW_LABELS`: short labels for Anthropic's raw window keys.
+pub fn window_label_known(kind: str) -> Option<str> {
+    if kind == "five_hour" {
+        return .Some("5h")
+    }
+    if kind == "seven_day" {
+        return .Some("7d")
+    }
+    if kind == "seven_day_opus" {
+        return .Some("7d Opus")
+    }
+    if kind == "seven_day_sonnet" {
+        return .Some("7d Sonnet")
+    }
+    if kind == "seven_day_fable" {
+        return .Some("7d Fable")
+    }
+    if kind == "seven_day_oauth_apps" {
+        return .Some("7d Apps")
+    }
+    if kind == "seven_day_cowork" {
+        return .Some("7d Cowork")
+    }
+    if kind == "seven_day_omelette" {
+        return .Some("7d Omelette")
+    }
+    .None
+}
+
+/// `labelForWindow`: the known label, else each `_`-separated part with its
+/// first UTF-16 unit upper-cased.
+pub fn label_for_window(kind: str) -> str {
+    if window_label_known(kind) is .Some(l) {
+        return l
+    }
+    let parts = kind.split("_")
+    let out: Vec<str> = []
+    for p in parts {
+        if p.is_empty() {
+            out.push("")
+        } else {
+            let d = std.text.decode_char(p, 0)
+            let first: str = p[0..d.len].clone()
+            if d.c >= 'a' && d.c <= 'z' {
+                first = ""
+                first.push_byte((d.c - 32).to_u8() & 127)
+            }
+            out.push("$first${p[d.len..]}")
+        }
+    }
+    std.text.join(out, " ")
+}
+
+/// `UsageStatus`.
+@derive(Copy, Eq)
+pub enum UsageStatus {
+    Ok
+    Warn
+    High
+}
+
+pub fn UsageStatus.name(s: UsageStatus) -> str {
+    match s {
+        .Ok => "ok",
+        .Warn => "warn",
+        .High => "high",
+    }
+}
+
+/// `classifyUtilization`.
+pub fn classify_utilization(utilization: Option<f64>) -> UsageStatus {
+    let .Some(u) = utilization else { return .Ok }
+    if !u.is_finite() {
+        return .Ok
+    }
+    if u >= 0.85 {
+        return .High
+    }
+    if u >= 0.6 {
+        return .Warn
+    }
+    .Ok
+}
+
+/// `formatResetCountdown`: time until `resets_at` (epoch ms) from `now`.
+pub fn format_reset_countdown(resets_at: Option<f64>, now: f64) -> str {
+    let .Some(r) = resets_at else { return "" }
+    if !r.is_finite() {
+        return ""
+    }
+    let ms = r - now
+    if ms <= 0.0 {
+        return "resetting…"
+    }
+    let minutes = js_floor(ms / 60000.0)
+    if minutes < 60.0 {
+        let m = if minutes < 1.0 { 1.0 } else { minutes }
+        return "in ${js_number(m)}m"
+    }
+    let hours = js_floor(minutes / 60.0)
+    let rem_min = minutes - hours * 60.0
+    if hours < 24.0 {
+        return if rem_min > 0.0 { "in ${js_number(hours)}h ${js_number(rem_min)}m" } else { "in ${js_number(hours)}h" }
+    }
+    let days = js_floor(hours / 24.0)
+    let rem_hr = hours - days * 24.0
+    if rem_hr > 0.0 { "in ${js_number(days)}d ${js_number(rem_hr)}h" } else { "in ${js_number(days)}d" }
+}
+
+/// `ExtraUsageDisplay`.
+pub struct ExtraUsageDisplay {
+    pub used: str
+    pub limit: str
+    pub over: Option<str>
+    pub utilization_pct: f64
+    pub status: UsageStatus
+}
+
+/// `formatExtraUsageAmount`: "$5.39" for USD, "EUR 5.39" for another ISO
+/// code, else the given prefix.
+pub fn format_extra_usage_amount(amount: f64, currency: Option<str>) -> str {
+    let code: str = currency ?? ""
+    let iso = code.len() == 3 && code.byte(0) >= 'A' && code.byte(0) <= 'Z' && code.byte(1) >= 'A' && code.byte(1) <= 'Z' && code.byte(2) >= 'A' && code.byte(2) <= 'Z'
+    let prefix: str = if code == "USD" { "$$" } else if iso { "$code " } else { code.clone() }
+    "$prefix${js_to_fixed(amount, 2)}"
+}
+
+/// The extra-usage block `formatExtraUsage` reads.
+pub struct ExtraUsage {
+    pub is_enabled: bool
+    pub monthly_limit: f64
+    pub used_credits: f64
+    pub currency: str
+}
+
+/// `formatExtraUsage`: `.None` when disabled or without a positive limit.
+pub fn format_extra_usage(eu: Option<ExtraUsage>) -> Option<ExtraUsageDisplay> {
+    let .Some(e) = eu else { return .None }
+    if !e.is_enabled {
+        return .None
+    }
+    let limit = if e.monthly_limit.is_finite() { e.monthly_limit } else { 0.0 }
+    if limit <= 0.0 {
+        return .None
+    }
+    let used = if e.used_credits.is_finite() { if e.used_credits > 0.0 { e.used_credits } else { 0.0 } } else { 0.0 }
+    let share = used / limit
+    let cur: Option<str> = .Some(e.currency.clone())
+    let over: Option<str> = if used > limit { .Some(format_extra_usage_amount(used - limit, cur)) } else { .None }
+    .Some(ExtraUsageDisplay {
+        used: format_extra_usage_amount(used, cur),
+        limit: format_extra_usage_amount(limit, cur),
+        over,
+        utilization_pct: js_round(share * 100.0),
+        status: classify_utilization(.Some(share)),
+    })
+}
+
+@derive(Copy, Eq)
+pub enum PaceStatus {
+    Under
+    On
+    Ahead
+}
+
+pub fn PaceStatus.name(s: PaceStatus) -> str {
+    match s {
+        .Under => "under",
+        .On => "on",
+        .Ahead => "ahead",
+    }
+}
+
+/// `WeeklyPace`.
+@derive(Copy)
+pub struct WeeklyPace {
+    pub actual_pct: f64
+    pub expected_pct: f64
+    pub delta_pct: f64
+    pub projected_pct: Option<f64>
+    pub status: PaceStatus
+    pub elapsed_fraction: f64
+}
+
+priv const SEVEN_DAYS_MS: f64 = 604800000.0
+priv const PACE_ON_BAND: f64 = 7.0
+priv const PROJECT_MIN_ELAPSED: f64 = 0.1
+
+/// `computeWeeklyPace`: consumption of the 7-day window against elapsed time.
+pub fn compute_weekly_pace(utilization: Option<f64>, resets_at: Option<f64>, now: f64) -> Option<WeeklyPace> {
+    let .Some(u) = utilization else { return .None }
+    if !u.is_finite() {
+        return .None
+    }
+    let .Some(r) = resets_at else { return .None }
+    if !r.is_finite() {
+        return .None
+    }
+    let window_start = r - SEVEN_DAYS_MS
+    let raw = (now - window_start) / SEVEN_DAYS_MS
+    let elapsed = if raw < 1.0 { raw } else { 1.0 }
+    if elapsed < 0.0 {
+        elapsed = 0.0
+    }
+    let used = if u > 0.0 { u } else { 0.0 }
+    let actual = js_round(used * 100.0)
+    let expected = js_round(elapsed * 100.0)
+    let delta = actual - expected
+    let status: PaceStatus = if delta > PACE_ON_BAND { .Ahead } else if delta < 0.0 - PACE_ON_BAND { .Under } else { .On }
+    let projected: Option<f64> = if elapsed >= PROJECT_MIN_ELAPSED { .Some(js_round(used / elapsed * 100.0)) } else { .None }
+    .Some(WeeklyPace { actual_pct: actual, expected_pct: expected, delta_pct: delta, projected_pct: projected, status, elapsed_fraction: elapsed })
+}

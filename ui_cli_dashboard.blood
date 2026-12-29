@@ -1,0 +1,712 @@
+namespace blood_meridian.ui
+
+// cliDashboard.ts: the landing page rendered for a terminal, printed by
+// `meridian status` and by `meridian` when its port already serves
+// Meridian. Same values and colour meanings as LANDING_HTML. Pure: it takes
+// the four payloads the page fetches and returns text.
+
+// --- payloads ------------------------------------------------------------------
+// Every field is optional, as upstream's interfaces are: these describe what
+// the page reads, not what a server guarantees.
+
+pub struct HealthAuth {
+    /// JavaScript truthiness of `loggedIn`.
+    pub logged_in: bool = false
+    pub email: Option<str> = .None
+    pub subscription_type: Option<str> = .None
+}
+
+pub struct HealthPayload {
+    pub status: Option<str> = .None
+    pub auth: Option<HealthAuth> = .None
+    pub mode: Option<str> = .None
+}
+
+pub struct UsageWindow {
+    /// `type`.
+    pub kind: Option<str> = .None
+    /// `utilization` when it is a finite number.
+    pub utilization: Option<f64> = .None
+    /// `utilization != null`: present and not null, whatever its type.
+    pub utilization_set: bool = false
+    pub resets_at: Option<f64> = .None
+}
+
+pub struct QuotaProfile {
+    pub id: Option<str> = .None
+    pub profile: Option<str> = .None
+    pub windows: Vec<UsageWindow> = []
+}
+
+pub struct QuotaPayload {
+    pub profiles: Vec<QuotaProfile> = []
+}
+
+pub struct ProfileListEntry {
+    pub id: Option<str> = .None
+    /// `type`.
+    pub kind: Option<str> = .None
+    /// `isActive === true`.
+    pub is_active: bool = false
+}
+
+pub struct ExhaustedEntry {
+    pub id: Option<str> = .None
+    pub until: Option<f64> = .None
+}
+
+pub struct ProfileListPayload {
+    pub profiles: Vec<ProfileListEntry> = []
+    pub routing: Option<str> = .None
+    pub profile_order: Vec<str> = []
+    pub exhausted: Vec<ExhaustedEntry> = []
+    /// JavaScript truthiness of `chatgpt`: the instance serves ChatGPT seats.
+    pub chatgpt: bool = false
+}
+
+@derive(Copy)
+pub struct ProfileCost {
+    pub requests: Option<f64> = .None
+    pub estimated_usd: Option<f64> = .None
+}
+
+pub struct SummaryPayload {
+    pub total_requests: Option<f64> = .None
+    pub error_count: Option<f64> = .None
+    pub envelope_violation_count: Option<f64> = .None
+    pub p50: Option<f64> = .None
+    pub p95: Option<f64> = .None
+    pub total_input_tokens: Option<f64> = .None
+    pub total_output_tokens: Option<f64> = .None
+    pub avg_cache_hit_rate: Option<f64> = .None
+    pub total_usd: Option<f64> = .None
+    /// `costEstimate.byProfile`, in object order; a later duplicate wins.
+    pub by_profile: Vec<(str, ProfileCost)> = []
+}
+
+/// `CliDashboardInput`.
+pub struct CliDashboardInput {
+    pub host: str
+    pub port: f64
+    pub health: Option<HealthPayload> = .None
+    pub profile_list: Option<ProfileListPayload> = .None
+    pub quota: Option<QuotaPayload> = .None
+    pub summary: Option<SummaryPayload> = .None
+    /// `unavailable.accounts` and `unavailable.traffic`.
+    pub unavailable_accounts: Option<str> = .None
+    pub unavailable_traffic: Option<str> = .None
+    pub now: f64
+}
+
+// --- reading the payloads from JSON ------------------------------------------
+
+priv fn jv_field(o: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !o.is_object() {
+        return .None
+    }
+    let .Some(v) = o.get_view(key) else { return .None }
+    .Some(v.to_owned())
+}
+
+priv fn jv_str(o: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = jv_field(o, key) else { return .None }
+    v.as_str()
+}
+
+priv fn jv_num(o: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = jv_field(o, key) else { return .None }
+    if !v.is_number() {
+        return .None
+    }
+    let .Some(n) = v.as_f64() else { return .None }
+    if n.is_finite() { .Some(n) } else { .None }
+}
+
+/// JavaScript truthiness of a JSON value.
+pub fn json_truthy(v: Option<std.json.Value>) -> bool {
+    let .Some(x) = v else { return false }
+    if x.is_null() {
+        return false
+    }
+    if x.as_bool() is .Some(b) {
+        return b
+    }
+    if x.is_str() {
+        return !(x.as_str() ?? "").is_empty()
+    }
+    if x.is_number() {
+        let n = x.as_f64() ?? 0.0
+        return n != 0.0 && !n.is_nan()
+    }
+    true
+}
+
+priv fn jv_items(o: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(v) = jv_field(o, key) else { return out }
+    if !v.is_array() {
+        return out
+    }
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(e) {
+            out.push(e.to_owned())
+        }
+    }
+    out
+}
+
+/// `/health`'s body as the page reads it; `.None` for a non-object.
+pub fn health_payload_from_json(v: std.json.Value) -> Option<HealthPayload> {
+    if !v.is_object() {
+        return .None
+    }
+    let auth: Option<HealthAuth> = .None
+    if jv_field(v, "auth") is .Some(a) && a.is_object() {
+        auth = .Some(HealthAuth { logged_in: json_truthy(jv_field(a, "loggedIn")), email: jv_str(a, "email"), subscription_type: jv_str(a, "subscriptionType") })
+    }
+    .Some(HealthPayload { status: jv_str(v, "status"), auth, mode: jv_str(v, "mode") })
+}
+
+/// `/v1/usage/quota/all`'s body.
+pub fn quota_payload_from_json(v: std.json.Value) -> Option<QuotaPayload> {
+    if !v.is_object() {
+        return .None
+    }
+    let profiles: Vec<QuotaProfile> = []
+    for p in jv_items(v, "profiles") {
+        let windows: Vec<UsageWindow> = []
+        for w in jv_items(p, "windows") {
+            let set = if jv_field(w, "utilization") is .Some(u) { !u.is_null() } else { false }
+            windows.push(UsageWindow { kind: jv_str(w, "type"), utilization: jv_num(w, "utilization"), utilization_set: set, resets_at: jv_num(w, "resetsAt") })
+        }
+        profiles.push(QuotaProfile { id: jv_str(p, "id"), profile: jv_str(p, "profile"), windows })
+    }
+    .Some(QuotaPayload { profiles })
+}
+
+/// `/profiles/list`'s body.
+pub fn profile_list_payload_from_json(v: std.json.Value) -> Option<ProfileListPayload> {
+    if !v.is_object() {
+        return .None
+    }
+    let profiles: Vec<ProfileListEntry> = []
+    for p in jv_items(v, "profiles") {
+        let active = if jv_field(p, "isActive") is .Some(a) { a.as_bool() == .Some(true) } else { false }
+        profiles.push(ProfileListEntry { id: jv_str(p, "id"), kind: jv_str(p, "type"), is_active: active })
+    }
+    let order: Vec<str> = []
+    for o in jv_items(v, "profileOrder") {
+        if o.as_str() is .Some(s) {
+            order.push(s)
+        }
+    }
+    let exhausted: Vec<ExhaustedEntry> = []
+    for e in jv_items(v, "exhausted") {
+        exhausted.push(ExhaustedEntry { id: jv_str(e, "id"), until: jv_num(e, "until") })
+    }
+    .Some(ProfileListPayload { profiles, routing: jv_str(v, "routing"), profile_order: order, exhausted, chatgpt: json_truthy(jv_field(v, "chatgpt")) })
+}
+
+/// `/telemetry/summary`'s body.
+pub fn summary_payload_from_json(v: std.json.Value) -> Option<SummaryPayload> {
+    if !v.is_object() {
+        return .None
+    }
+    let s = SummaryPayload { total_requests: jv_num(v, "totalRequests"), error_count: jv_num(v, "errorCount"), envelope_violation_count: jv_num(v, "envelopeViolationCount") }
+    if jv_field(v, "totalDuration") is .Some(d) {
+        s.p50 = jv_num(d, "p50")
+        s.p95 = jv_num(d, "p95")
+    }
+    if jv_field(v, "tokenUsage") is .Some(t) {
+        s.total_input_tokens = jv_num(t, "totalInputTokens")
+        s.total_output_tokens = jv_num(t, "totalOutputTokens")
+        s.avg_cache_hit_rate = jv_num(t, "avgCacheHitRate")
+    }
+    if jv_field(v, "costEstimate") is .Some(c) {
+        s.total_usd = jv_num(c, "totalUsd")
+        if jv_field(c, "byProfile") is .Some(b) && b is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let pv: std.json.Value = values.get(i)
+                if pv.is_object() {
+                    s.by_profile.push((keys.get(i).clone(), ProfileCost { requests: jv_num(pv, "requests"), estimated_usd: jv_num(pv, "estimatedUsd") }))
+                }
+            }
+        }
+    }
+    .Some(s)
+}
+
+// --- palette and formatting -------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum Paint {
+    Green
+    Yellow
+    Red
+    Muted
+    Accent
+}
+
+priv fn paint_code(c: Paint) -> str {
+    match c {
+        .Green => "71",
+        .Yellow => "178",
+        .Red => "203",
+        .Muted => "246",
+        .Accent => "75",
+    }
+}
+
+priv fn paint(color: bool, text: str, c: Paint) -> str {
+    if color { "\u{1b}[38;5;${paint_code(c)}m$text\u{1b}[0m" } else { text.clone() }
+}
+
+priv fn bold(color: bool, text: str) -> str {
+    if color { "\u{1b}[1m$text\u{1b}[22m" } else { text.clone() }
+}
+
+priv const UNKNOWN: str = "—"
+
+priv fn usd(v: Option<f64>) -> str {
+    let .Some(x) = v else { return UNKNOWN }
+    if x > 0.0 && x < 0.01 {
+        return "$$${js_to_fixed(x, 4)}"
+    }
+    if x < 100.0 {
+        return "$$${js_to_fixed(x, 2)}"
+    }
+    "$$${js_locale_number(js_round(x))}"
+}
+
+priv fn tokens(v: Option<f64>) -> str {
+    let .Some(x) = v else { return UNKNOWN }
+    if x >= 1e6 {
+        return "${js_to_fixed(x / 1e6, 1)}M"
+    }
+    if x >= 1e3 {
+        return "${js_to_fixed(x / 1e3, 1)}k"
+    }
+    js_number(x)
+}
+
+priv fn millis(v: Option<f64>) -> str {
+    let .Some(x) = v else { return UNKNOWN }
+    if x == 0.0 {
+        return UNKNOWN
+    }
+    if x < 1000.0 { "${js_number(x)}ms" } else { "${js_to_fixed(x / 1000.0, 1)}s" }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// `winLabel()` in landing.ts: the known label, else `seven_day_` shortened
+/// to "7d ", underscores to spaces and each word capitalised.
+pub fn cli_window_label(kind: str) -> str {
+    if window_label_known(kind) is .Some(l) {
+        return l
+    }
+    let s: str = if kind.starts_with("seven_day_") { "7d ${kind[10..]}" } else { kind.clone() }
+    let t = s.replace("_", " ")
+    let out = std.bytes.Bytes.new()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let starts = is_word_byte(b) && (i == 0 || !is_word_byte(t.byte(i - 1)))
+        out.push_byte(if starts && b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    out.to_str() ?? t
+}
+
+priv fn utilization_paint(u: f64) -> Paint {
+    match classify_utilization(.Some(u)) {
+        .High => .Red,
+        .Warn => .Yellow,
+        .Ok => .Green,
+    }
+}
+
+// --- bars ------------------------------------------------------------------------
+
+priv const BAR_WIDTH: f64 = 28.0
+
+priv fn clamp_pct(p: f64) -> f64 {
+    let m = if p < 100.0 { p } else { 100.0 }
+    if m > 0.0 { m } else { 0.0 }
+}
+
+priv fn render_bar(pct: f64, c: Paint, color: bool, marker_pct: Option<f64>) -> str {
+    let filled = js_round(clamp_pct(pct) / 100.0 * BAR_WIDTH)
+    let marker: f64 = -1.0
+    if marker_pct is .Some(m) {
+        let r = js_round(clamp_pct(m) / 100.0 * BAR_WIDTH)
+        marker = if r < BAR_WIDTH - 1.0 { r } else { BAR_WIDTH - 1.0 }
+    }
+    // 0 fill, 1 track, 2 marker
+    let roles: Vec<u8> = []
+    for i in 0..28 {
+        let x = i.to_f64()
+        roles.push(if x == marker { 2 } else if x < filled { 0 } else { 1 })
+    }
+    let out: str = ""
+    let i: u64 = 0
+    while i < roles.len() {
+        let role = roles[i]
+        let run: str = ""
+        while i < roles.len() && roles[i] == role {
+            run.push(if role == 2 { "┃" } else if role == 0 { "█" } else { "░" })
+            i += 1
+        }
+        if role == 0 {
+            out.push(paint(color, run, c))
+        } else if role == 1 {
+            out.push(paint(color, run, .Muted))
+        } else {
+            out.push(run)
+        }
+    }
+    out
+}
+
+// --- the model the renderer lays out -------------------------------------------
+
+priv struct UsageRow {
+    label: str
+    pct: f64
+    figure: str
+    paint: Paint
+    note: str
+    marker_pct: Option<f64> = .None
+}
+
+priv struct Badge {
+    text: str
+    paint: Option<Paint> = .None
+}
+
+priv struct AccountBlock {
+    label: str
+    is_active: bool
+    badges: Vec<Badge>
+    cost: str
+    sub: str
+    rows: Vec<UsageRow>
+}
+
+priv struct Candidate {
+    id: str
+    label: str
+    is_active: bool
+    configured: bool
+}
+
+priv fn cost_for(summary: Option<SummaryPayload>, id: str) -> Option<ProfileCost> {
+    let .Some(s) = summary else { return .None }
+    let found: Option<ProfileCost> = .None
+    for e in s.by_profile {
+        if e.0 == id {
+            found = .Some(e.1)
+        }
+    }
+    found
+}
+
+priv fn windows_for(quota: Option<QuotaPayload>, id: str) -> Vec<UsageWindow> {
+    let found: Vec<UsageWindow> = []
+    let .Some(q) = quota else { return found }
+    for p in q.profiles {
+        let key: str = if p.id is .Some(i) && !i.is_empty() {
+            i.clone()
+        } else if p.profile is .Some(pr) && !pr.is_empty() {
+            pr.clone()
+        } else {
+            "default"
+        }
+        if key == id {
+            found = p.windows.clone()
+        }
+    }
+    found
+}
+
+priv fn build_accounts(input: CliDashboardInput, now: f64) -> Vec<AccountBlock> {
+    let candidates: Vec<Candidate> = []
+    let configured: Vec<ProfileListEntry> = []
+    let serves_chatgpt = false
+    let is_priority = false
+    let order: Vec<str> = []
+    let exhausted: Vec<ExhaustedEntry> = []
+    if input.profile_list is .Some(pl) {
+        configured = pl.profiles.clone()
+        serves_chatgpt = pl.chatgpt
+        is_priority = pl.routing == .Some("priority")
+        order = pl.profile_order.clone()
+        exhausted = pl.exhausted.clone()
+    }
+    let logged_in = false
+    let email: str = ""
+    if input.health is .Some(h) && h.auth is .Some(a) {
+        logged_in = a.logged_in
+        if a.logged_in && a.email is .Some(e) {
+            email = e.clone()
+        }
+    }
+    if configured.len() > 0 {
+        for p in configured {
+            let id: str = p.id.clone() ?? "default"
+            candidates.push(Candidate { id: id.clone(), label: id, is_active: p.is_active, configured: true })
+        }
+    } else if logged_in || !serves_chatgpt {
+        let label: str = if email.is_empty() { "account" } else { email.clone() }
+        candidates.push(Candidate { id: "default", label, is_active: false, configured: false })
+    }
+
+    let blocks: Vec<AccountBlock> = []
+    for c in candidates {
+        let cost = cost_for(input.summary, c.id)
+        let windows: Vec<UsageWindow> = []
+        for w in windows_for(input.quota, c.id) {
+            if w.utilization_set {
+                windows.push(w.clone())
+            }
+        }
+        if !c.configured && windows.is_empty() && cost.is_none() {
+            continue
+        }
+        let rows: Vec<UsageRow> = []
+        for w in windows {
+            let .Some(u) = w.utilization else { continue }
+            let pct = js_round(u * 100.0)
+            rows.push(UsageRow { label: cli_window_label(w.kind ?? ""), pct, figure: "${js_number(pct)}%", paint: utilization_paint(u), note: format_reset_countdown(w.resets_at, now) })
+        }
+        let weekly: Option<UsageWindow> = .None
+        for w in windows {
+            if w.kind == .Some("seven_day") {
+                weekly = .Some(w.clone())
+            }
+        }
+        if weekly is .Some(wk) && compute_weekly_pace(wk.utilization, wk.resets_at, now) is .Some(pace) {
+            let over = pace.projected_pct is .Some(p) && p >= 100.0
+            let figure: str = if over {
+                if pace.projected_pct is .Some(p) { "${js_number(p)}%" } else { "100%" }
+            } else {
+                let sign = if pace.delta_pct >= 0.0 { "+" } else { "-" }
+                "$sign${js_number(pace.delta_pct.abs())}%"
+            }
+            let p_paint: Paint = if over { .Red } else if pace.status == .Ahead { .Yellow } else { .Green }
+            let note: str = if over {
+                "runs out before reset"
+            } else if pace.projected_pct is .Some(p) {
+                "~${js_number(p)}% by reset"
+            } else {
+                ""
+            }
+            rows.push(UsageRow { label: "pace", pct: pace.actual_pct, marker_pct: .Some(pace.expected_pct), figure, paint: p_paint, note })
+        }
+
+        let badges: Vec<Badge> = []
+        if is_priority {
+            for i in 0..order.len() {
+                if order[i] == c.id {
+                    badges.push(Badge { text: "#${i + 1} in pool", paint: .Some(.Muted) })
+                    break
+                }
+            }
+            for e in exhausted {
+                if e.id is .Some(eid) && eid == c.id {
+                    badges.push(Badge { text: "exhausted · resets ${format_reset_countdown(e.until, now)}", paint: .Some(.Red) })
+                    break
+                }
+            }
+        } else if c.is_active {
+            badges.push(Badge { text: "ACTIVE", paint: .Some(.Accent) })
+        }
+
+        let cost_text: str = if cost is .Some(pc) { usd(pc.estimated_usd) } else { usd(.Some(0.0)) }
+        let requests: Option<f64> = if cost is .Some(pc) { pc.requests } else { .None }
+        let sub: str = if requests is .Some(r) {
+            let plural = if r == 1.0 { "" } else { "s" }
+            "${js_number(r)} request$plural · est. API value · 24h"
+        } else {
+            "no traffic · 24h"
+        }
+        blocks.push(AccountBlock { label: c.label.clone(), is_active: c.is_active, badges, cost: cost_text, sub, rows })
+    }
+    blocks
+}
+
+// --- the 24h strip -------------------------------------------------------------
+
+priv struct StripItem {
+    label: str
+    value: str
+    value_paint: Option<Paint> = .None
+    detail: str
+    detail_paint: Option<Paint> = .None
+}
+
+priv fn build_strip(s: SummaryPayload) -> Vec<StripItem> {
+    let items: Vec<StripItem> = []
+    let req_value: str = if s.total_requests is .Some(r) { js_number(r) } else { UNKNOWN }
+    let detail: str = UNKNOWN
+    let detail_paint: Option<Paint> = .None
+    if s.error_count is .Some(e) {
+        if e > 0.0 {
+            let plural = if e == 1.0 { "" } else { "s" }
+            detail = "${js_number(e)} error$plural"
+            detail_paint = .Some(.Red)
+        } else {
+            detail = "no errors"
+        }
+    }
+    items.push(StripItem { label: "Requests", value: req_value, detail, detail_paint })
+    items.push(StripItem { label: "Tokens Out", value: tokens(s.total_output_tokens), detail: "${tokens(s.total_input_tokens)} in" })
+    let hit_value: str = UNKNOWN
+    let hit_paint: Option<Paint> = .None
+    if s.avg_cache_hit_rate is .Some(h) {
+        hit_value = "${js_number(js_round(h * 100.0))}%"
+        if h >= 0.5 {
+            hit_paint = .Some(.Green)
+        }
+    }
+    items.push(StripItem { label: "Cache Hit", value: hit_value, value_paint: hit_paint, detail: "prompt cache" })
+    items.push(StripItem { label: "Est. API Value", value: usd(s.total_usd), detail: "list prices" })
+    items.push(StripItem { label: "Median Response", value: millis(s.p50), detail: "p95 ${millis(s.p95)}" })
+    if s.envelope_violation_count is .Some(v) && v > 0.0 {
+        items.push(StripItem { label: "Envelope", value: js_number(v), value_paint: .Some(.Red), detail: "wire-contract violations", detail_paint: .Some(.Red) })
+    }
+    items
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+/// `renderCliDashboard`: a newline-terminated block. With `color` false the
+/// result contains no escape bytes.
+pub fn render_cli_dashboard(input: CliDashboardInput, color: bool) -> str {
+    let now = input.now
+    let out: Vec<str> = []
+
+    let pill_label = "Offline"
+    let pill_paint: Paint = .Red
+    if input.health is .Some(h) {
+        if h.status == .Some("healthy") {
+            pill_label = "Operational"
+            pill_paint = .Green
+        } else if h.status == .Some("degraded") {
+            pill_label = "Degraded"
+            pill_paint = .Yellow
+        }
+    }
+    let chip: Option<str> = .None
+    if input.profile_list is .Some(pl) {
+        for p in pl.profiles {
+            if p.is_active {
+                if p.id is .Some(id) && !id.is_empty() {
+                    chip = if p.kind is .Some(k) && !k.is_empty() { .Some("$id $k") } else { .Some(id.clone()) }
+                }
+                break
+            }
+        }
+    }
+    let head: str = "${bold(color, "MERIDIAN")}  ${paint(color, "●", pill_paint)} $pill_label"
+    if chip is .Some(c) {
+        head.push("  ${paint(color, "·", .Muted)}  $c")
+    }
+    out.push(head)
+    out.push("")
+
+    out.push("  ANTHROPIC_BASE_URL=http://${input.host}:${js_number(input.port)}")
+    let meta: Vec<str> = []
+    let mode: str = "internal"
+    if input.health is .Some(h) {
+        if h.auth is .Some(a) && a.logged_in {
+            let line: str = a.email.clone() ?? ""
+            if a.subscription_type is .Some(st) && !st.is_empty() {
+                line.push(" ($st)")
+            }
+            meta.push(line)
+        }
+        if h.mode is .Some(m) {
+            mode = m.clone()
+        }
+    }
+    meta.push(mode)
+    meta.push("port ${js_number(input.port)}")
+    out.push("  ${paint(color, std.text.join(meta, " · "), .Muted)}")
+    out.push("")
+
+    let accounts = build_accounts(input, now)
+    let accounts_note: str = input.unavailable_accounts.clone() ?? ""
+    if accounts.len() > 0 || !accounts_note.is_empty() {
+        out.push(paint(color, if accounts.len() == 1 { "ACCOUNT" } else { "ACCOUNTS" }, .Muted))
+        out.push("")
+        if !accounts_note.is_empty() {
+            out.push("  ${paint(color, accounts_note, .Yellow)}")
+            out.push("")
+        }
+        let label_width: u64 = 0
+        let figure_width: u64 = 0
+        for a in accounts {
+            for r in a.rows {
+                label_width = std.num.max(label_width, utf16_len(r.label))
+                figure_width = std.num.max(figure_width, utf16_len(r.figure))
+            }
+        }
+        let cost_column = (2 + 2 + label_width + 2 + 28 + 2 + figure_width).to_i64()
+        for a in accounts {
+            let dot = paint(color, "●", if a.is_active { .Accent } else { .Muted })
+            let painted: Vec<str> = []
+            let plain: Vec<str> = []
+            for b in a.badges {
+                painted.push(if b.paint is .Some(p) { paint(color, b.text, p) } else { b.text.clone() })
+                plain.push(b.text.clone())
+            }
+            let badges = std.text.join(painted, "  ")
+            let head_left: str = if badges.is_empty() { a.label.clone() } else { "${a.label}  $badges" }
+            let head_plain: str = if a.badges.len() > 0 { "${a.label}  ${std.text.join(plain, "  ")}" } else { a.label.clone() }
+            let gap = max_i64(1, cost_column - 2 - 2 - utf16_len(head_plain).to_i64() - utf16_len(a.cost).to_i64())
+            let spaces: str = ""
+            for _ in 0..gap.to_u64() {
+                spaces.push(" ")
+            }
+            out.push("  $dot $head_left$spaces${bold(color, a.cost)}")
+            out.push("    ${paint(color, a.sub, .Muted)}")
+            if a.rows.is_empty() {
+                out.push("    ${paint(color, "no usage data yet", .Muted)}")
+            }
+            for r in a.rows {
+                let label = js_pad_end(r.label, label_width)
+                let bar = render_bar(r.pct, r.paint, color, r.marker_pct)
+                let figure = js_pad_start(r.figure, figure_width)
+                let note: str = if r.note.is_empty() { "" } else { "  ${paint(color, r.note, .Muted)}" }
+                out.push("    ${paint(color, label, .Muted)}  $bar  ${paint(color, figure, r.paint)}$note")
+            }
+            out.push("")
+        }
+    }
+
+    let traffic_note: str = input.unavailable_traffic.clone() ?? ""
+    out.push(paint(color, "LAST 24 HOURS", .Muted))
+    out.push("")
+    if !traffic_note.is_empty() {
+        out.push("  ${paint(color, traffic_note, .Yellow)}")
+    } else {
+        let items = build_strip(input.summary.clone() ?? SummaryPayload {})
+        let label_width: u64 = 0
+        let value_width: u64 = 0
+        for i in items {
+            label_width = std.num.max(label_width, utf16_len(i.label))
+            value_width = std.num.max(value_width, utf16_len(i.value))
+        }
+        for i in items {
+            let label = paint(color, js_pad_end(i.label, label_width), .Muted)
+            let value_plain = js_pad_start(i.value, value_width)
+            let value: str = if i.value_paint is .Some(p) { paint(color, value_plain, p) } else { value_plain }
+            let detail: str = if i.detail_paint is .Some(p) { paint(color, i.detail, p) } else { paint(color, i.detail, .Muted) }
+            out.push("  $label  $value  $detail")
+        }
+    }
+    "${std.text.join(out, "\n")}\n"
+}
