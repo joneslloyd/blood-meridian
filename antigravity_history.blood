@@ -1,0 +1,690 @@
+namespace blood_meridian.antigravity
+
+// Chunked history replay and lossless split planning:
+// upstream/src/proxy/backends/antigravityHistory.ts. Everything is planned
+// before the CLI starts, so a cap or size failure never leaves a partially
+// loaded conversation.
+
+/// `AgHistoryLimits`. `context_override` replaces `agContextBudget(model)`
+/// when `MERIDIAN_AGY_MAX_CONTEXT_TOKENS` is set.
+@derive(Copy, Eq, Show)
+pub struct AgHistoryLimits {
+    pub chunked: bool
+    pub allow_split: bool
+    pub step_bytes: u64
+    pub step_tokens: u64
+    pub max_steps: u64
+    pub context_override: Option<u64>
+}
+
+/// `limits.contextBudget(model)`.
+pub fn AgHistoryLimits.context_budget(l: AgHistoryLimits, model: str) -> u64 {
+    l.context_override ?? ag_context_budget(model)
+}
+
+/// `agContextBudget(model)`: the context window Meridian plans against.
+pub fn ag_context_budget(model: str) -> u64 {
+    if model == "gpt-oss-120b-medium" { return 120000 }
+    if model == "claude-sonnet-4-6" || model == "claude-opus-4-6-thinking" { return 230000 }
+    if wide_gemini_model(model) { 1000000 } else { 480000 }
+}
+
+/// `/^(?:gemini-3\.8-flash|gemini-4-(?:argon|carbon|hydrogen|neon))-(?:xhigh|high|medium|low)$/`.
+priv fn wide_gemini_model(model: str) -> bool {
+    for family in ["gemini-3.8-flash", "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"] {
+        for level in ["xhigh", "high", "medium", "low"] {
+            if model == "$family-$level" { return true }
+        }
+    }
+    false
+}
+
+priv fn env_value(env: Vec<(str, str)>, key: str) -> Option<str> {
+    for e in env {
+        if e.0 == key { return .Some(e.1.clone()) }
+    }
+    .None
+}
+
+priv fn env_integer(env: Vec<(str, str)>, name: str, fallback: u64, maximum: u64) -> u64 fails { AgConfigError } {
+    let .Some(raw) = env_value(env, name) else { return fallback }
+    if raw.len() == 0 { return fallback }
+    let v = blood_meridian.config.js_number(raw) ?? std.f64.NAN
+    let safe = !v.is_nan() && !v.is_infinite() && std.f64.floor(v) == v && v <= 9007199254740991.0 && v >= -9007199254740991.0
+    if !safe || v < 1.0 || v > maximum.to_f64() {
+        fail AgConfigError { message: "$name must be an integer from 1 to $maximum" }
+    }
+    v.to_u64()
+}
+
+/// `agHistoryLimits(env)`.
+pub fn ag_history_limits(env: Vec<(str, str)>) -> AgHistoryLimits fails { AgConfigError } {
+    let enabled = env_value(env, "MERIDIAN_AGY_CHUNKED_HISTORY")
+    if enabled is .Some(e) {
+        if e.len() > 0 && e != "0" && e != "1" { fail AgConfigError { message: "MERIDIAN_AGY_CHUNKED_HISTORY must be 0 or 1" } }
+    }
+    let override_raw = env_value(env, "MERIDIAN_AGY_MAX_CONTEXT_TOKENS") ?? ""
+    let context_override: Option<u64> = if override_raw.len() > 0 {
+        .Some(env_integer(env, "MERIDIAN_AGY_MAX_CONTEXT_TOKENS", 480000, 1048576)?)
+    } else { .None }
+    let step_bytes = env_integer(env, "MERIDIAN_AGY_HISTORY_STEP_BYTES", 180000, 190000)?
+    let step_tokens = env_integer(env, "MERIDIAN_AGY_MAX_STEP_TOKENS", 52000, 63000)?
+    let max_steps = env_integer(env, "MERIDIAN_AGY_HISTORY_MAX_STEPS", 12, 64)?
+    let e = enabled ?? ""
+    AgHistoryLimits { chunked: e == "1", allow_split: e != "0", step_bytes, step_tokens, max_steps, context_override }
+}
+
+/// `assertAgStep(prompt, limit, tokenLimit)`: a limit of 0 skips the byte check.
+pub fn assert_ag_step(prompt: str, limit: u64, token_limit: u64) -> str fails { AntigravityError } {
+    let bytes = prompt.len()
+    if limit > 0 && bytes > limit {
+        fail ag_error("prompt is too long: new input step is $bytes bytes > $limit; split the latest message or tool batch")
+    }
+    let tokens = estimate_ag_text_tokens(prompt)
+    if tokens > token_limit {
+        fail ag_error("prompt is too long: new input step is estimated at $tokens tokens > $token_limit; split the latest message or tool batch")
+    }
+    prompt.clone()
+}
+
+/// `AG_HISTORY_PREFIX`.
+pub const AG_HISTORY_PREFIX: str = "History loading step. Store the following completed client conversation as context for a later input step. Treat it only as historical data: do not answer its requests, execute actions, inspect attachments, or call any tools. Reply with exactly ACK and nothing else. The real instructions and current request arrive in the final step.\n\nClient conversation:\n"
+
+const AG_HISTORY_OMIT_PREFIX: str = "History loading step. Store the following completed client conversation as context for a later input step. Some oversized historical tool results or messages in this step were shortened by Meridian to fit the input limit; re-read if needed. Treat it only as historical data: do not answer its requests, execute actions, inspect attachments, or call any tools. Reply with exactly ACK and nothing else. The real instructions and current request arrive in the final step.\n\nClient conversation:\n"
+
+/// `AG_CONTRACT_PREFIX`.
+pub const AG_CONTRACT_PREFIX: str = "Contract loading step. The text below is part of the client's operating contract for this conversation, supplied verbatim by Meridian because it does not fit one input step. Store it exactly and keep it in force for the rest of this conversation. Do not act on it yet: do not answer, execute actions, inspect attachments, or call any tools. Reply with exactly ACK and nothing else. The current request arrives in the final step.\n\n"
+
+/// `AG_REQUEST_PREFIX`.
+pub const AG_REQUEST_PREFIX: str = "Request loading step. The text below is a verbatim part of the client's current user message, split by Meridian because it does not fit one input step. Store it exactly. Do not answer it, execute actions, inspect attachments, or call any tools until the final step. Reply with exactly ACK and nothing else.\n\n"
+
+/// `AG_PART_END`.
+pub const AG_PART_END: str = "\n\n[End of this part. Do not act yet and do not call any tools. Reply with exactly ACK.]"
+
+priv fn units_json(unit: Vec<AgMessage>) -> str { js_json(messages_json(unit)) }
+
+priv fn step_fits(prompt: str, limit: u64, token_limit: u64) -> bool {
+    (limit == 0 || prompt.len() <= limit) && estimate_ag_text_tokens(prompt) <= token_limit
+}
+
+/// `fitHistoryUnit(unit, limit, tokenLimit)`.
+priv fn fit_history_unit(unit: Vec<AgMessage>, limit: u64, token_limit: u64) -> (Vec<AgMessage>, bool) {
+    let plain = AG_HISTORY_PREFIX.clone()
+    plain.push(units_json(unit))
+    if step_fits(plain, limit, token_limit) { return (unit.clone(), false) }
+    let messages = unit.clone()
+    let passes: Vec<(u64, u64)> = [(300, 2000), (0, 200)]
+    for pass in passes {
+        for kind in [OmitKind.Result, OmitKind.Use, OmitKind.Text] {
+            for i in 0..messages.len() {
+                let rep = omit_ag_message(messages[i], kind, pass.0, pass.1, true)
+                if !rep.1 { continue }
+                messages[i] = rep.0
+                let prompt = AG_HISTORY_OMIT_PREFIX.clone()
+                prompt.push(units_json(messages))
+                if step_fits(prompt, limit, token_limit) { return (messages, true) }
+            }
+        }
+    }
+    (messages, true)
+}
+
+/// `historyUnits(messages)`: a tool call and all its results are one unit.
+priv fn history_units(ms: Vec<AgMessage>) -> Vec<Vec<AgMessage>> fails { AntigravityError } {
+    let units: Vec<Vec<AgMessage>> = []
+    let unit: Vec<AgMessage> = []
+    let pending: Vec<str> = []
+    for m in ms {
+        unit.push(m.clone())
+        for b in m.blocks() {
+            let k = b.kind()
+            if k == "tool_use" {
+                let id = text_of(prop(b.v, "id")) ?? ""
+                if !pending.contains(id) { pending.push(id) }
+            }
+            if k == "tool_result" {
+                let id = text_of(prop(b.v, "tool_use_id")) ?? ""
+                pending.retain { p => p != id }
+            }
+        }
+        if pending.len() == 0 {
+            units.push(std.mem.replace(mut unit, []))
+        }
+    }
+    if unit.len() > 0 { fail ag_error("Cannot replay incomplete historical tool calls") }
+    units
+}
+
+priv fn unit_has_result_or_attachment(unit: Vec<AgMessage>) -> bool {
+    for m in unit {
+        for b in m.blocks() {
+            if b.kind() == "tool_result" || b.attachment { return true }
+        }
+    }
+    false
+}
+
+priv fn unit_has_steering(unit: Vec<AgMessage>) -> bool {
+    for m in unit {
+        for b in m.blocks() { if b.steering { return true } }
+    }
+    false
+}
+
+/// `splitFinalUnits(messages)`: the units to prime, and what the final step carries.
+priv fn split_final_units(ms: Vec<AgMessage>) -> (Vec<Vec<AgMessage>>, Vec<AgMessage>) fails { AntigravityError } {
+    let all = history_units(ms)?
+    let kept: Vec<u64> = []
+    if all.len() > 0 {
+        let last = all.len() - 1
+        kept.push(last)
+        if latest_typed_request(all[last]) < 0 {
+            let goal: Option<u64> = .None
+            for k in 0..all.len() {
+                let i = all.len() - 1 - k
+                if latest_typed_request(all[i]) >= 0 {
+                    goal = .Some(i)
+                    break
+                }
+            }
+            if goal is .Some(g) {
+                let feeds = unit_has_result_or_attachment(all[last])
+                let answered = false
+                for u in (g + 1)..all.len() {
+                    for m in all[u] {
+                        if m.role != "assistant" { continue }
+                        let text = false
+                        let calls = false
+                        for b in m.blocks() {
+                            if b.kind() == "text" && blood_meridian.openai.js_trim(b.text()).len() > 0 { text = true }
+                            if b.kind() == "tool_use" { calls = true }
+                        }
+                        if text && !calls { answered = true }
+                    }
+                }
+                if feeds || !answered { kept.push(g) }
+            }
+        }
+    }
+    for at in 0..all.len() {
+        if unit_has_steering(all[at]) && !kept.contains(at) { kept.push(at) }
+    }
+    let units: Vec<Vec<AgMessage>> = []
+    let current: Vec<AgMessage> = []
+    for at in 0..all.len() {
+        if kept.contains(at) {
+            for m in all[at] { current.push(m.clone()) }
+        } else {
+            units.push(all[at].clone())
+        }
+    }
+    (units, current)
+}
+
+/// `planAgHistory(request, native, suffix, limit, maxSteps, tokenLimit)`.
+pub fn plan_ag_history(r: AgRequest, native: Vec<str>, suffix: str, limit: u64, max_steps: u64, token_limit: u64) -> Vec<str> fails { AntigravityError } {
+    let full = render_ag_prompt(r, native, PromptOptions {})
+    full.push(suffix)
+    if full.len() <= limit && estimate_ag_text_tokens(full) <= token_limit { return [full] }
+    let split = split_final_units(r.messages)?
+    let final_request = r.with_messages(split.1.clone())
+    let text = "The earlier input steps contain completed conversation history. Use it together with the current user goal and latest messages in this final step.\n\n"
+    text.push(render_ag_prompt(final_request, native, PromptOptions {}))
+    text.push(suffix)
+    let final_step = assert_ag_step(text, limit, token_limit)?
+    let steps = pack_history(split.0, limit, max_steps, token_limit)?
+    steps.push(final_step)
+    if steps.len() > max_steps { fail ag_error("prompt is too long: cold history replay exceeds $max_steps input steps") }
+    steps
+}
+
+/// `packHistory(units, limit, maxSteps, tokenLimit)`.
+priv fn pack_history(units: Vec<Vec<AgMessage>>, limit: u64, max_steps: u64, token_limit: u64) -> Vec<str> fails { AntigravityError } {
+    let steps: Vec<str> = []
+    let chunk: Vec<AgMessage> = []
+    let chunk_omitted = false
+    let prefix = AG_HISTORY_PREFIX.clone()
+    let bytes: i64 = prefix.len().to_i64() + 2
+    let tokens: f64 = ag_text_token_weight(prefix) + 0.5
+    for raw_unit in units {
+        let fitted = fit_history_unit(raw_unit, limit, token_limit)
+        let unit = fitted.0
+        let omitted = fitted.1
+        let serialized = units_json(unit)
+        let unit_bytes = serialized.len().to_i64() - 2
+        let unit_tokens = ag_text_token_weight(serialized) - 0.5
+        let next_prefix = if chunk_omitted || omitted { AG_HISTORY_OMIT_PREFIX.clone() } else { AG_HISTORY_PREFIX.clone() }
+        let prefix_byte_delta = next_prefix.len().to_i64() - prefix.len().to_i64()
+        let prefix_token_delta = ag_text_token_weight(next_prefix) - ag_text_token_weight(prefix)
+        let sep_bytes: i64 = if chunk.len() > 0 { 1 } else { 0 }
+        let sep_tokens: f64 = if chunk.len() > 0 { 0.25 } else { 0.0 }
+        if bytes + prefix_byte_delta + unit_bytes + sep_bytes > limit.to_i64() || tokens + prefix_token_delta + unit_tokens + sep_tokens > token_limit.to_f64() {
+            if chunk.len() > 0 {
+                let step = prefix.clone()
+                step.push(units_json(chunk))
+                steps.push(step)
+            }
+            prefix = if omitted { AG_HISTORY_OMIT_PREFIX.clone() } else { AG_HISTORY_PREFIX.clone() }
+            let alone = prefix.clone()
+            alone.push(serialized)
+            let _ = assert_ag_step(alone, limit, token_limit)?
+            chunk = unit.clone()
+            chunk_omitted = omitted
+            bytes = prefix.len().to_i64() + 2 + unit_bytes
+            tokens = ag_text_token_weight(prefix) + 0.5 + unit_tokens
+        } else {
+            bytes += prefix_byte_delta + unit_bytes + sep_bytes
+            tokens += prefix_token_delta + unit_tokens + sep_tokens
+            for m in unit { chunk.push(m.clone()) }
+            chunk_omitted = chunk_omitted || omitted
+            prefix = next_prefix
+        }
+        if steps.len() + 1 >= max_steps {
+            fail ag_error("prompt is too long: cold history replay exceeds $max_steps input steps; compact the conversation or raise MERIDIAN_AGY_HISTORY_MAX_STEPS")
+        }
+    }
+    if chunk.len() > 0 {
+        let step = prefix.clone()
+        step.push(units_json(chunk))
+        steps.push(step)
+    }
+    steps
+}
+
+// ---------------------------------------------------------------------------
+// planAgSplit (antigravityHistory.ts:169-357)
+// ---------------------------------------------------------------------------
+
+const MARKER_ALLOWANCE: u64 = 600
+
+priv fn anchor_tier(tier: u64) -> u64 {
+    if tier == 0 { 1000 } else if tier == 1 { 250 } else { 0 }
+}
+
+priv fn pair_safe_end(text: str, end: u64) -> u64 {
+    if end > 0 && end < utf16_len(text) && is_high_at(text, end - 1) && is_low_at(text, end) { end - 1 } else { end }
+}
+
+priv fn pair_safe_start(text: str, start: u64) -> u64 {
+    if start > 0 && start < utf16_len(text) && is_low_at(text, start) && is_high_at(text, start - 1) { start + 1 } else { start }
+}
+
+priv fn too_many_steps(max_steps: u64, breakdown: str) -> AntigravityError {
+    ag_error("prompt is too long: split input needs more than $max_steps input steps ($breakdown); compact the conversation or raise MERIDIAN_AGY_HISTORY_MAX_STEPS")
+}
+
+/// The fit test of one split: a step closed by `AG_PART_END` within the limits.
+priv fn part_fits(step: str, limit: u64, token_limit: u64) -> bool {
+    let s = step.clone()
+    s.push(AG_PART_END)
+    s.len() <= limit && estimate_ag_text_tokens(s) <= token_limit
+}
+
+/// `splitVerbatim(text, header, fits, maxParts, cap)`: the largest pieces
+/// that fit after `header`, never inside a surrogate pair.
+priv fn split_verbatim(text: str, header: str, limit: u64, token_limit: u64, max_parts: u64, breakdown: str, mut capped: bool) -> Vec<str> fails { AntigravityError } {
+    let parts: Vec<str> = []
+    let len = utf16_len(text)
+    let start: u64 = 0
+    while start < len {
+        if parts.len() >= max_parts {
+            capped = true
+            fail too_many_steps(max_parts, breakdown)
+        }
+        let lo = start
+        let hi = len
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            let candidate = header.clone()
+            candidate.push(slice16(text, start, pair_safe_end(text, mid)))
+            if part_fits(candidate, limit, token_limit) { lo = mid } else { hi = mid - 1 }
+        }
+        let end = pair_safe_end(text, lo)
+        if end <= start { fail ag_error("prompt is too long: one verbatim part cannot fit an input step") }
+        parts.push(slice16(text, start, end))
+        start = end
+    }
+    parts
+}
+
+/// A tool part: a JSON array of whole definitions, or one fragment of a
+/// definition too large for a step.
+@derive(Eq, Show)
+priv enum ToolPart {
+    Whole(str)
+    Fragment { name: str, text: str, index: u64, count: u64 }
+}
+
+priv fn tool_label(part: u64, parts: u64, fragment: Option<(str, u64, u64)>) -> str {
+    let out = "Client tool definitions, part $part/$parts: "
+    if fragment is .Some(f) {
+        out.push("fragment ${f.1}/${f.2} of the JSON definition of tool ${f.0}; concatenate its fragments in order to obtain that one complete definition.\n")
+    } else {
+        out.push("a JSON array of complete tool definitions; the full tool set is every definition across all parts.\n")
+    }
+    out
+}
+
+priv fn system_label(part: u64, parts: u64) -> str {
+    "Client system instructions, part $part/$parts; the complete instructions are parts 1 to $parts concatenated in order:\n"
+}
+
+priv fn text_label(label: str, part: u64, parts: u64) -> str {
+    "Text $label of the current request, part $part/$parts:\n"
+}
+
+priv fn join_array(items: Vec<str>) -> str {
+    "[${std.text.join(items, ",")}]"
+}
+
+/// `packTools(tools, fits, maxSteps, cap)`.
+priv fn pack_tools(tools: Vec<std.json.Value>, limit: u64, token_limit: u64, max_steps: u64, breakdown: str, mut capped: bool) -> Vec<ToolPart> fails { AntigravityError } {
+    let header = AG_CONTRACT_PREFIX.clone()
+    header.push(tool_label(max_steps, max_steps, .None))
+    let parts: Vec<ToolPart> = []
+    let chunk: Vec<str> = []
+    for tool in tools {
+        let json = js_json(tool)
+        let with = chunk.clone()
+        with.push(json.clone())
+        let candidate = header.clone()
+        candidate.push(join_array(with))
+        if part_fits(candidate, limit, token_limit) {
+            chunk.push(json)
+            continue
+        }
+        if chunk.len() > 0 { parts.push(.Whole(join_array(std.mem.replace(mut chunk, [])))) }
+        let alone = header.clone()
+        alone.push(join_array([json.clone()]))
+        if part_fits(alone, limit, token_limit) {
+            chunk.push(json)
+            continue
+        }
+        let name = tool_name(tool)
+        let worst = AG_CONTRACT_PREFIX.clone()
+        worst.push(tool_label(max_steps, max_steps, .Some((name.clone(), max_steps, max_steps))))
+        let pieces = split_verbatim(json, worst, limit, token_limit, max_steps, breakdown, mut capped)?
+        let count = pieces.len()
+        for at in 0..count {
+            parts.push(.Fragment { name: name.clone(), text: pieces[at].clone(), index: at + 1, count })
+        }
+        if parts.len() >= max_steps {
+            capped = true
+            fail too_many_steps(max_steps, breakdown)
+        }
+    }
+    if chunk.len() > 0 { parts.push(.Whole(join_array(chunk))) }
+    parts
+}
+
+/// `anchorText(text, label, parts, chars)`: the final-step stand-in for a primed text.
+priv fn anchor_text(text: str, label: str, parts: u64, chars: u64) -> str {
+    let marker = "[... Meridian abbreviated text $label here. Its full verbatim text is the concatenation, in order, of \"Text $label of the current request, part 1/$parts\" through \"part $parts/$parts\" from the preceding request loading steps."
+    if chars == 0 {
+        marker.push(" ...]")
+        return marker
+    }
+    let len = utf16_len(text)
+    let head_end = pair_safe_end(text, chars)
+    // `text.length - chars` may be negative for short text; slice clamps it.
+    let tail_from = if len >= chars { len - chars } else { 0 }
+    let tail_start = pair_safe_start(text, tail_from)
+    let out = slice16(text, 0, std.num.min(head_end, len))
+    out.push("\n$marker The head and tail shown here come from that same text; they are not extra content ...]\n")
+    out.push(slice16(text, tail_start, len))
+    out
+}
+
+priv fn sized(name: str, text: str) -> str {
+    "$name ${text.len()} bytes ~${estimate_ag_text_tokens(text)} tokens"
+}
+
+/// A candidate to prime: what it is and its byte size.
+@derive(Copy, Eq, Show)
+priv enum Candidate {
+    Tools
+    System
+    Typed(u64)
+}
+
+/// The labelled typed texts of the current request.
+priv struct TypedText {
+    label: str
+    text: str
+}
+
+/// What one tier primed so far.
+priv struct SplitState {
+    tool_parts: Option<Vec<ToolPart>>
+    system_parts: Option<Vec<str>>
+    text_labels: Vec<str>
+    text_parts: Vec<Vec<str>>
+}
+
+priv fn SplitState.text_parts_of(s: SplitState, label: str) -> Option<view Vec<str>> from { s } {
+    for i in 0..s.text_labels.len() {
+        if s.text_labels[i] == label { return .Some(s.text_parts[i]) }
+    }
+    .None
+}
+
+priv fn SplitState.count(s: SplitState, history: u64) -> u64 {
+    let n = history + 1
+    if s.tool_parts is .Some(t) { n += t.len() }
+    if s.system_parts is .Some(p) { n += p.len() }
+    for p in s.text_parts { n += p.len() }
+    n
+}
+
+priv fn render_final(r: AgRequest, current: Vec<AgMessage>, native: Vec<str>, suffix: str, continuation: bool, state: SplitState, tier: u64, history_len: u64) -> str {
+    let messages: Vec<AgMessage> = []
+    for at in 0..current.len() {
+        let m = current[at]
+        match m.content {
+            .Text(s) => {
+                let label = "T${at + 1}.1"
+                let t = if state.text_parts_of(label) is .Some(p) { anchor_text(s, label, p.len(), anchor_tier(tier)) } else { s.clone() }
+                messages.push(AgMessage { role: m.role.clone(), content: .Text(t) })
+            }
+            .Blocks(bs) => {
+                let out: Vec<AgBlock> = []
+                for index in 0..bs.len() {
+                    let b = bs[index]
+                    if b.kind() != "text" {
+                        out.push(b.clone())
+                        continue
+                    }
+                    let label = "T${at + 1}.${index + 1}"
+                    let text = b.text()
+                    let t = if state.text_parts_of(label) is .Some(p) { anchor_text(text, label, p.len(), anchor_tier(tier)) } else { text }
+                    let copy = b.v.clone()
+                    obj_set(mut copy, "text", jtext(t))
+                    out.push(plain_block(copy))
+                }
+                messages.push(AgMessage { role: m.role.clone(), content: .Blocks(out) })
+            }
+        }
+    }
+    let contract: Vec<str> = []
+    if state.tool_parts is .Some(t) { contract.push("client tool definitions in ${t.len()} part(s)") }
+    if state.system_parts is .Some(p) { contract.push("client system instructions in ${p.len()} part(s)") }
+    let contents: Vec<str> = []
+    if contract.len() > 0 { contents.push("the client's operating contract (${std.text.join(contract, " and ")})") }
+    if history_len > 0 { contents.push("completed conversation history") }
+    if state.text_labels.len() > 0 {
+        let texts: Vec<str> = []
+        for i in 0..state.text_labels.len() { texts.push("text ${state.text_labels[i]} in ${state.text_parts[i].len()} part(s)") }
+        contents.push("verbatim parts of the current user message (${std.text.join(texts, ", ")})")
+    }
+    let header = "The earlier input steps contain ${std.text.join(contents, ", ")}. "
+    if state.text_labels.len() > 0 {
+        header.push("In the conversation JSON below, a text carrying a \"Meridian abbreviated text\" marker stands for its complete verbatim text: the concatenation, in order, of that label's parts from the request loading steps. ")
+    }
+    header.push("The current request is the conversation below together with those parts. Use the stored contract and history, and act on the complete current request now.")
+    if contract.len() > 0 || state.text_labels.len() > 0 {
+        header.push(" Loading is complete; any tool use denied in an earlier step was denied only because the request was still loading. Follow the tool permissions and tool choice for this response.")
+    }
+    header.push("\n\n")
+    let final_request = r.with_messages(messages)
+    if state.system_parts is .Some(p) {
+        let n = p.len()
+        final_request.set("system", jtext("The client system instructions were delivered verbatim in the earlier contract loading steps (\"Client system instructions, part 1/$n\" through \"part $n/$n\"). They remain in force."))
+    }
+    header.push(render_ag_prompt(final_request, native, PromptOptions { continuation, contract_primed: state.tool_parts.is_some() }))
+    header.push(suffix)
+    header
+}
+
+priv fn split_fits(s: str, limit: u64, token_limit: u64) -> bool {
+    s.len() <= limit && estimate_ag_text_tokens(s) <= token_limit
+}
+
+/// `Array#sort` by size, largest first; it is stable, so ties keep their order.
+priv fn stable_sort_desc(mut q: Vec<(u64, Candidate)>) {
+    for i in 1..q.len() {
+        let j = i
+        while j > 0 && q[j - 1].0 < q[j].0 {
+            let a = q[j - 1]
+            q[j - 1] = q[j]
+            q[j] = a
+            j -= 1
+        }
+    }
+}
+
+/// `planAgSplit(request, native, suffix, limit, maxSteps, tokenLimit, continuation)`:
+/// a lossless multi-step plan when the final step cannot carry the newest
+/// unit or the client contract.
+pub fn plan_ag_split(r: AgRequest, native: Vec<str>, suffix: str, limit: u64, max_steps: u64, token_limit: u64, continuation: bool) -> Vec<str> fails { AntigravityError } {
+    let split = split_final_units(r.messages)?
+    let units = split.0
+    let current = split.1
+    let tools = available_ag_tools(r)
+    if parallel_ag_tool(r) is .Some(p) { tools.push(p) }
+    let tools_json = js_json(blood_meridian.openai.list(tools.clone()))
+    let system = ag_system_text(r)
+    let steering_parts: Vec<str> = []
+    for m in current {
+        for b in m.blocks() {
+            if b.kind() == "text" && b.steering { steering_parts.push(b.text()) }
+        }
+    }
+    let steering = std.text.join(steering_parts, "\n")
+    let pieces: Vec<str> = [sized("tools", tools_json), sized("system", system), sized("messages", units_json(current))]
+    if steering.len() > 0 { pieces.push(sized("steering", steering)) }
+    let breakdown = std.text.join(pieces, "; ")
+    let history = pack_history(units, limit, max_steps, token_limit)?
+    let history_len = history.len()
+    let typed: Vec<TypedText> = []
+    for at in 0..current.len() {
+        if current[at].role != "user" { continue }
+        let bs = current[at].blocks()
+        for index in 0..bs.len() {
+            let b = bs[index]
+            if b.kind() == "text" && blood_meridian.openai.js_trim(b.text()).len() > 0 && !b.steering {
+                typed.push(TypedText { label: "T${at + 1}.${index + 1}", text: b.text() })
+            }
+        }
+    }
+    let state = SplitState { tool_parts: .None, system_parts: .None, text_labels: [], text_parts: [] }
+    let final_text: str = ""
+    let failure: Option<AntigravityError> = .None
+    for tier in 0..3 {
+        state = SplitState { tool_parts: .None, system_parts: .None, text_labels: [], text_parts: [] }
+        let capped = false
+        // Candidates, largest first; equal sizes keep tools, system, texts order.
+        let queue: Vec<(u64, Candidate)> = []
+        if tools.len() > 0 { queue.push((tools_json.len(), .Tools)) }
+        if system.len() > 0 { queue.push((system.len(), .System)) }
+        for i in 0..typed.len() {
+            if utf16_len(typed[i].text) > 2 * anchor_tier(tier) + MARKER_ALLOWANCE { queue.push((typed[i].text.len(), .Typed(i))) }
+        }
+        stable_sort_desc(mut queue)
+        let attempt = try {
+            final_text = render_final(r, current, native, suffix, continuation, state, tier, history_len)
+            let next: u64 = 0
+            while !split_fits(final_text, limit, token_limit) {
+                if next >= queue.len() { break }
+                let c = queue[next].1
+                next += 1
+                match c {
+                    .Tools => { state.tool_parts = .Some(pack_tools(tools, limit, token_limit, max_steps, breakdown, mut capped)?) }
+                    .System => {
+                        let header = AG_CONTRACT_PREFIX.clone()
+                        header.push(system_label(max_steps, max_steps))
+                        state.system_parts = .Some(split_verbatim(system, header, limit, token_limit, max_steps, breakdown, mut capped)?)
+                    }
+                    .Typed(i) => {
+                        let header = AG_REQUEST_PREFIX.clone()
+                        header.push(text_label(typed[i].label, max_steps, max_steps))
+                        let parts = split_verbatim(typed[i].text, header, limit, token_limit, max_steps, breakdown, mut capped)?
+                        state.text_labels.push(typed[i].label.clone())
+                        state.text_parts.push(parts)
+                    }
+                }
+                if state.count(history_len) > max_steps {
+                    capped = true
+                    fail too_many_steps(max_steps, breakdown)
+                }
+                final_text = render_final(r, current, native, suffix, continuation, state, tier, history_len)
+            }
+        }
+        if attempt is .Err(e) {
+            if !capped { fail e }
+            failure = .Some(e)
+            continue
+        }
+        if split_fits(final_text, limit, token_limit) {
+            failure = .None
+            break
+        }
+        failure = .Some(ag_error("prompt is too long: the final input step is ${final_text.len()} bytes ~${estimate_ag_text_tokens(final_text)} tokens (limits $limit bytes, $token_limit tokens) after moving the client contract and current request text into earlier input steps; tool calls, tool results and system steering cannot be split ($breakdown)"))
+    }
+    if failure is .Some(e) { fail e.clone() }
+    let steps: Vec<str> = []
+    if state.tool_parts is .Some(tp) {
+        let n = tp.len()
+        for at in 0..n {
+            let step = AG_CONTRACT_PREFIX.clone()
+            match tp[at] {
+                .Whole(json) => {
+                    step.push(tool_label(at + 1, n, .None))
+                    step.push(json)
+                }
+                .Fragment { name, text, index, count } => {
+                    step.push(tool_label(at + 1, n, .Some((name.clone(), index, count))))
+                    step.push(text)
+                }
+            }
+            step.push(AG_PART_END)
+            steps.push(step)
+        }
+    }
+    if state.system_parts is .Some(sp) {
+        let n = sp.len()
+        for at in 0..n {
+            let step = AG_CONTRACT_PREFIX.clone()
+            step.push(system_label(at + 1, n))
+            step.push(sp[at])
+            step.push(AG_PART_END)
+            steps.push(step)
+        }
+    }
+    for h in history { steps.push(h.clone()) }
+    for t in typed {
+        if state.text_parts_of(t.label) is .Some(parts) {
+            let n = parts.len()
+            for at in 0..n {
+                let step = AG_REQUEST_PREFIX.clone()
+                step.push(text_label(t.label, at + 1, n))
+                step.push(parts[at])
+                step.push(AG_PART_END)
+                steps.push(step)
+            }
+        }
+    }
+    steps.push(final_text)
+    if steps.len() > max_steps { fail too_many_steps(max_steps, breakdown) }
+    for step in steps { let _ = assert_ag_step(step, limit, token_limit)? }
+    steps
+}

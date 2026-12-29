@@ -1,0 +1,211 @@
+namespace blood_meridian.antigravity
+
+// Token estimates and stop sequences: upstream/src/proxy/backends/
+// antigravityTokens.ts and antigravityStops.ts.
+
+/// `agTextTokenWeight(text)`: ASCII at a quarter token per byte, two-byte
+/// UTF-8 code points at 0.75, everything else at one token per byte, and
+/// never below bytes/4. Counts are over UTF-16 units, as upstream's loop is.
+pub fn ag_text_token_weight(text: str) -> f64 {
+    let bytes = text.len().to_f64()
+    let ascii: f64 = 0.0
+    let two: f64 = 0.0
+    for c in text.chars() {
+        if c <= 0x7f { ascii += 1.0 } else if c <= 0x7ff { two += 1.0 }
+    }
+    let rest = bytes - ascii - two * 2.0
+    let quarter = bytes / 4.0
+    let weighted = ascii * 0.25 + two * 0.75 + rest
+    if quarter > weighted { quarter } else { weighted }
+}
+
+/// `estimateAgTextTokens(text)`.
+pub fn estimate_ag_text_tokens(text: str) -> u64 {
+    std.f64.ceil(ag_text_token_weight(text)).to_u64()
+}
+
+/// `AG_IMAGE_TOKENS`.
+pub const AG_IMAGE_TOKENS: u64 = 1568
+
+/// `countAgImages(messages)`: image blocks, including inside tool results.
+pub fn count_ag_images(ms: Vec<AgMessage>) -> u64 {
+    let n: u64 = 0
+    for m in ms {
+        for b in m.blocks() {
+            let k = b.kind()
+            if k == "image" { n += 1 }
+            if k == "tool_result" {
+                if prop(b.v, "content") is .Some(c) {
+                    if c is .List { items } {
+                        for i in 0..items.len() {
+                            if prop_is(items[i], "type", "image") { n += 1 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    n
+}
+
+/// `Buffer.from(data, "base64").toString("utf8")`: Node skips characters
+/// outside both base64 alphabets, stops at padding, and decodes UTF-8 with
+/// replacement characters.
+pub fn node_base64_text(data: str) -> str {
+    let bits: u32 = 0
+    let nbits: u32 = 0
+    let out: Vec<u8> = []
+    for i in 0..data.len() {
+        let c = data.byte(i)
+        let v: u32 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() }
+            else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 26 }
+            else if c >= '0' && c <= '9' { (c - '0').to_u32() + 52 }
+            else if c == '+' || c == '-' { 62 }
+            else if c == '/' || c == '_' { 63 }
+            else if c == '=' { break }
+            else { continue }
+        bits = ((bits << 6) | v) & 0xffffff
+        nbits += 6
+        if nbits >= 8 {
+            nbits -= 8
+            out.push(((bits >> nbits) & 0xff).to_u8())
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn attachment_text(b: std.json.Value, mut unprocessed: u64) -> std.json.Value {
+    let k = text_of(prop(b, "type")) ?? ""
+    if k == "text" { return b.clone() }
+    if k == "image" { return text_block_value("[image attachment]") }
+    let source = prop(b, "source")
+    if k == "document" && blood_meridian.openai.is_str(prop_opt(source, "media_type"), "text/plain") {
+        let data = text_of(prop_opt(source, "data")) ?? ""
+        let text = if blood_meridian.openai.is_str(prop_opt(source, "type"), "text") { data } else { node_base64_text(data) }
+        return text_block_value(text)
+    }
+    unprocessed += 1
+    text_block_value("[$k attachment: preprocessing unavailable to token estimate]")
+}
+
+/// `estimateAgTokens(request, continuation, nativeTools, suffix)`: a
+/// planning estimate, as upstream's JSON object.
+pub fn estimate_ag_tokens(r: AgRequest, continuation: bool, native: Vec<str>, suffix: str) -> std.json.Value {
+    let unprocessed: u64 = 0
+    let ms: Vec<AgMessage> = []
+    for m in r.messages {
+        let bs: Vec<AgBlock> = []
+        for b in m.blocks() {
+            let k = b.kind()
+            if k == "tool_use" {
+                bs.push(b.clone())
+            } else if k == "tool_result" {
+                let content = prop(b.v, "content")
+                if content is .Some(c) {
+                    if c is .List { items } {
+                        let parts: Vec<std.json.Value> = []
+                        for i in 0..items.len() { parts.push(attachment_text(items[i], mut unprocessed)) }
+                        let copy = b.v.clone()
+                        obj_set(mut copy, "content", blood_meridian.openai.list(move parts))
+                        bs.push(plain_block(copy))
+                        continue
+                    }
+                }
+                bs.push(b.clone())
+            } else {
+                bs.push(plain_block(attachment_text(b.v, mut unprocessed)))
+            }
+        }
+        ms.push(AgMessage { role: m.role.clone(), content: .Blocks(bs) })
+    }
+    let prompt = render_ag_prompt(r.with_messages(ms), native, PromptOptions { continuation })
+    prompt.push(suffix)
+    let tokens = estimate_ag_text_tokens(prompt) + count_ag_images(r.messages) * AG_IMAGE_TOKENS
+    let estimation = object_of([
+        ("method", jtext("ascii/4-plus-2byte*0.75-plus-3plus-utf8-bytes")),
+        ("image_tokens_per_attachment", jnum(AG_IMAGE_TOKENS)),
+        ("includes_cli_context", .Bool(false)),
+        ("exact_tokenizer_available", .Bool(false)),
+        ("excluded_unprocessed_media", jnum(unprocessed)),
+    ])
+    object_of([("input_tokens", jnum(tokens)), ("estimated", .Bool(true)), ("estimation", estimation)])
+}
+
+// ---------------------------------------------------------------------------
+// Stops (antigravityStops.ts)
+// ---------------------------------------------------------------------------
+
+/// `AgTextStops`: matches stop sequences across CLI chunks without ever
+/// showing a partial stop prefix.
+pub struct AgTextStops {
+    stops: Vec<str>
+    pending: str = ""
+    pub matched: Option<str> = .None
+}
+
+/// Stops for `stops`.
+pub fn AgTextStops.new(move stops: Vec<str>) -> AgTextStops {
+    AgTextStops { stops }
+}
+
+/// The UTF-8 length of the first `units` UTF-16 units of `s`, `.None` when
+/// that cut falls inside a surrogate pair (such a prefix never matches text).
+priv fn prefix_bytes(s: str, units: u64) -> Option<u64> {
+    let n: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        if n == units { return .Some(at) }
+        let w: u64 = if c >= 0x10000 { 2 } else { 1 }
+        if n + w > units { return .None }
+        n += w
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    if n == units { .Some(at) } else { .None }
+}
+
+/// `push(text)`: the text that is safe to emit now.
+pub fn AgTextStops.push(mut s: AgTextStops, text: str) -> str {
+    if s.matched.is_some() { return "" }
+    s.pending.push(text)
+    let first: Option<u64> = .None
+    for stop in s.stops {
+        let found = s.pending.find(stop) catch { NotFound => continue }
+        let earlier = if first is .Some(f) { found < f } else { true }
+        if earlier {
+            first = .Some(found)
+            s.matched = .Some(stop.clone())
+        }
+    }
+    if first is .Some(f) {
+        let output = s.pending[0..f].clone()
+        s.pending = ""
+        return output
+    }
+    let plen = utf16_len(s.pending)
+    let held: u64 = 0
+    for stop in s.stops {
+        let slen = utf16_len(stop)
+        let top = std.num.min(if slen > 0 { slen - 1 } else { 0 }, plen)
+        let size = top
+        while size > held {
+            if prefix_bytes(stop, size) is .Some(b) {
+                if s.pending.ends_with(stop[0..b]) {
+                    held = size
+                    break
+                }
+            }
+            size -= 1
+        }
+    }
+    let cut = utf16_to_byte(s.pending, plen - held)
+    let output = s.pending[0..cut].clone()
+    s.pending = s.pending[cut..].clone()
+    output
+}
+
+/// `flush()`: whatever is still held back.
+pub fn AgTextStops.flush(mut s: AgTextStops) -> str {
+    let output = s.pending.clone()
+    s.pending = ""
+    output
+}

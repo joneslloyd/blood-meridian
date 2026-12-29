@@ -1,0 +1,130 @@
+namespace blood_meridian.session
+
+// The SQLite bookkeeping as a layer of the store service
+// (bookkeeping/sqliteStoreBackend.ts). The server provides it instead of
+// `SessionStoreBackend.Json` when `MERIDIAN_BOOKKEEPING=sqlite`; a SQLite
+// directory never falls back to JSON.
+
+/// `bookkeepingMode(env)`: `MERIDIAN_BOOKKEEPING`, `json` by default.
+pub fn bk_mode_is_sqlite(raw: Option<str>) -> bool fails { StoreInputError } {
+    let v = raw ?? "json"
+    if v != "json" && v != "sqlite" {
+        fail StoreInputError { why: "MERIDIAN_BOOKKEEPING must be json or sqlite" }
+    }
+    v == "sqlite"
+}
+
+/// A bookkeeping failure as the store interface reports it.
+pub fn bk_store_error(e: BkFailure) -> StoreError {
+    StoreError { why: "[sessionStore] ${std.text.show(e.kind)}: ${e.why}" }
+}
+
+priv fn bk_read_result<T>(move r: Result<T, BkFailure>) -> T fails { StoreError } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => fail bk_store_error(e)
+    }
+}
+
+priv fn bk_write_result<T>(move r: Result<T, BkFailure>, path: str) -> T fails { StoreError, StoreLockTimeout } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => {
+            if e.kind == BkKind.Timeout {
+                fail StoreLockTimeout { path: path.clone() }
+            }
+            fail bk_store_error(e)
+        }
+    }
+}
+
+priv fn bk_input_result<T>(move r: Result<T, BkFailure>, path: str) -> T fails { StoreError, StoreLockTimeout, StoreInputError } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => {
+            if e.kind == BkKind.Timeout {
+                fail StoreLockTimeout { path: path.clone() }
+            }
+            if e.kind == BkKind.Input {
+                fail StoreInputError { why: e.why.clone() }
+            }
+            fail bk_store_error(e)
+        }
+    }
+}
+
+priv fn open_sqlite_backend(move config: BkConfig) -> std.sync.Shared<std.sync.Mutex<BkConn>> needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Env } fails { StoreError } {
+    let conn = BkConn.open(config) catch {
+        e => fail bk_store_error(e)
+    }
+    std.sync.Shared.new_mutex<BkConn>(conn)
+}
+
+priv fn close_sqlite_backend(move state: std.sync.Shared<std.sync.Mutex<BkConn>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move state) { move c => c.close() }
+}
+
+/// The SQLite bookkeeping over `<dir>/session-bookkeeping.sqlite`.
+pub layer SessionStoreBackend.Sqlite(move config: BkConfig): SessionStoreBackend needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError } {
+    let state: std.sync.Shared<std.sync.Mutex<BkConn>> = open_sqlite_backend(config)?
+    defer close_sqlite_backend(move state)
+    fn snapshot() -> StoreDocument fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { c => bk_read_result(try c.snapshot())? }
+    }
+    fn generation_snapshot(adapter_session_id: str, profile_ids: Vec<str>) -> JsMap<str> fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { c => bk_read_result(try c.generation_snapshot(adapter_session_id, profile_ids))? }
+    }
+    fn transcript_pins() -> Vec<TranscriptLocator> fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { c => bk_read_result(try c.transcript_pins())? }
+    }
+    fn lookup_shared_session(key: str) -> SessionLookup fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { c => bk_read_result(try c.lookup_shared_session(key))? }
+    }
+    fn lookup_shared_session_by_claude_id(claude_session_id: str) -> SessionLookup fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { c => bk_read_result(try c.lookup_shared_session_by_claude_id(claude_session_id))? }
+    }
+    fn lookup_priority_assignment(route: str) -> PriorityLookup fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { c => bk_read_result(try c.lookup_priority_assignment(route))? }
+    }
+    fn store_shared_session(a: StoreSessionArgs) -> Option<str> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { c => bk_input_result(try c.store_shared_session(a), c.path)? }
+    }
+    fn claim_priority_attempt(route: str, expected_assignment_generation: str, turn: Option<PriorityAttemptTurn>) -> Option<str> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { c => bk_input_result(try c.claim_priority_attempt(route, expected_assignment_generation, turn.clone()), c.path)? }
+    }
+    fn settle_priority_attempt(route: str, owner_token: str, block: bool) -> bool fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { c => bk_write_result(try c.settle_priority_attempt(route, owner_token, block), c.path)? }
+    }
+    fn store_shared_session_and_priority_assignment(a: PriorityStoreArgs) -> Option<PriorityStoreResult> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { c => bk_input_result(try c.store_shared_session_and_priority_assignment(a), c.path)? }
+    }
+    fn finalize_shared_session_and_priority_assignment(a: PriorityFinalizeArgs) -> bool fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { c => bk_write_result(try c.finalize_shared_session_and_priority_assignment(a), c.path)? }
+    }
+    fn rollback_shared_session_and_priority_assignment(a: PriorityRollbackArgs, mode: RollbackMode) -> Option<PriorityRollbackResult> fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { c => bk_write_result(try c.rollback_shared_session_and_priority_assignment(a, mode), c.path)? }
+    }
+    fn attach_shared_transcript_locator(key: str, expected_claude_session_id: str, l: TranscriptLocator, expected_generation: Option<str>) -> Option<str> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { c => bk_input_result(try c.attach_shared_transcript_locator(key, expected_claude_session_id, l, expected_generation.clone()), c.path)? }
+    }
+    fn evict_shared_session(key: str, expected_generation: Option<str>) -> bool fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { c => bk_write_result(try c.evict_shared_session(key, expected_generation.clone()), c.path)? }
+    }
+    fn lookup_session_recovery(key: str) -> Option<SessionRecoveryInfo> fails { StoreError } {
+        // Upstream logs a failed read and answers `undefined`.
+        std.sync.Shared.with_mutex(state) { c => c.lookup_session_recovery(key) ?? .None }
+    }
+    fn list_stored_sessions() -> Vec<SessionRecoveryInfo> fails { StoreError } {
+        // Upstream logs a failed read and answers `[]`.
+        std.sync.Shared.with_mutex(state) { c => c.list_stored_sessions() ?? [] }
+    }
+    fn clear_shared_sessions() fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { c => bk_write_result(try c.clear_shared_sessions(), c.path)? }
+    }
+    fn list_superseded_profile_conversations(options: ProfileCopyPruneOptions, active: Vec<str>) -> Vec<str> fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { c => bk_read_result(try c.list_superseded_profile_conversations(options, active))? }
+    }
+    fn prune_superseded_profile_copies(options: ProfileCopyPruneOptions, active: Vec<str>) -> u64 fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { c => bk_write_result(try c.prune_superseded_profile_copies(options, active), c.path)? }
+    }
+}

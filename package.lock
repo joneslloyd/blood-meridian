@@ -2,11 +2,10 @@ Lock {
   deps: [
     LockedDep {
       name: "bsqlite"
-      url: "https://github.com/anomalyco/blood.git"
+      url: "https://github.com/joneslloyd/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:bfa154fc1d93e5fe45e89a6c3e4e7de5e4746764765cc8b4b2e58fea6792392b"
+      commit: "db41954cd937e146fe6913adb71fc637c59b7867"
+      hash: "blake3:e04d5ac8e4b096fc6943d4a9a46b59c25b9a5cdf758cf0530cebb5bc0b030864"
       path: "pkg/bsqlite"
       caps: [.Clock, .Fs, .Stdio]
     }

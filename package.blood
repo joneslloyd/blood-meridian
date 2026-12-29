@@ -11,7 +11,7 @@ Package {
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "regex", source: .Blood }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Git { url: "https://github.com/joneslloyd/blood.git", rev: "db41954cd937e146fe6913adb71fc637c59b7867", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
     ]
 }

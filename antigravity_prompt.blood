@@ -1,0 +1,732 @@
+namespace blood_meridian.antigravity
+
+// Identity keys, tool helpers, prompt rendering and prompt shrinking of
+// upstream/src/proxy/backends/antigravityProtocol.ts (lines 463-716).
+
+// ---------------------------------------------------------------------------
+// stable() and its collation
+// ---------------------------------------------------------------------------
+
+/// The ASCII characters that are not ignorable, in ICU root collation order
+/// (CLDR), before the digits and letters.
+const COLLATION_PUNCT: str = "\t\n\u{b}\u{c}\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+
+/// The primary weight of one code point, `.None` when the collation ignores
+/// it (C0 controls other than whitespace, and DEL). Non-ASCII code points
+/// sort after ASCII by code point: an approximation of ICU for text outside
+/// ASCII, where client keys rarely go.
+priv fn primary_weight(c: u32) -> Option<u64> {
+    if c < 0x80 {
+        let b = c.to_u8()
+        for i in 0..COLLATION_PUNCT.len() {
+            if COLLATION_PUNCT.byte(i) == b { return .Some(i + 1) }
+        }
+        if b >= '0' && b <= '9' { return .Some(100 + (b - '0').to_u64()) }
+        if b >= 'a' && b <= 'z' { return .Some(200 + (b - 'a').to_u64()) }
+        if b >= 'A' && b <= 'Z' { return .Some(200 + (b - 'A').to_u64()) }
+        return .None
+    }
+    .Some(1000 + c.to_u64())
+}
+
+/// `a.localeCompare(b)` under Bun's ICU root collation, for ASCII keys: the
+/// primary weights first, then case (lowercase first).
+pub fn locale_compare(a: str, b: str) -> Ordering {
+    let pa: Vec<u64> = []
+    let ca: Vec<u8> = []
+    for c in a.chars() {
+        if primary_weight(c) is .Some(w) {
+            pa.push(w)
+            ca.push(if c >= 'A' && c <= 'Z' { 1 } else { 0 })
+        }
+    }
+    let pb: Vec<u64> = []
+    let cb: Vec<u8> = []
+    for c in b.chars() {
+        if primary_weight(c) is .Some(w) {
+            pb.push(w)
+            cb.push(if c >= 'A' && c <= 'Z' { 1 } else { 0 })
+        }
+    }
+    let n = std.num.min(pa.len(), pb.len())
+    for i in 0..n {
+        if pa[i] != pb[i] { return pa[i].cmp(pb[i]) }
+    }
+    if pa.len() != pb.len() { return pa.len().cmp(pb.len()) }
+    for i in 0..n {
+        if ca[i] != cb[i] { return ca[i].cmp(cb[i]) }
+    }
+    .Equal
+}
+
+/// `stable(value)` (antigravityProtocol.ts:466): JSON with object keys sorted
+/// by `localeCompare`, recursively.
+pub fn stable(v: std.json.Value) -> str {
+    let out: str = ""
+    stable_into(v, mut out)
+    out
+}
+
+priv fn stable_into(v: std.json.Value, mut out: str) {
+    match v {
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                stable_into(items[i], mut out)
+            }
+            out.push("]")
+        }
+        .Object { .. } => {
+            let keys = own_keys(v)
+            // `Array#sort` is stable: equal keys keep their order.
+            keys.sort_by { x, y => locale_compare(x, y) }
+            out.push("{")
+            let first = true
+            for k in keys {
+                if !first { out.push(",") }
+                first = false
+                out.push(blood_meridian.openai.quote(k))
+                out.push(":")
+                if v.get_view(k) is .Some(x) { stable_into(x, mut out) }
+            }
+            out.push("}")
+        }
+        other => out.push(js_json(other)),
+    }
+}
+
+/// `exactHistoryKey(messages)`: the identity before assistant text was
+/// trimmed, kept for lookups of older records.
+pub fn exact_history_key(ms: Vec<AgMessage>) -> str {
+    let items: Vec<std.json.Value> = []
+    for m in ms {
+        let bs: Vec<std.json.Value> = []
+        for b in m.blocks() { bs.push(b.v.clone()) }
+        items.push(object_of([("role", jtext(m.role)), ("content", blood_meridian.openai.list(move bs))]))
+    }
+    stable(blood_meridian.openai.list(move items))
+}
+
+/// `historyKey(messages)`: assistant text compared without boundary whitespace.
+pub fn history_key(ms: Vec<AgMessage>) -> str {
+    let items: Vec<std.json.Value> = []
+    for m in ms {
+        let bs: Vec<std.json.Value> = []
+        for b in m.blocks() {
+            if m.role == "assistant" && b.kind() == "text" {
+                let copy = b.v.clone()
+                obj_set(mut copy, "text", jtext(blood_meridian.openai.js_trim(b.text())))
+                bs.push(copy)
+            } else {
+                bs.push(b.v.clone())
+            }
+        }
+        items.push(object_of([("role", jtext(m.role)), ("content", blood_meridian.openai.list(move bs))]))
+    }
+    stable(blood_meridian.openai.list(move items))
+}
+
+priv fn field_or_null(r: AgRequest, key: str) -> std.json.Value {
+    if r.get(key) is .Some(v) { v.to_owned() } else { .Null }
+}
+
+/// `contractKey(request)`: absent members stringify as `null`.
+pub fn contract_key(r: AgRequest) -> str {
+    let o = object_of([
+        ("session", field_or_null(r, "meridian_session_key")),
+        ("grammars", field_or_null(r, "meridian_tool_grammars")),
+        ("model", field_or_null(r, "model")),
+        ("system", field_or_null(r, "system")),
+        ("tools", field_or_null(r, "tools")),
+        ("max_tokens", field_or_null(r, "max_tokens")),
+        ("thinking", field_or_null(r, "thinking")),
+        ("stop_sequences", field_or_null(r, "stop_sequences")),
+        ("output_config", field_or_null(r, "output_config")),
+    ])
+    stable(o)
+}
+
+/// `sameAgExecutionContract(previous, next)`.
+pub fn same_ag_execution_contract(previous: AgRequest, next: AgRequest) -> bool {
+    let merged = previous.with_messages(previous.messages.clone())
+    set_or_remove(mut merged, "system", next.get("system"))
+    set_or_remove(mut merged, "tools", next.get("tools"))
+    contract_key(merged) == contract_key(next)
+}
+
+priv fn set_or_remove(mut r: AgRequest, key: str, v: Option<view std.json.Value>) {
+    if v is .Some(x) { r.set(key, x.to_owned()) } else {
+        // `{ ...previous, system: undefined }` keeps the key; it stringifies as null.
+        r.set(key, .Null)
+    }
+}
+
+priv fn is_media_kind(k: str) -> bool {
+    k == "image" || k == "document" || k == "audio" || k == "video"
+}
+
+/// `hasAgImages(messages)`: any image, document, audio or video, including
+/// inside tool results.
+pub fn has_ag_images(ms: Vec<AgMessage>) -> bool {
+    for m in ms {
+        for b in m.blocks() {
+            let k = b.kind()
+            if is_media_kind(k) { return true }
+            if k == "tool_result" {
+                if prop(b.v, "content") is .Some(c) {
+                    if c is .List { items } {
+                        for i in 0..items.len() {
+                            if is_media_kind(text_of(prop(items[i], "type")) ?? "") { return true }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `availableAgTools(request)`.
+pub fn available_ag_tools(r: AgRequest) -> Vec<std.json.Value> {
+    let t = r.choice_type()
+    if t == .Some("none") { return [] }
+    let all = r.tools()
+    if t == .Some("tool") {
+        let want = r.choice_name() ?? ""
+        all.retain { x => tool_name(x) == want }
+    }
+    all
+}
+
+/// `parallelAgTool(request)`: the batch tool Meridian adds when parallel
+/// calls are allowed.
+pub fn parallel_ag_tool(r: AgRequest) -> Option<std.json.Value> {
+    let available = available_ag_tools(r)
+    if available.len() == 0 { return .None }
+    if blood_meridian.openai.truthy(prop_opt(r.get("tool_choice"), "disable_parallel_tool_use")) { return .None }
+    let all = r.tools()
+    let name = "meridian_parallel"
+    loop {
+        let taken = false
+        for t in all { if tool_name(t) == name { taken = true } }
+        if !taken { break }
+        name = "_$name"
+    }
+    let names: Vec<std.json.Value> = []
+    for t in available { names.push(jtext(tool_name(t))) }
+    let item_props = object_of([
+        ("name", object_of([("type", jtext("string")), ("enum", blood_meridian.openai.list(move names))])),
+        ("arguments", object_of([("type", jtext("object"))])),
+    ])
+    let items = object_of([
+        ("type", jtext("object")),
+        ("properties", item_props),
+        ("required", blood_meridian.openai.list([jtext("name"), jtext("arguments")])),
+        ("additionalProperties", .Bool(false)),
+    ])
+    let calls = object_of([("type", jtext("array")), ("minItems", jnum(2)), ("maxItems", jnum(16)), ("items", items)])
+    let schema = object_of([
+        ("type", jtext("object")),
+        ("properties", object_of([("calls", calls)])),
+        ("required", blood_meridian.openai.list([jtext("calls")])),
+        ("additionalProperties", .Bool(false)),
+    ])
+    .Some(object_of([
+        ("name", jtext(name)),
+        ("description", jtext("Execute independent client tools concurrently in one batch. Use this for parallel requests, including repeated calls to the same tool with different arguments. Each result identifies its original name and input. Follow the exact client schemas supplied in the prompt.")),
+        ("input_schema", schema),
+    ]))
+}
+
+/// `forcedAgTool(request)`.
+pub fn forced_ag_tool(r: AgRequest) -> bool {
+    let t = r.choice_type()
+    t == .Some("any") || t == .Some("tool")
+}
+
+/// `toolChoiceInstruction(request, contractPrimed)`.
+pub fn tool_choice_instruction(r: AgRequest, contract_primed: bool) -> str {
+    let t = r.choice_type()
+    let instruction = if t == .Some("tool") {
+        "For this response you must call the client tool ${blood_meridian.openai.to_js_string(prop_opt(r.get("tool_choice"), "name"))}. Do not answer with prose."
+    } else if t == .Some("any") {
+        "For this response you must call a client tool. Do not answer with prose."
+    } else if t == .Some("none") {
+        "For this response do not call client tools. Answer the user."
+    } else {
+        "Choose whether to call a client tool or answer the user."
+    }
+    let parallel = parallel_ag_tool(r)
+    let out = instruction
+    if contract_primed {
+        if parallel is .Some(p) {
+            out.push("\nFor independent parallel client actions, call the meridian_client MCP tool ${tool_name(p)} with {calls:[{name,arguments},...]}. It delivers those calls together to the client. Its definition is among the contract tool definitions.")
+        }
+        out.push("\nThe complete client tool definitions for this response were delivered verbatim in the earlier contract loading steps. Use those exact schemas; do not read CLI metadata files to discover tools.")
+        return out
+    }
+    if parallel is .Some(p) {
+        out.push("\nFor independent parallel client actions, call the meridian_client MCP tool ${tool_name(p)} with {calls:[{name,arguments},...]}. It delivers those calls together to the client.\n")
+        out.push(js_json(p))
+    }
+    out.push("\nThe complete client tool definitions for this response follow. Use these exact schemas; do not read CLI metadata files to discover tools.\n")
+    out.push(js_json(blood_meridian.openai.list(available_ag_tools(r))))
+    out
+}
+
+/// `agSystemText(request)`.
+pub fn ag_system_text(r: AgRequest) -> str {
+    let .Some(s) = r.get("system") else { return "" }
+    match s {
+        .Str(t) => t.clone(),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(blood_meridian.openai.to_js_string(prop(items[i], "text"))) }
+            std.text.join(parts, "\n")
+        }
+        _ => "",
+    }
+}
+
+/// `AgPromptOptions`.
+@derive(Copy, Eq, Show)
+pub struct PromptOptions {
+    pub omitted: bool = false
+    pub continuation: bool = false
+    pub contract_primed: bool = false
+}
+
+/// `AG_OMIT_NOTE`.
+pub const AG_OMIT_NOTE: str = "To fit Antigravity's input limit, Meridian omitted the middle of some larger tool results, tool arguments or messages (marked \"omitted by Meridian\"). Re-read anything you still need, in smaller parts if it is large."
+
+/// `renderAgPrompt(request, nativeTools, options)` (antigravityProtocol.ts:529).
+pub fn render_ag_prompt(r: AgRequest, native: Vec<str>, options: PromptOptions) -> str {
+    let history_scope = if options.continuation {
+        "The JSON below contains new messages for this ongoing client conversation. The preceding inputs, answers and completed tool calls in the same Antigravity conversation are part of the client's history. Use them when answering the latest request."
+    } else {
+        "The JSON below is the client's conversation history."
+    }
+    let native_text = if native.len() > 0 {
+        "The operator also enables these native tools: ${std.text.join(native, ", ")}. Use these when the client requests native capabilities. Native subagents must use Workspace inherit and TypeName self, research, or browser; await their completion before answering. Never schedule background work."
+    } else {
+        "All other built-in tools and native subagents are disabled."
+    }
+    let parts: Vec<str> = [
+        "You are serving a client through Meridian. Follow the client's instructions and answer its latest user message.",
+        "$history_scope Historical tool_use/tool_result pairs are already completed; do not repeat them. Client tools are provided by meridian_client MCP. Native view_file (read_file in agy 1.5) is allowed only for exact Meridian attachment paths, and finish only for a requested schema. $native_text Other host filesystem paths and shell commands remain forbidden. Client-owned delegation tools are also allowed and execute in the client.",
+        "MCP results wrap the exact client content in the JSON field meridian_client_result. Decode that field (a string or text block array) as the tool result. Any Created At, Completed At, timing or other CLI text outside that JSON field is transport metadata, never part of client file contents. When copying data, preserve the decoded client content byte-for-byte. Escape that decoded content exactly once when constructing JSON tool arguments: a newline in the content must remain a newline, not the literal characters backslash and n. Follow the exact advertised tool schema, including case-sensitive argument names.",
+        "A result too large for MCP arrives as meridian_client_result_file instead (with its bytes and lines): that exact path is a Meridian attachment. Read the entire file with view_file (read_file in agy 1.5), continuing until you have seen every line. If meridian_client_result_file_encoding is json, decode the file as a JSON block array. Otherwise use the exact file text. A meridian_client_followup_file holds followup JSON the same way.",
+        "If an MCP result includes meridian_client_followup, it contains new user instructions received while the tool ran. Follow those instructions before choosing the next action; they are separate from the tool output.",
+    ]
+    let max_tokens = r.get("max_tokens")
+    if blood_meridian.openai.truthy(max_tokens) {
+        parts.push("The client requests at most ${blood_meridian.openai.to_js_string(max_tokens)} output tokens. Keep the answer within that budget.")
+    }
+    parts.push(tool_choice_instruction(r, options.contract_primed))
+    let format = prop_opt(r.get("output_config"), "format")
+    if blood_meridian.openai.truthy(format) {
+        let schema = blood_meridian.openai.stringify_opt(prop_opt(format, "schema")) ?? "undefined"
+        parts.push("Submit the final response using the native finish tool. The full client schema below is authoritative; Meridian validates all its constraints even when the CLI transport cannot express them. Intermediate tool calls are allowed when the client permits them.\n$schema")
+    }
+    parts.push("Image attachment references are created by Meridian from client-supplied bytes. Inspect each relevant attachment with view_file (read_file in agy 1.5) using its exact absolute path. Those are the only permitted filesystem reads.")
+    parts.push("Client system instructions:\n${ag_system_text(r)}")
+    if options.omitted { parts.push(AG_OMIT_NOTE.clone()) }
+    parts.push("Client conversation:\n${js_json(messages_json(r.messages))}")
+    let kept: Vec<str> = []
+    for p in move parts { if p.len() > 0 { kept.push(p) } }
+    std.text.join(kept, "\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+/// `AG_MAX_PROMPT_BYTES`: agy silently drops a user input step past about
+/// 192,000 bytes.
+pub const AG_MAX_PROMPT_BYTES: u64 = 190000
+
+priv fn env_lookup(env: Vec<(str, str)>, key: str) -> Option<str> {
+    for e in env {
+        if e.0 == key { return .Some(e.1.clone()) }
+    }
+    .None
+}
+
+priv fn safe_integer(x: f64) -> bool {
+    !x.is_nan() && !x.is_infinite() && std.f64.floor(x) == x && x <= 9007199254740991.0 && x >= -9007199254740991.0
+}
+
+/// `agClientToolCallLimit(env)`: `MERIDIAN_AGY_MAX_TOOL_CALLS`, 256 by default.
+pub fn ag_client_tool_call_limit(env: Vec<(str, str)>) -> u64 fails { AgConfigError } {
+    let .Some(raw) = env_lookup(env, "MERIDIAN_AGY_MAX_TOOL_CALLS") else { return 256 }
+    if raw.len() == 0 { return 256 }
+    let n = blood_meridian.config.js_number(raw) ?? std.f64.NAN
+    if !safe_integer(n) || n < 1.0 || n > 65536.0 {
+        fail AgConfigError { message: "MERIDIAN_AGY_MAX_TOOL_CALLS must be an integer from 1 to 65536" }
+    }
+    n.to_u64()
+}
+
+/// `agPromptByteLimit(env)`: `MERIDIAN_AGY_MAX_PROMPT_BYTES`; 0 disables the
+/// limit, and an invalid value falls back to the default.
+pub fn ag_prompt_byte_limit(env: Vec<(str, str)>) -> u64 {
+    let .Some(raw) = env_lookup(env, "MERIDIAN_AGY_MAX_PROMPT_BYTES") else { return AG_MAX_PROMPT_BYTES }
+    if raw.len() == 0 { return AG_MAX_PROMPT_BYTES }
+    let n = blood_meridian.config.js_number(raw) ?? std.f64.NAN
+    if safe_integer(n) && n >= 0.0 { n.to_u64() } else { AG_MAX_PROMPT_BYTES }
+}
+
+priv fn prompt_too_long(bytes: u64, limit: u64) -> AntigravityError {
+    ag_error("prompt is too long: $bytes bytes > $limit maximum that Antigravity accepts without silently dropping the end of the conversation")
+}
+
+// ---------------------------------------------------------------------------
+// Typed requests and omission
+// ---------------------------------------------------------------------------
+
+/// `isTypedUserText(block)`: nonblank text that is neither synthetic
+/// steering nor rendered in place of an attachment.
+pub fn is_typed_user_text(b: AgBlock) -> bool {
+    b.kind() == "text" && blood_meridian.openai.js_trim(b.text()).len() > 0 && !b.steering && !b.attachment
+}
+
+/// `latestTypedRequest(messages)`: the newest user message with typed text,
+/// -1 when there is none.
+pub fn latest_typed_request(ms: Vec<AgMessage>) -> i64 {
+    let n = ms.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if ms[i].role != "user" { continue }
+        for b in ms[i].blocks() {
+            if is_typed_user_text(b) { return i.to_i64() }
+        }
+    }
+    -1
+}
+
+/// `omitMiddle(text, keep, min)`: `.None` when that would not shorten it.
+pub fn omit_middle(text: str, keep: u64, min: u64) -> Option<str> {
+    let len = utf16_len(text)
+    if len <= min { return .None }
+    let head_end = if keep > 0 && is_high_at(text, keep - 1) && is_low_at(text, keep) { keep - 1 } else { keep }
+    let tail_start = if keep > 0 && keep < len && is_low_at(text, len - keep) && is_high_at(text, len - keep - 1) { len - keep + 1 } else { len - keep }
+    let omitted = tail_start.to_i64() - head_end.to_i64()
+    let out = slice16(text, 0, head_end)
+    out.push("\n[... $omitted chars omitted by Meridian: Antigravity input limit; re-read if needed ...]\n")
+    out.push(slice16(text, tail_start, len))
+    if utf16_len(out) < len { .Some(out) } else { .None }
+}
+
+priv fn omit_deep(v: std.json.Value, keep: u64, min: u64) -> (std.json.Value, bool) {
+    match v {
+        .Str(s) => {
+            if omit_middle(s, keep, min) is .Some(t) { (.Str(t), true) } else { (v.clone(), false) }
+        }
+        .List { items } => {
+            let changed = false
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let r = omit_deep(items[i], keep, min)
+                if r.1 { changed = true }
+                out.push(r.0)
+            }
+            if changed { (blood_meridian.openai.list(move out), true) } else { (v.clone(), false) }
+        }
+        .Object { .. } => {
+            let changed = false
+            let out = empty_object()
+            for k in own_keys(v) {
+                if v.get_view(k) is .Some(x) {
+                    let r = omit_deep(x, keep, min)
+                    if r.1 { changed = true }
+                    obj_set(mut out, k, r.0)
+                }
+            }
+            if changed { (out, true) } else { (v.clone(), false) }
+        }
+        _ => (v.clone(), false),
+    }
+}
+
+/// `AgOmitKind`.
+@derive(Copy, Eq, Show)
+pub enum OmitKind {
+    Result
+    Use
+    Text
+}
+
+/// A text-bearing object with its `text` shortened; marks drop with the copy.
+priv fn omit_text_value(v: std.json.Value, keep: u64, min: u64) -> Option<std.json.Value> {
+    let .Some(t) = text_of(prop(v, "text")) else { return .None }
+    let .Some(cut) = omit_middle(t, keep, min) else { return .None }
+    let copy = v.clone()
+    obj_set(mut copy, "text", .Str(cut))
+    .Some(copy)
+}
+
+/// `omitAgMessage(message, kind, keep, min, protectSteering)`: the message
+/// with one kind of content shortened, and whether anything changed.
+pub fn omit_ag_message(m: AgMessage, kind: OmitKind, keep: u64, min: u64, protect_steering: bool) -> (AgMessage, bool) {
+    match m.content {
+        .Text(s) => {
+            if kind == .Text {
+                if omit_middle(s, keep, min) is .Some(t) {
+                    return (AgMessage { role: m.role.clone(), content: .Text(t) }, true)
+                }
+            }
+            (m.clone(), false)
+        }
+        .Blocks(bs) => {
+            let changed = false
+            let out: Vec<AgBlock> = []
+            for b in bs {
+                let k = b.kind()
+                let next: Option<std.json.Value> = .None
+                if kind == .Text && k == "text" && !(protect_steering && b.steering) {
+                    next = omit_text_value(b.v, keep, min)
+                } else if kind == .Result && k == "tool_result" {
+                    if prop(b.v, "content") is .Some(c) {
+                        match c {
+                            .Str(s) => {
+                                if omit_middle(s, keep, min) is .Some(t) {
+                                    let copy = b.v.clone()
+                                    obj_set(mut copy, "content", .Str(t))
+                                    next = .Some(copy)
+                                }
+                            }
+                            .List { items } => {
+                                let parts: Vec<std.json.Value> = []
+                                let any = false
+                                for i in 0..items.len() {
+                                    let part = items[i]
+                                    let cut: Option<std.json.Value> = if prop_is(part, "type", "text") { omit_text_value(part, keep, min) } else { .None }
+                                    if cut is .Some(x) {
+                                        any = true
+                                        parts.push(x)
+                                    } else {
+                                        parts.push(part.clone())
+                                    }
+                                }
+                                if any {
+                                    let copy = b.v.clone()
+                                    obj_set(mut copy, "content", blood_meridian.openai.list(move parts))
+                                    next = .Some(copy)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if kind == .Use && k == "tool_use" {
+                    let input = prop(b.v, "input")
+                    if blood_meridian.openai.truthy(input) {
+                        if input is .Some(x) {
+                            let r = omit_deep(x, keep, min)
+                            if r.1 {
+                                let copy = b.v.clone()
+                                obj_set(mut copy, "input", r.0)
+                                next = .Some(copy)
+                            }
+                        }
+                    }
+                }
+                if next is .Some(v) {
+                    changed = true
+                    out.push(plain_block(v.clone()))
+                } else {
+                    out.push(b.clone())
+                }
+            }
+            if changed { (AgMessage { role: m.role.clone(), content: .Blocks(out) }, true) } else { (m.clone(), false) }
+        }
+    }
+}
+
+priv fn message_size(m: AgMessage) -> i64 {
+    js_json(m.to_json()).len().to_i64()
+}
+
+priv fn range(from: i64, to: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = from
+    while i < to {
+        if i >= 0 { out.push(i.to_u64()) }
+        i += 1
+    }
+    out
+}
+
+/// `renderAgPromptWithinLimit(request, nativeTools, suffix, limit)`
+/// (antigravityProtocol.ts:643): the prompt kept within `limit` bytes by
+/// shrinking the oldest large content first. A limit of 0 disables it.
+pub fn render_ag_prompt_within_limit(r: AgRequest, native: Vec<str>, suffix: str, limit: u64) -> str fails { AntigravityError } {
+    let full = render_ag_prompt(r, native, PromptOptions {})
+    full.push(suffix)
+    if limit == 0 || full.len() <= limit { return full }
+    let current = latest_typed_request(r.messages)
+    let n = r.messages.len()
+    let last_assistant: i64 = -1
+    let last_user: i64 = -1
+    for i in 0..n {
+        if r.messages[i].role == "assistant" { last_assistant = i.to_i64() }
+        if r.messages[i].role == "user" { last_user = i.to_i64() }
+    }
+    let newest: Vec<u64> = []
+    for at in [last_assistant, last_user, current] {
+        if at >= 0 && at >= current {
+            if !newest.contains(at.to_u64()) { newest.push(at.to_u64()) }
+        }
+    }
+    let messages = r.messages.clone()
+    let changed = false
+    let excess: i64 = full.len().to_i64() - limit.to_i64() + AG_OMIT_NOTE.len().to_i64() + 2
+    let phase1 = range(0, current)
+    let phase2: Vec<u64> = []
+    for at in range(current + 1, n.to_i64()) { if !newest.contains(at) { phase2.push(at) } }
+    let phase3 = newest.clone()
+    phase3.sort()
+    let phases: Vec<(Vec<u64>, Vec<OmitKind>, Vec<(u64, u64)>)> = [
+        (phase1, [.Result, .Use, .Text], [(300, 2000), (0, 200)]),
+        (phase2, [.Result, .Use, .Text], [(300, 2000), (0, 200)]),
+        (phase3, [.Result, .Use], [(4000, 10000), (1000, 2500)]),
+    ]
+    for phase in phases {
+        for pass in phase.2 {
+            for kind in phase.1 {
+                for i in phase.0 {
+                    let rep = omit_ag_message(messages[i], kind, pass.0, pass.1, i.to_i64() > current)
+                    if !rep.1 { continue }
+                    changed = true
+                    excess -= message_size(messages[i]) - message_size(rep.0)
+                    messages[i] = rep.0
+                    if excess > 0 { continue }
+                    let prompt = render_ag_prompt(r.with_messages(messages.clone()), native, PromptOptions { omitted: true })
+                    prompt.push(suffix)
+                    let over = prompt.len().to_i64() - limit.to_i64()
+                    if over <= 0 { return prompt }
+                    excess = over
+                }
+            }
+        }
+    }
+    let prompt = if changed {
+        let p = render_ag_prompt(r.with_messages(messages.clone()), native, PromptOptions { omitted: true })
+        p.push(suffix)
+        p
+    } else { full }
+    if prompt.len() > limit { fail prompt_too_long(prompt.len(), limit) }
+    prompt
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+/// `AgEvent`: what the CLI driver hands the HTTP response.
+@derive(Eq, Show)
+pub enum AgEvent {
+    Text(str)
+    Tool(std.json.Value)
+    Usage { input: f64, output: f64, cache: f64, parent: bool }
+    End
+    Error(AntigravityError)
+}
+
+/// What `AgEventQueue.next()` resolves to without waiting.
+@derive(Eq, Show)
+pub enum QueueNext {
+    Ready(AgEvent)
+    /// Nothing queued: the consumer must wait for the next `push`.
+    Wait
+    /// A second consumer while one already waits: upstream rejects it.
+    Concurrent
+}
+
+/// `AgEventQueue` (antigravityProtocol.ts:684) without its promise: the
+/// single consumer's waiting state is a flag, and the I/O half delivers the
+/// event a `push` hands to a waiting consumer.
+pub struct AgEventQueue {
+    items: Vec<AgEvent>
+    waiting: bool = false
+    failure: Option<AntigravityError> = .None
+}
+
+/// An empty queue.
+pub fn AgEventQueue.new() -> AgEventQueue {
+    AgEventQueue { items: [] }
+}
+
+/// What a `push` did with the event.
+@derive(Eq, Show)
+pub enum PushOutcome {
+    /// The queue had failed: dropped.
+    Dropped
+    /// Handed straight to the waiting consumer.
+    Delivered(AgEvent)
+    Queued
+    /// The buffer overflowed; the queue failed and a waiting consumer (none
+    /// can wait while items are queued) sees the failure next.
+    Overflowed
+}
+
+/// `push(event)`.
+pub fn AgEventQueue.push(mut q: AgEventQueue, move event: AgEvent) -> PushOutcome {
+    if q.failure.is_some() { return .Dropped }
+    if q.waiting {
+        q.waiting = false
+        return .Delivered(event)
+    }
+    if q.items.len() >= 8192 {
+        q.fail(ag_error_with("Antigravity event buffer exceeded", 500, "api_error"))
+        return .Overflowed
+    }
+    q.items.push(move event)
+    .Queued
+}
+
+/// `fail(error)`: clears the buffer; a waiting consumer receives the error.
+pub fn AgEventQueue.fail(mut q: AgEventQueue, move error: AntigravityError) -> Option<AgEvent> {
+    q.failure = .Some(error.clone())
+    q.items.clear()
+    if q.waiting {
+        q.waiting = false
+        return .Some(.Error(error))
+    }
+    .None
+}
+
+/// `takeQueuedTools()`: the tool calls at the head of the queue.
+pub fn AgEventQueue.take_queued_tools(mut q: AgEventQueue) -> Vec<std.json.Value> {
+    let calls: Vec<std.json.Value> = []
+    let n: u64 = 0
+    while n < q.items.len() {
+        if q.items[n] is .Tool(c) {
+            calls.push(c.clone())
+            n += 1
+        } else {
+            break
+        }
+    }
+    if n > 0 {
+        let rest: Vec<AgEvent> = []
+        for i in n..q.items.len() { rest.push(q.items[i].clone()) }
+        q.items = rest
+    }
+    calls
+}
+
+/// `next()`: the next event, or that the consumer must wait.
+pub fn AgEventQueue.next(mut q: AgEventQueue) -> QueueNext {
+    if q.failure is .Some(e) { return .Ready(.Error(e.clone())) }
+    if q.items.len() > 0 {
+        let rest: Vec<AgEvent> = []
+        for i in 1..q.items.len() { rest.push(q.items[i].clone()) }
+        let first = q.items[0].clone()
+        q.items = rest
+        return .Ready(first)
+    }
+    if q.waiting { return .Concurrent }
+    q.waiting = true
+    .Wait
+}

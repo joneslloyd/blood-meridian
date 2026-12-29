@@ -1,0 +1,151 @@
+namespace blood_meridian.session
+
+// The bookkeeping schema and its strict validation (bookkeeping/schema.ts).
+// The DDL texts live in session_sqlite_ddl.blood, generated from upstream.
+
+/// `BOOKKEEPING_FILENAME`.
+pub const BK_FILENAME: str = "session-bookkeeping.sqlite"
+/// `MAINTENANCE_GUARD_FILENAME`.
+pub const BK_GUARD_FILENAME: str = "session-bookkeeping-maintenance.sqlite"
+/// `JOURNAL_NAME` (maintenanceJournal.ts).
+pub const BK_JOURNAL_NAME: str = "session-bookkeeping-migration.json"
+/// `EXPORT_JOURNAL_NAME` (exportJournal.ts).
+pub const BK_EXPORT_JOURNAL_NAME: str = "session-bookkeeping-export.json"
+/// `BOOKKEEPING_APPLICATION_ID` ("MSBK").
+pub const BK_APPLICATION_ID: i64 = 0x4d53424b
+/// `BOOKKEEPING_SCHEMA_VERSION`.
+pub const BK_SCHEMA_VERSION: i64 = 1
+/// `GUARD_APPLICATION_ID` ("MSBG").
+pub const BK_GUARD_APPLICATION_ID: i64 = 0x4d534247
+
+/// `RESOURCE_STATES`.
+pub fn bk_resource_states() -> Vec<str> {
+    ["prepared", "live", "retired", "deleting", "deleted"]
+}
+
+/// The kinds of `bookkeeping_counts`, in upstream's insertion order.
+pub fn bk_count_kinds() -> Vec<str> {
+    let out: Vec<str> = []
+    for s in bk_resource_states() {
+        out.push("resources:$s")
+    }
+    out.push("mappings")
+    out.push("priority_assignments")
+    out.push("priority_attempts")
+    out
+}
+
+/// `schemaSql`: every statement joined with `;\n`, then `;`.
+pub fn bk_schema_sql() -> str {
+    let s = std.text.join(bk_schema_statements(), ";\n")
+    s.push(";")
+    s
+}
+
+priv const BK_SCHEMA_ROWS_SQL: str = "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+
+/// `schemaRows(db)` in a canonical text form (one JSON array per row), for
+/// comparison against the reference schema.
+pub fn bk_schema_rows(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { BkFailure } {
+    let out = ""
+    for r in bk_all(mut db, BK_SCHEMA_ROWS_SQL, [])? {
+        out.push("[")
+        for i in 0..r.vals.len() {
+            if i > 0 {
+                out.push(",")
+            }
+            match r.vals[i] {
+                .Text(b) => push_js_string(mut out, std.text.from_utf8_lossy(b))
+                .Null => out.push("null")
+                .Int(n) => out.push("$n")
+                _ => out.push("?")
+            }
+        }
+        out.push("]\n")
+    }
+    out
+}
+
+/// The reference `expectedSchema`: the authored DDL run in a private
+/// in-memory database.
+pub fn bk_expected_schema() -> str needs { std.sys.Fs } fails { BkFailure } {
+    let db = bsqlite.Database.open_memory_rw() catch {
+        e => fail bk_sql_failure(e)
+    }
+    let r = try {
+        bk_exec(mut db, bk_schema_sql())?
+        bk_schema_rows(mut db)?
+    }
+    bk_close(move db)
+    r?
+}
+
+priv fn bk_schema_mismatch() -> BkFailure {
+    bk_fail(.Corrupt, "bookkeeping schema/version/phase mismatch; export with the build that created it, then migrate")
+}
+
+/// `validateBookkeepingSchema(db, phase, full)`.
+pub fn bk_validate_schema(mut db: bsqlite.Database, phase: str, full: bool) needs { std.sys.Fs } fails { BkFailure } {
+    let expected = bk_expected_schema()?
+    let meta = bk_all(mut db, "SELECT * FROM schema_meta", [])?
+    if !bk_val_is_int(bk_pragma(mut db, "application_id")?, BK_APPLICATION_ID)
+        || !bk_val_is_int(bk_pragma(mut db, "user_version")?, BK_SCHEMA_VERSION)
+        || meta.len() != 1
+        || !bk_val_is_int(meta[0].val("schema_version"), BK_SCHEMA_VERSION)
+        || !bk_val_is_text(meta[0].val("format"), "meridian-session-bookkeeping")
+        || !bk_val_is_text(meta[0].val("phase"), phase)
+        || bk_schema_rows(mut db)? != expected {
+        fail bk_schema_mismatch()
+    }
+    if !full {
+        return
+    }
+    if !bk_val_is_text(bk_pragma(mut db, "quick_check")?, "ok") || !bk_all(mut db, "PRAGMA foreign_key_check", [])?.is_empty() {
+        fail bk_fail(.Corrupt, "bookkeeping integrity check failed")
+    }
+    bk_validate_counts(mut db)?
+}
+
+/// `validateBookkeepingCounts(db)`.
+pub fn bk_validate_counts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { BkFailure } {
+    let expected: Map<str, i64> = Map.new()
+    for s in bk_resource_states() {
+        let r = bk_get(mut db, "SELECT count(*) AS n FROM resources WHERE state=?", [bk_text(s)])?
+        expected.insert("resources:$s", if r is .Some(row) { row.int("n") ?? -1 } else { -1 })
+    }
+    for t in ["mappings", "priority_assignments", "priority_attempts"] {
+        let r = bk_get(mut db, "SELECT count(*) AS n FROM $t", [])?
+        expected.insert(t.clone(), if r is .Some(row) { row.int("n") ?? -1 } else { -1 })
+    }
+    let actual = bk_all(mut db, "SELECT kind,value FROM bookkeeping_counts", [])?
+    let disagree = bk_fail(.Corrupt, "bookkeeping counters disagree with rows")
+    if actual.len() != expected.len() {
+        fail disagree
+    }
+    let seen: Set<str> = Set.new()
+    for row in actual {
+        let kind = row.text("kind") ?? ""
+        let .Some(want) = expected.lookup(kind) else {
+            fail disagree
+        }
+        if !seen.insert(kind.clone()) || row.int("value") != .Some(want) {
+            fail disagree
+        }
+    }
+}
+
+/// `initializeBookkeepingSchema(db, allowCreate)`.
+pub fn bk_initialize_schema(mut db: bsqlite.Database, allow_create: bool) needs { std.sys.Fs } fails { BkFailure } {
+    let n = bk_get(mut db, "SELECT count(*) AS n FROM sqlite_master", [])?
+    let empty = n is .Some(row) && row.int("n") == .Some(0)
+    if empty && allow_create && bk_val_is_int(bk_pragma(mut db, "user_version")?, 0) && bk_val_is_int(bk_pragma(mut db, "application_id")?, 0) {
+        bk_exec(mut db, bk_schema_sql())?
+        let _ = bk_pragma(mut db, "application_id=$BK_APPLICATION_ID")?
+        let _ = bk_pragma(mut db, "user_version=$BK_SCHEMA_VERSION")?
+        bk_exec(mut db, "INSERT INTO schema_meta VALUES(1,'meridian-session-bookkeeping',1,NULL,NULL,'READY',1)")?
+        for kind in bk_count_kinds() {
+            let _ = bk_run(mut db, "INSERT INTO bookkeeping_counts VALUES(?,0)", [bk_text(kind)])?
+        }
+    }
+    bk_validate_schema(mut db, "READY", true)?
+}

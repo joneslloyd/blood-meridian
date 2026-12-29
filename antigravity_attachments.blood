@@ -1,0 +1,236 @@
+namespace blood_meridian.antigravity
+
+// The pure rules of attachment handling (antigravityAttachments.ts,
+// antigravityMedia.ts) and of the durable state budget (antigravityState.ts,
+// antigravitySessions.ts): validation, file names, the text blocks that stand
+// in for attachments, and byte accounting. Writing files, running Poppler,
+// ffmpeg and whisper, and SQLite are the I/O half's.
+
+/// Decodes strict base64 (`Buffer.from(data, "base64")`) and requires the
+/// canonical re-encoding to match, as upstream does.
+pub fn canonical_base64(data: str) -> Option<Vec<u8>> {
+    let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(data), .Standard, .Lenient) catch { std.Malformed { .. } => return .None }
+    if std.enc.base64_str(bytes, .Standard) != data { return .None }
+    .Some(bytes)
+}
+
+/// Image bytes checked against their declared media type and canonical
+/// base64 (antigravityAttachments.ts:31).
+pub fn ag_image_bytes(mime: str, data: str) -> Vec<u8> fails { AntigravityError } {
+    let fail_text = "Image data does not match its declared media_type or canonical base64 encoding"
+    let .Some(b) = canonical_base64(data) else { fail ag_error(fail_text) }
+    let valid = if mime == "image/png" {
+        b.len() >= 8 && b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71 && b[4] == 13 && b[5] == 10 && b[6] == 26 && b[7] == 10
+    } else if mime == "image/jpeg" {
+        b.len() >= 3 && b[0] == 255 && b[1] == 216 && b[2] == 255
+    } else if mime == "image/gif" {
+        // `/GIF8[79]a/` anywhere in the first six bytes: only at the start.
+        b.len() >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' && (b[4] == '7' || b[4] == '9') && b[5] == 'a'
+    } else {
+        b.len() >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P'
+    }
+    if !valid { fail ag_error(fail_text) }
+    b
+}
+
+/// The lowercase hex SHA-256 of raw bytes.
+pub fn sha256_bytes_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    let digest = h.finish()
+    let out = std.bytes.Bytes.new()
+    for i in 0..32 {
+        let hi = digest[i] >> 4
+        let lo = digest[i] & 15
+        out.push_byte(if hi < 10 { '0' + hi } else { 'a' + hi - 10 })
+        out.push_byte(if lo < 10 { '0' + lo } else { 'a' + lo - 10 })
+    }
+    out.to_str() ?? ""
+}
+
+/// `attachment-<sha256>.<subtype>` for an image.
+pub fn ag_image_file_name(bytes: [u8], mime: str) -> str {
+    let slash = mime.find("/") ?? std.u64.MAX
+    let sub = if slash != std.u64.MAX { mime[slash + 1..].clone() } else { mime.clone() }
+    "attachment-${sha256_bytes_hex(bytes)}.$sub"
+}
+
+/// The text that stands in for an image attachment.
+pub fn ag_image_text(mime: str, path: str) -> str {
+    "Meridian image attachment ($mime): use view_file (read_file in agy 1.5) to inspect exactly $path"
+}
+
+/// The text of a sampled video frame; `seconds.toFixed(3)`.
+pub fn ag_frame_text(index: u64, seconds: f64, path: str) -> str {
+    "Video sampled frame ${index + 1} at source time ${to_fixed(seconds, 3)} seconds: use view_file (read_file in agy 1.5) to inspect exactly $path"
+}
+
+/// `Document <title>:\n<text>` for a plain-text document.
+pub fn ag_text_document(title: Option<str>, text: str) -> str {
+    "Document ${title ?? "attachment"}:\n$text"
+}
+
+/// The header of a rendered PDF.
+pub fn ag_pdf_header(title: Option<str>, pages: u64) -> str {
+    "Document ${title ?? "attachment"}: $pages rendered pages. Page references below are local preprocessing, not native document citations."
+}
+
+/// One rendered PDF page.
+pub fn ag_pdf_page_text(page: u64, path: str) -> str {
+    "Document page ${page + 1}: use view_file (read_file in agy 1.5) to inspect exactly $path"
+}
+
+/// `pdfinfo`'s page count, `/^Pages:\s+(\d+)/m`, which must be 1 to 16.
+pub fn ag_pdf_pages(info: str) -> u64 fails { AntigravityError } {
+    for line in info.lines() {
+        if !line.starts_with("Pages:") { continue }
+        let at: u64 = 6
+        let spaced = at
+        while spaced < line.len() && (line.byte(spaced) == ' ' || line.byte(spaced) == '\t') { spaced += 1 }
+        if spaced == at { continue }
+        let end = spaced
+        while end < line.len() && line.byte(end) >= '0' && line.byte(end) <= '9' { end += 1 }
+        if end == spaced { continue }
+        let n = std.num.parse_u64(line[spaced..end]) ?? 0
+        if n == 0 || n > 16 { fail ag_error("PDFs must contain between 1 and 16 pages") }
+        return n
+    }
+    fail ag_error("PDFs must contain between 1 and 16 pages")
+}
+
+/// `Number#toFixed(digits)` for the non-negative values media durations
+/// take: the exact product `x * 10^digits` (an FMA residual) decides a tie.
+pub fn to_fixed(x: f64, digits: u64) -> str {
+    let scale: f64 = 1.0
+    for _ in 0..digits { scale *= 10.0 }
+    let p = x * scale
+    let err = std.f64.fma(x, scale, 0.0 - p)
+    let lo = std.f64.floor(p)
+    let half = lo + 0.5
+    // JavaScript picks the nearer integer, the larger one on an exact tie.
+    let up = if p > half { true } else if p < half { false } else { err >= 0.0 }
+    let n = if up { lo + 1.0 } else { lo }
+    let whole = std.f64.floor(n / scale)
+    let frac = (n - whole * scale).to_u64()
+    let out: str = ""
+    std.text.push_u64(mut out, whole.to_u64())
+    if digits > 0 {
+        out.push(".")
+        let f: str = ""
+        std.text.push_u64(mut f, frac)
+        for _ in f.len()..digits { out.push("0") }
+        out.push(f)
+    }
+    out
+}
+
+/// What `ffprobe` reported, as `preprocessAgMedia` reads it.
+@derive(Copy, Eq, Show)
+pub struct MediaProbe {
+    pub seconds: f64
+    pub audio: bool
+    pub video: bool
+}
+
+/// The checks of `preprocessAgMedia` on the `ffprobe` JSON.
+pub fn ag_media_probe(kind: str, probe: std.json.Value) -> MediaProbe fails { AntigravityError } {
+    let failed = "Local media preprocessing failed; verify ffmpeg/ffprobe and whisper-cli dependencies: ZodError"
+    let .Some(duration) = text_of(prop_opt(prop(probe, "format"), "duration")) else { fail ag_error(failed) }
+    let .Some(streams) = prop(probe, "streams") else { fail ag_error(failed) }
+    let .List { items } = streams else { fail ag_error(failed) }
+    let audio = false
+    let video = false
+    for i in 0..items.len() {
+        let .Some(t) = text_of(prop(items[i], "codec_type")) else { fail ag_error(failed) }
+        if t == "audio" { audio = true }
+        if t == "video" { video = true }
+    }
+    let seconds = blood_meridian.config.js_number(duration) ?? std.f64.NAN
+    if seconds.is_nan() || seconds.is_infinite() || seconds <= 0.0 || seconds > 120.0 {
+        fail ag_error("Audio/video attachments must be no longer than 120 seconds")
+    }
+    if kind == "audio" && !audio { fail ag_error("Audio attachment contains no audio stream") }
+    MediaProbe { seconds, audio, video }
+}
+
+/// The opening of the media text: `Local <kind> preprocessing; duration <s> seconds. `.
+pub fn ag_media_text_head(kind: str, seconds: f64) -> str {
+    "Local $kind preprocessing; duration ${to_fixed(seconds, 2)} seconds. "
+}
+
+/// The transcript preamble that precedes the SRT text.
+pub const AG_TRANSCRIPT_PREAMBLE: str = "Timestamped speech transcript follows (SRT, hours:minutes:seconds,milliseconds). Text and timing are local estimates; transcription can be imperfect and does not preserve non-speech sounds.\n"
+
+/// The note that follows sampled video frames.
+pub const AG_VIDEO_NOTE: str = "\nVideo is represented by sampled frames at approximately ten-second intervals, not continuous motion; short events between samples may be absent."
+
+/// `AgAttachments`'s accounting: rendered files and bytes against their caps.
+pub struct AttachmentBudget {
+    pub max_bytes: u64 = 33554432
+    bytes: u64 = 0
+    rendered: u64 = 0
+    fetches: u64 = 0
+}
+
+/// `reserve(bytes)` for a rendered file, which it then counts.
+pub fn AttachmentBudget.reserve(mut a: AttachmentBudget, bytes: u64, cancelled: bool) fails { AntigravityError } {
+    a.bytes += bytes
+    if a.bytes > a.max_bytes || a.rendered >= 64 {
+        fail ag_error_status("Conversation attachments exceed 32 MiB or 64 rendered images", 413)
+    }
+    if cancelled { fail ag_error_status("Attachment processing cancelled", 499) }
+}
+
+/// A rendered path joined the allowlist.
+pub fn AttachmentBudget.add_rendered(mut a: AttachmentBudget) { a.rendered += 1 }
+
+/// One more remote image fetch; at most 64 per conversation.
+pub fn AttachmentBudget.fetch(mut a: AttachmentBudget) fails { AntigravityError } {
+    a.fetches += 1
+    if a.fetches > 64 { fail ag_error_status("Conversation exceeds 64 remote image fetches", 413) }
+}
+
+/// `addText`'s budget check for a spilled tool result.
+pub fn AttachmentBudget.reserve_text(mut a: AttachmentBudget, bytes: u64) fails { AntigravityError } {
+    if a.bytes + bytes > a.max_bytes { fail ag_error_status("Conversation attachments exceed 32 MiB", 413) }
+    a.bytes += bytes
+}
+
+/// `<kind>-<sha256>.txt`, the file `addText` writes.
+pub fn ag_text_file_name(kind: str, text: str) -> str {
+    "$kind-${sha256_hex(text)}.txt"
+}
+
+// ---------------------------------------------------------------------------
+// AgState budget and workspace naming
+// ---------------------------------------------------------------------------
+
+/// One `ag_state` row of a kind, newest first, as `put` walks them.
+pub struct StateRow {
+    pub id: str
+    pub bytes: u64
+}
+
+/// The rows `AgState.put` deletes after an insert: those past `max_entries`
+/// or past the running byte total, walking newest first.
+pub fn ag_state_evictions(rows_newest_first: Vec<StateRow>, max_entries: u64, max_bytes: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let total: u64 = 0
+    for i in 0..rows_newest_first.len() {
+        total += rows_newest_first[i].bytes
+        if i >= max_entries || total > max_bytes { out.push(rows_newest_first[i].id.clone()) }
+    }
+    out
+}
+
+/// `AgState.put`'s own check before writing.
+pub fn ag_state_entry_check(json: str, max_bytes: u64) fails { AgConfigError } {
+    if json.len() > max_bytes { fail AgConfigError { message: "Antigravity durable state entry exceeds its budget" } }
+}
+
+/// The workspace root beside the state file:
+/// `antigravity-workspaces-<first 12 hex of sha256(resolved path)>`.
+pub fn ag_workspace_root_name(resolved_state_path: str) -> str {
+    let h = sha256_hex(resolved_state_path)
+    "antigravity-workspaces-${h[0..12]}"
+}

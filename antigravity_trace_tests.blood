@@ -1,0 +1,156 @@
+namespace blood_meridian.antigravity
+
+// Replays the calls upstream's own planning tests make (recorded by
+// tools/goldens/antigravity/record.ts into antigravity_trace_golden_tests.blood)
+// and compares the SHA-256 of each result's JSON.
+
+/// A recorded string: `{"__rep": [...]}` segments joined, runs expanded.
+priv fn unpack(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(unpack(items[i])) }
+            blood_meridian.openai.list(move out)
+        }
+        .Object { .. } => {
+            if prop(v, "__rep") is .Some(segs) {
+                let s: str = ""
+                if segs is .List { items } {
+                    for i in 0..items.len() {
+                        match items[i] {
+                            .Str(t) => s.push(t),
+                            .List { items: pair } => {
+                                let unit = text_of(.Some(pair[0])) ?? ""
+                                let n = (blood_meridian.openai.number_of(pair[1]) ?? 0.0).to_u64()
+                                for _ in 0..n { s.push(unit) }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return .Str(s)
+            }
+            let out = empty_object()
+            for k in own_keys(v) {
+                if v.get_view(k) is .Some(x) { obj_set(mut out, k, unpack(x)) }
+            }
+            out
+        }
+        other => other.clone(),
+    }
+}
+
+priv fn traced_request(v: std.json.Value) -> AgRequest {
+    let r = request_from_json(owned_opt(prop(v, "__request")) ?? empty_object())
+    for kind in ["steering", "attachment"] {
+        if prop(v, kind) is .Some(ms) {
+            if ms is .List { items } {
+                for i in 0..items.len() {
+                    let m = (blood_meridian.openai.number_of(items[i].at_view(0) ?? .Null) ?? 0.0).to_u64()
+                    let b = (blood_meridian.openai.number_of(items[i].at_view(1) ?? .Null) ?? 0.0).to_u64()
+                    r.mark(m, b, kind == "steering")
+                }
+            }
+        }
+    }
+    r
+}
+
+priv fn targ(args: std.json.Value, i: u64) -> Option<std.json.Value> {
+    if args is .List { items } {
+        if i < items.len() {
+            if prop(items[i], "__undef").is_some() { return .None }
+            return .Some(items[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn tnum(args: std.json.Value, i: u64, fallback: u64) -> u64 {
+    if targ(args, i) is .Some(v) { (blood_meridian.openai.number_of(v) ?? 0.0).to_u64() } else { fallback }
+}
+
+priv fn tstr(args: std.json.Value, i: u64) -> str {
+    if targ(args, i) is .Some(v) { text_of(.Some(v)) ?? "" } else { "" }
+}
+
+priv fn tstrs(args: std.json.Value, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if targ(args, i) is .Some(v) {
+        if v is .List { items } { for k in 0..items.len() { out.push(text_of(.Some(items[k])) ?? "") } }
+    }
+    out
+}
+
+priv fn tbool(args: std.json.Value, i: u64) -> bool {
+    targ(args, i) == .Some(.Bool(true))
+}
+
+priv fn steps_json(steps: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in steps { out.push(jtext(s)) }
+    blood_meridian.openai.list(move out)
+}
+
+priv fn traced_err(e: AntigravityError) -> str { "!${e.status} ${blood_meridian.openai.quote(e.message)}" }
+
+priv fn hashed(v: std.json.Value) -> str {
+    let text = js_json(v)
+    "#${sha256_hex(text)} ${text.len()}"
+}
+
+priv fn run_traced(f: str, args: std.json.Value) -> str {
+    let req = traced_request(targ(args, 0) ?? .Null)
+    if f == "renderAgPrompt" {
+        let o = targ(args, 2) ?? empty_object()
+        let options = PromptOptions {
+            omitted: blood_meridian.openai.truthy(prop(o, "omitted")),
+            continuation: blood_meridian.openai.truthy(prop(o, "continuation")),
+            contract_primed: blood_meridian.openai.truthy(prop(o, "contractPrimed")),
+        }
+        return hashed(jtext(render_ag_prompt(req, tstrs(args, 1), options)))
+    }
+    if f == "renderAgPromptWithinLimit" {
+        let p = render_ag_prompt_within_limit(req, tstrs(args, 1), tstr(args, 2), tnum(args, 3, AG_MAX_PROMPT_BYTES)) catch { e => return traced_err(e) }
+        return hashed(jtext(p))
+    }
+    if f == "planAgSplit" {
+        let s = plan_ag_split(req, tstrs(args, 1), tstr(args, 2), tnum(args, 3, 0), tnum(args, 4, 0), tnum(args, 5, 52000), tbool(args, 6)) catch { e => return traced_err(e) }
+        return hashed(steps_json(s))
+    }
+    if f == "planAgHistory" {
+        let s = plan_ag_history(req, tstrs(args, 1), tstr(args, 2), tnum(args, 3, 0), tnum(args, 4, 0), tnum(args, 5, 52000)) catch { e => return traced_err(e) }
+        return hashed(steps_json(s))
+    }
+    if f == "renderAgColdTrim" {
+        let b = targ(args, 3) ?? empty_object()
+        let budget = PromptBudget { bytes: (blood_meridian.openai.number_opt(prop(b, "bytes")) ?? 0.0).to_u64(), tokens: (blood_meridian.openai.number_opt(prop(b, "tokens")) ?? 0.0).to_u64() }
+        let p = render_ag_cold_trim(req, tstrs(args, 1), tstr(args, 2), budget) catch { e => return traced_err(e) }
+        return hashed(jtext(p))
+    }
+    if f == "estimateAgTokens" {
+        return hashed(estimate_ag_tokens(req, tbool(args, 1), tstrs(args, 2), tstr(args, 3)))
+    }
+    if f == "agFrameTimes" {
+        let times = ag_frame_times(tstr(args, 0), tnum(args, 1, 0)) catch { e => return traced_err(e) }
+        let out: Vec<std.json.Value> = []
+        for t in times { out.push(blood_meridian.openai.num(t)) }
+        return hashed(blood_meridian.openai.list(move out))
+    }
+    "<unknown fn $f>"
+}
+
+test "the planning calls of upstream's split-plan, prompt-budget and media tests replay byte for byte" {
+    let bad: str = ""
+    let seen: u64 = 0
+    for line in AG_TRACE_CASES.lines() {
+        let cols = line.split("\t")
+        if cols.len() < 4 { continue }
+        seen += 1
+        let args = unpack(blood_meridian.openai.parse(cols[1]) catch { std.json.Bad { .. } => .Null })
+        let got = run_traced(cols[0], args)
+        if got != cols[2] { bad.push("${cols[3]} :: ${cols[0]}\n  want ${cols[2]}\n  got  $got\n") }
+    }
+    assert seen > 50
+    assert bad == ""
+}

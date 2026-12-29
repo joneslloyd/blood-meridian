@@ -1,0 +1,52 @@
+namespace blood_meridian.session
+
+priv fn bk_test_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        out.push(e.name.clone())
+    }
+    out.sort()
+    out
+}
+
+test "bookkeeping-schema.test.ts: the generated DDL is upstream's schemaSql" {
+    provide { std.sys.Host } {
+        let sql = bk_schema_sql()
+        assert bk_schema_statements().len() == 36
+        assert sql.starts_with("CREATE TABLE schema_meta (")
+        assert sql.ends_with("WHERE key=OLD.resource_key; END;")
+        let expected = bk_expected_schema()?
+        assert expected.contains("[\"index\",\"resources_due\",\"resources\",\"CREATE INDEX resources_due ON resources(state,coalesce(next_attempt_at,0),updated_at,key)\"]")
+    }
+}
+
+priv fn bk_test_fresh_layout(mut c: BkConn) needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    let names = bk_test_names(c.dir)
+    assert names.contains(BK_FILENAME)
+    assert names.contains(BK_GUARD_FILENAME)
+    assert names.contains(BK_JOURNAL_NAME)
+    assert names.contains("sessions.json.lock")
+    assert names.contains("session-gc.json.lock")
+    for n in names {
+        assert !n.contains(".tmp-") && !n.contains(".releasing-")
+    }
+    let j = bk_read_journal(c.dir)?
+    assert j is .Some(journal) && journal.phase == "READY"
+    let cp = c.checkpoint()?
+    assert cp.busy == 0
+}
+
+test "bookkeeping-runtime.test.ts: a fresh directory publishes journal, barriers, guard and READY database" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-bk")?
+        let dir = std.path.join(t.path(), "sessions")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = BkConn.open(BkConfig { dir: dir.clone() })?
+        let r = try bk_test_fresh_layout(mut c)
+        c.close()
+        r?
+        // A second open adopts the published READY database.
+        let again = BkConn.open(BkConfig { dir })?
+        again.close()
+    }
+}

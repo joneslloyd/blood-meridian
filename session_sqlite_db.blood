@@ -1,0 +1,397 @@
+namespace blood_meridian.session
+
+// The native SQLite boundary of Meridian's optional SQLite bookkeeping
+// (`MERIDIAN_BOOKKEEPING=sqlite`, task P1b): rows, parameters, failures and
+// the owned-path checks of bookkeeping/nativeDatabase.ts,
+// bookkeeping/storagePaths.ts and the statement helpers of
+// bookkeeping/connection.ts, over bsqlite.
+
+/// Why a bookkeeping call failed, by upstream error class.
+@derive(Copy, Eq, Show)
+pub enum BkKind {
+    /// `BookkeepingBusyError` and SQLite busy/locked results.
+    Busy
+    /// `SessionLifecycleCorruptError`.
+    Corrupt
+    /// `BookkeepingMaintenanceRequiredError`.
+    Maintenance
+    /// `BookkeepingCommitUncertainError`: the COMMIT outcome is unknown.
+    Uncertain
+    /// `SessionLifecycleLockError("bookkeeping admission expired")`.
+    Timeout
+    /// A caller argument upstream rejects with `TypeError`/`RangeError`.
+    Input
+    /// Any other failure.
+    Failed
+}
+
+/// A failed bookkeeping call.
+@derive(Show)
+pub struct BkFailure {
+    pub kind: BkKind
+    pub why: str
+}
+
+pub fn bk_fail(kind: BkKind, why: str) -> BkFailure {
+    BkFailure { kind, why: why.clone() }
+}
+
+/// A bsqlite error as upstream classifies it: busy/locked, or a failure.
+pub fn bk_sql_failure(e: bsqlite.Error) -> BkFailure {
+    if e == bsqlite.Error.Busy {
+        return bk_fail(.Busy, "SQLITE_BUSY: database is locked")
+    }
+    bk_fail(.Failed, bsqlite.error_text(e))
+}
+
+// --- Parameters ---
+
+pub fn bk_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.text(s)
+}
+
+pub fn bk_int(n: i64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(n)
+}
+
+pub fn bk_opt_text(o: Option<str>) -> bsqlite.OwnedVal {
+    if o is .Some(s) {
+        return bsqlite.OwnedVal.text(s)
+    }
+    .Null
+}
+
+pub fn bk_opt_int(o: Option<u64>) -> bsqlite.OwnedVal {
+    if o is .Some(n) {
+        return bsqlite.OwnedVal.Int(n.to_i64())
+    }
+    .Null
+}
+
+priv const BK_MAX_SAFE: i64 = 9007199254740991
+
+/// `checkParameters(parameters)`: no NUL in scalar text, safe integers only.
+pub fn bk_check_parameters(params: [bsqlite.OwnedVal]) fails { BkFailure } {
+    for p in params {
+        match p {
+            .Text(b) => {
+                for c in b {
+                    if c == 0 {
+                        fail bk_fail(.Input, "bookkeeping scalar TEXT cannot contain U+0000; encode payload as JSON")
+                    }
+                }
+            }
+            .Int(n) => {
+                if n > BK_MAX_SAFE || n < -BK_MAX_SAFE {
+                    fail bk_fail(.Input, "bookkeeping numbers must be safe integers")
+                }
+            }
+            .Real(_) => fail bk_fail(.Input, "bookkeeping numbers must be safe integers")
+            _ => {}
+        }
+    }
+}
+
+/// `checkParameters` over strings only, as upstream calls it before a write.
+pub fn bk_check_texts(texts: [str]) fails { BkFailure } {
+    for t in texts {
+        if t.contains("\u{0}") {
+            fail bk_fail(.Input, "bookkeeping scalar TEXT cannot contain U+0000; encode payload as JSON")
+        }
+    }
+}
+
+// --- Rows ---
+
+/// One result row, by column name (`SqlRow`).
+pub struct BkRow {
+    pub names: Vec<str>
+    pub vals: Vec<bsqlite.OwnedVal>
+}
+
+priv fn BkRow.index(r: BkRow, name: str) -> Option<u64> {
+    for i in 0..r.names.len() {
+        if r.names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The cell, or NULL when the row has no such column.
+pub fn BkRow.val(r: BkRow, name: str) -> bsqlite.OwnedVal {
+    if r.index(name) is .Some(i) {
+        return r.vals[i].clone()
+    }
+    .Null
+}
+
+pub fn BkRow.is_null(r: BkRow, name: str) -> bool {
+    r.val(name) is .Null
+}
+
+/// `String(row[column])` for a TEXT cell; `.None` for NULL.
+pub fn BkRow.text(r: BkRow, name: str) -> Option<str> {
+    match r.val(name) {
+        .Text(b) => .Some(std.text.from_utf8_lossy(b))
+        .Int(n) => .Some("$n")
+        _ => .None
+    }
+}
+
+/// An INTEGER cell; `.None` for NULL or any other type.
+pub fn BkRow.int(r: BkRow, name: str) -> Option<i64> {
+    match r.val(name) {
+        .Int(n) => .Some(n)
+        _ => .None
+    }
+}
+
+/// The first column of the row (`pragmaValue`).
+pub fn BkRow.first(r: BkRow) -> bsqlite.OwnedVal {
+    if r.vals.is_empty() {
+        return .Null
+    }
+    r.vals[0].clone()
+}
+
+priv fn bk_to_rows(rs: bsqlite.RowSet) -> Vec<BkRow> {
+    let names: Vec<str> = []
+    for c in rs.columns {
+        names.push(c.name.clone())
+    }
+    let out: Vec<BkRow> = []
+    for r in rs.rows {
+        out.push(BkRow { names: names.clone(), vals: r.vals.clone() })
+    }
+    out
+}
+
+// --- Statements ---
+
+/// `assertSingleStatement(sql)`.
+pub fn bk_assert_single_statement(sql: str) fails { BkFailure } {
+    let i: u64 = 0
+    while i < sql.len() {
+        if sql.byte(i) == ';' {
+            let j = i + 1
+            while j < sql.len() {
+                let c = sql.byte(j)
+                if c != ' ' && c != '\n' && c != '\t' && c != '\r' {
+                    fail bk_fail(.Failed, "multiple SQL statements are forbidden")
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
+/// `db.prepare(sql).all(...params)`.
+pub fn bk_all(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Vec<BkRow> needs { std.sys.Fs } fails { BkFailure } {
+    bk_check_parameters(params)?
+    bk_assert_single_statement(sql)?
+    let rs = db.query_params(sql, params) catch {
+        e => fail bk_sql_failure(e)
+    }
+    bk_to_rows(rs)
+}
+
+/// `getRow(db, sql, params)`: the first row, if any.
+pub fn bk_get(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Option<BkRow> needs { std.sys.Fs } fails { BkFailure } {
+    let rows = bk_all(mut db, sql, params)?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(rows[0].clone())
+}
+
+/// `tx.run(sql, ...params)`: a row operation inside an open transaction,
+/// answering SQLite's same-connection `changes()` count.
+pub fn bk_run(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { BkFailure } {
+    bk_check_parameters(params)?
+    bk_assert_single_statement(sql)?
+    let n = db.exec_params(sql, params) catch {
+        e => fail bk_sql_failure(e)
+    }
+    if !db.is_in_transaction() {
+        fail bk_fail(.Uncertain, "row operation lost its transaction")
+    }
+    n
+}
+
+/// `db.exec(sql)` for transaction control and DDL.
+pub fn bk_exec(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { BkFailure } {
+    let _ = db.exec(sql) catch {
+        e => fail bk_sql_failure(e)
+    }
+}
+
+/// `pragmaValue(db, name)`: the first value of `PRAGMA name`.
+pub fn bk_pragma(mut db: bsqlite.Database, name: str) -> bsqlite.OwnedVal needs { std.sys.Fs } fails { BkFailure } {
+    let rows = bk_all(mut db, "PRAGMA $name", [])?
+    if rows.is_empty() {
+        return .Null
+    }
+    rows[0].first()
+}
+
+/// SQL value equality as `===` sees the driver's values.
+pub fn bk_val_eq(a: bsqlite.OwnedVal, b: bsqlite.OwnedVal) -> bool {
+    match a {
+        .Null => b is .Null
+        .Int(x) => b is .Int(y) && x == y
+        .Real(x) => b is .Real(y) && x == y
+        .Text(x) => b is .Text(y) && x == y
+        .Blob(x) => b is .Blob(y) && x == y
+    }
+}
+
+pub fn bk_val_is_int(v: bsqlite.OwnedVal, n: i64) -> bool {
+    v is .Int(x) && x == n
+}
+
+pub fn bk_val_is_text(v: bsqlite.OwnedVal, s: str) -> bool {
+    if v is .Text(b) {
+        return std.text.from_utf8_lossy(b) == s
+    }
+    false
+}
+
+/// `closeNative(db)`: roll back an open transaction, then close.
+pub fn bk_close(move db: bsqlite.Database) needs { std.sys.Fs } {
+    if db.is_in_transaction() {
+        let _ = try db.exec("ROLLBACK")
+    }
+    bsqlite.Database.close(move db)
+}
+
+// --- Owned paths (storagePaths.ts `ownedFd`) ---
+
+/// `ownedFd(path, directory, bootstrapLink, readOnly)`, opening and closing
+/// the descriptor: the path must be this user's regular file with one link
+/// (mode 0600, repaired unless read-only) or private directory (0700).
+priv fn bk_check_owned(path: str, directory: bool, bootstrap_link: bool, read_only: bool) needs { std.sys.Fs, std.os.Libc } fails { BkFailure, std.sys.IoError } {
+    let not_owned = "not an owned regular path: $path"
+    let before = std.os.lstat(path) catch {
+        std.os.Errno { code, .. } => {
+            if code == std.os.ENOENT {
+                fail std.sys.IoError { kind: .NotFound, path: path.clone() }
+            }
+            fail bk_fail(.Failed, not_owned)
+        }
+    }
+    let mode = std.sys.stat_mode(before).to_u32()
+    let kind = mode & 0o170000
+    if directory {
+        if kind != 0o040000 {
+            fail bk_fail(.Failed, not_owned)
+        }
+    } else if kind != 0o100000 {
+        fail bk_fail(.Failed, not_owned)
+    }
+    if std.os.current_euid() is .Some(uid) && std.sys.stat_uid(before) != uid {
+        fail bk_fail(.Failed, not_owned)
+    }
+    let links = std.sys.stat_nlink(before)
+    if !directory && links == 2 && path.ends_with(".sqlite") {
+        fail bk_fail(.Busy, "bootstrap publication is unlinking its temporary name")
+    }
+    if !directory && links != 1 && !(bootstrap_link && links == 2) {
+        fail bk_fail(.Failed, not_owned)
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let problem = bk_check_owned_fd(fd, path, directory, read_only, std.sys.stat_dev(before), std.sys.stat_ino(before))
+    std.sys.Fs.close_quiet(move fd)
+    if problem is .Some(why) {
+        fail bk_fail(.Failed, why)
+    }
+}
+
+priv fn bk_check_owned_fd(fd: std.os.Fd, path: str, directory: bool, read_only: bool, dev: u64, ino: u64) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else {
+        return .Some("cannot stat $path")
+    }
+    if st.dev != dev || st.inode != ino {
+        return .Some("path replaced: $path")
+    }
+    if directory {
+        if (st.mode.to_u32() & 0o777) != 0o700 {
+            return .Some("bookkeeping directory must already be private (0700): $path")
+        }
+        return .None
+    }
+    if !read_only && (st.mode.to_u32() & 0o777) != 0o600 {
+        if (try std.sys.set_file_mode(fd, 0o600)).is_err() {
+            return .Some("bookkeeping file permissions: $path")
+        }
+    }
+    let .Ok(again) = try std.sys.Fs.stat_fd(fd) else {
+        return .Some("cannot stat $path")
+    }
+    if (again.mode.to_u32() & 0o777) != 0o600 {
+        return .Some("bookkeeping file permissions: $path")
+    }
+    .None
+}
+
+/// `ownedFd` that tolerates a missing path: `false` when absent.
+priv fn bk_check_owned_if_present(path: str, directory: bool, bootstrap_link: bool, read_only: bool) -> bool needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    bk_check_owned(path, directory, bootstrap_link, read_only) catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is .NotFound {
+                return false
+            }
+            fail bk_fail(.Failed, "cannot inspect $p")
+        }
+        BkFailure { kind, why } => fail BkFailure { kind, why }
+    }
+    true
+}
+
+/// `existsSync(path)` without following a final symlink's failure.
+pub fn bk_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// `realpathSync.native(resolve(dir))`.
+pub fn bk_realpath(path: str) -> str needs { std.sys.Fs } fails { BkFailure } {
+    std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { kind, .. } => fail bk_fail(.Failed, "cannot resolve $path: ${std.text.show(kind is .NotFound)}")
+    }
+}
+
+/// `fsync` of a directory (`syncDirectoryDurablySync`).
+pub fn bk_sync_dir(dir: str) needs { std.sys.Fs } fails { BkFailure } {
+    sync_directory(dir) catch {
+        std.sys.IoError { path, .. } => fail bk_fail(.Failed, "cannot sync directory $path")
+    }
+}
+
+/// `writeDurably(path, value)`: a fresh private temporary, fsynced, renamed
+/// over `path`, then the directory synced.
+pub fn bk_write_durably(path: str, value: str) needs { SessionEnv, std.sys.Fs } fails { BkFailure } {
+    let dir = std.path.parent(path) ?? "."
+    let temporary = std.path.join(dir, ".bk-write.releasing-${SessionEnv.uuid()}-${SessionEnv.uuid()}")
+    if !bk_write_new(temporary, value) {
+        let _ = try std.sys.Fs.remove(temporary)
+        fail bk_fail(.Failed, "cannot write $path")
+    }
+    if (try std.sys.Fs.rename(temporary, path)).is_err() {
+        let _ = try std.sys.Fs.remove(temporary)
+        fail bk_fail(.Failed, "cannot publish $path")
+    }
+    bk_sync_dir(dir)?
+}
+
+/// Creates `path` exclusively with mode 0600, writes `value` and fsyncs it.
+pub fn bk_write_new(path: str, value: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadWriteCreateNew) else {
+        return false
+    }
+    let ok = (try std.sys.set_file_mode(fd, 0o600)).is_ok()
+        && (try std.sys.Fs.write_all(fd, std.bytes.of_str(value))).is_ok()
+        && (try std.sys.Fs.sync(fd, .Stable)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}

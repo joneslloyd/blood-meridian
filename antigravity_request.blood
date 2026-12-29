@@ -1,0 +1,912 @@
+namespace blood_meridian.antigravity
+
+// Request validation of upstream/src/proxy/backends/antigravityProtocol.ts:
+// failure classification, the zod request schema, input normalisation
+// (`normalizeAgRequestInput`), `validateAgBase`, and the effort and
+// thinking-budget mapping (`applyAgEffortAndBudget`).
+
+/// `classifyAgFailure(message)` (antigravityProtocol.ts:18).
+pub fn classify_ag_failure(message: str) -> AntigravityError {
+    if message.contains("INVALID_ARGUMENT") { return ag_error(message) }
+    let lower = blood_meridian.openai.ascii_lower(message)
+    if is_rate_limit_text(lower) {
+        let retry: u64 = 60
+        if retry_after_seconds(lower) is .Some(n) { retry = std.num.clamp(n, 1, 86400) }
+        return AntigravityError { message: message.clone(), status: 429, kind: "rate_limit_error", retry_after: .Some(retry) }
+    }
+    if lower.contains("unauthenticated") || lower.contains("authentication required") || sign_in_required(lower) || lower.contains("login required") || lower.contains("token expired") {
+        return ag_error_with(message, 401, "authentication_error")
+    }
+    if lower.contains("overloaded") || lower.contains("service unavailable") || has_word_number(lower, "503") || has_word_number(lower, "529") {
+        return ag_error_with(message, 503, "overloaded_error")
+    }
+    ag_error_with(message, 502, "api_error")
+}
+
+/// `/rate.?limit|quota|resource.exhausted|too many requests|\b429\b/i` on
+/// lowered text. `.` matches any UTF-16 unit but a line terminator.
+priv fn is_rate_limit_text(s: str) -> bool {
+    if s.contains("quota") || s.contains("too many requests") || s.contains("ratelimit") { return true }
+    if gap_match(s, "rate", "limit", true) { return true }
+    if gap_match(s, "resource", "exhausted", false) { return true }
+    has_word_number(s, "429")
+}
+
+/// `/sign.?in required/i`.
+priv fn sign_in_required(s: str) -> bool {
+    s.contains("signin required") || gap_match(s, "sign", "in required", true)
+}
+
+/// `a` then one character that is not a line terminator then `b`; with
+/// `optional`, the character may be absent (checked by the caller).
+priv fn gap_match(s: str, a: str, b: str, optional: bool) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = s.find_from(a, from) catch { NotFound => break }
+        let after = at + a.len()
+        if after < s.len() {
+            let d = std.text.decode_char(s, after)
+            let c = d.c
+            if !(c == 0x0a || c == 0x0d || c == 0x2028 || c == 0x2029) {
+                let next = after + d.len
+                if s[next..].starts_with(b) { return true }
+            }
+        }
+        let _ = optional
+        from = at + 1
+    }
+    false
+}
+
+/// `\b<digits>\b` for an all-digit needle.
+priv fn has_word_number(s: str, n: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = s.find_from(n, from) catch { NotFound => break }
+        let before = at == 0 || !is_word_byte(s.byte(at - 1))
+        let end = at + n.len()
+        let after = end >= s.len() || !is_word_byte(s.byte(end))
+        if before && after { return true }
+        from = at + 1
+    }
+    false
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// `/retry(?:[- ]after| in)[:= ]+(\d+)\s*(?:s|seconds)?/i` on lowered text:
+/// the first match's number.
+priv fn retry_after_seconds(s: str) -> Option<u64> {
+    let from: u64 = 0
+    loop {
+        let at = s.find_from("retry", from) catch { NotFound => break }
+        from = at + 1
+        let p = at + 5
+        let rest: view str = s[p..]
+        let q: u64 = 0
+        if rest.starts_with("-after") || rest.starts_with(" after") {
+            q = p + 6
+        } else if rest.starts_with(" in") {
+            q = p + 3
+        } else {
+            continue
+        }
+        let sep = q
+        while sep < s.len() && (s.byte(sep) == ':' || s.byte(sep) == '=' || s.byte(sep) == ' ') { sep += 1 }
+        if sep == q { continue }
+        let d = sep
+        while d < s.len() && s.byte(d) >= '0' && s.byte(d) <= '9' { d += 1 }
+        if d == sep { continue }
+        let digits: view str = s[sep..d]
+        // `Number(seconds)`: a huge run of digits is still a number above 86400.
+        if digits.len() > 15 { return .Some(86400) }
+        return .Some(std.num.parse_u64(digits) ?? 86400)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// The zod schema (antigravityProtocol.ts:29-106)
+// ---------------------------------------------------------------------------
+
+priv fn image_media_types() -> Vec<str> { ["image/png", "image/jpeg", "image/gif", "image/webp"] }
+
+priv fn text_block_z() -> Z {
+    zobj(["type", "text"], [zlit("text"), zstr([])], .Strip)
+}
+
+priv fn image_block_z() -> Z {
+    let url = zobj(["type", "url"], [zlit("url"), zstr([.Url, .StartsWith("https://")])], .Strict)
+    let data = Z.Refined { inner: [zstr([.Min(4), .Max(8 * 1024 * 1024), .Match(.Base64)])], kind: .Base64Length, message: "Invalid base64 length" }
+    let b64 = zobj(["type", "media_type", "data"], [zlit("base64"), zenum(image_media_types()), data], .Strict)
+    zobj(["type", "source"], [zlit("image"), Z.Union([url, b64])], .Strip)
+}
+
+priv fn document_block_z() -> Z {
+    let text = zobj(["type", "media_type", "data"], [zlit("text"), zlit("text/plain"), zstr([.Max(1024 * 1024)])], .Strict)
+    let b64 = zobj(["type", "media_type", "data"], [zlit("base64"), zenum(["application/pdf", "text/plain"]), zstr([.Max(8 * 1024 * 1024)])], .Strict)
+    zobj(["type", "title", "source"], [zlit("document"), zopt(zstr([])), Z.Disc { key: "type", opts: [text, b64] }], .Strict)
+}
+
+priv fn media_block_z(kind: str, move types: Vec<str>) -> Z {
+    let source = zobj(["type", "media_type", "data"], [zlit("base64"), zenum(types), zstr([.Max(8 * 1024 * 1024)])], .Strict)
+    zobj(["type", "source"], [zlit(kind), source], .Strict)
+}
+
+priv fn audio_block_z() -> Z {
+    media_block_z("audio", ["audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/flac"])
+}
+
+priv fn video_block_z() -> Z {
+    media_block_z("video", ["video/mp4", "video/webm", "video/quicktime"])
+}
+
+priv fn call_block_z() -> Z {
+    zobj(["type", "id", "name", "input"], [zlit("tool_use"), zstr([]), zstr([]), zjson_record()], .Strip)
+}
+
+priv fn result_block_z() -> Z {
+    let parts = Z.Disc { key: "type", opts: [text_block_z(), image_block_z(), document_block_z(), audio_block_z(), video_block_z()] }
+    let content = zopt(Z.Union([zstr([]), zarr(parts)]))
+    zobj(["type", "tool_use_id", "content", "is_error"], [zlit("tool_result"), zstr([]), content, zopt(Z.Bool)], .Strip)
+}
+
+priv fn block_z() -> Z {
+    Z.Disc { key: "type", opts: [text_block_z(), image_block_z(), document_block_z(), audio_block_z(), video_block_z(), call_block_z(), result_block_z()] }
+}
+
+priv fn message_z() -> Z {
+    zobj(["role", "content"], [zenum(["user", "assistant"]), Z.Union([zstr([]), zarr(block_z())])], .Strip)
+}
+
+priv fn output_format_z() -> Z {
+    zobj(["type", "schema"], [zlit("json_schema"), zjson_record()], .Strict)
+}
+
+priv fn effort_input_z() -> Z {
+    zenum(["minimal", "low", "medium", "high", "xhigh", "max"])
+}
+
+/// `schema.shape.tool_choice`.
+pub fn tool_choice_z() -> Z {
+    let auto = zobj(["type", "disable_parallel_tool_use"], [zenum(["auto", "any"]), zopt(Z.Bool)], .Strict)
+    let none = zobj(["type"], [zlit("none")], .Strict)
+    let tool = zobj(["type", "name", "disable_parallel_tool_use"], [zlit("tool"), zstr([]), zopt(Z.Bool)], .Strict)
+    zopt(Z.Disc { key: "type", opts: [auto, none, tool] })
+}
+
+priv fn thinking_z() -> Z {
+    let display = zopt(zenum(["summarized", "omitted"]))
+    let disabled = zobj(["type"], [zlit("disabled")], .Strip)
+    let enabled = zobj(["type", "budget_tokens", "display"], [zlit("enabled"), Z.Num([.Int, .Gt(0.0), .Lte(9007199254740991.0)]), display.clone()], .Strict)
+    let adaptive = zobj(["type", "display"], [zlit("adaptive"), display], .Strip)
+    zopt(Z.Disc { key: "type", opts: [disabled, enabled, adaptive] })
+}
+
+/// The request schema (antigravityProtocol.ts:79).
+pub fn ag_request_z() -> Z {
+    let grammar = zobj(["syntax", "definition"], [zenum(["lark", "regex"]), zstr([.Max(65536)])], .Strict)
+    let grammars = zopt(Z.Refined { inner: [Z.Record([grammar])], kind: .AtMost16Keys, message: "At most 16 custom grammars" })
+    let tool = zobj(["name", "description", "input_schema"], [zstr([.Match(.ToolName)]), zopt(zstr([])), zjson_record()], .Strip)
+    let output_config = zobj(["effort", "format"], [zopt(Z.ClampEffort([effort_input_z()])), zopt(output_format_z())], .Strict)
+    let keys: Vec<str> = ["meridian_tool_grammars", "meridian_session_key", "model", "messages", "system", "tools", "stream", "max_tokens", "tool_choice", "thinking", "output_config", "output_format", "temperature", "top_p", "top_k", "stop_sequences"]
+    let vals: Vec<Z> = [
+        grammars,
+        zopt(zstr([.Max(512)])),
+        zstr([.Min(1), .Max(200), .Match(.ModelSlug)]),
+        Z.Arr { elem: [message_z()], min: .Some(1), max: .None },
+        zopt(Z.Union([zstr([]), zarr(text_block_z())])),
+        Z.Default { inner: [zarr(tool)], value: blood_meridian.openai.empty_list() },
+        Z.Default { inner: [Z.Bool], value: .Bool(false) },
+        zopt(Z.Num([.Int, .Gt(0.0)])),
+        tool_choice_z(),
+        thinking_z(),
+        zopt(output_config),
+        zopt(output_format_z()),
+        zopt(Z.Num([])),
+        zopt(Z.Num([])),
+        zopt(Z.Num([])),
+        zopt(Z.Arr { elem: [zstr([.Min(1), .Max(1024)])], min: .None, max: .Some(4) }),
+    ]
+    zobj(keys, vals, .Passthrough)
+}
+
+// ---------------------------------------------------------------------------
+// normalizeAgRequestInput (antigravityProtocol.ts:113-339)
+// ---------------------------------------------------------------------------
+
+priv fn known_message_block(t: str) -> bool {
+    t == "text" || t == "image" || t == "document" || t == "audio" || t == "video" || t == "tool_use" || t == "tool_result"
+}
+
+priv fn dropped_thinking_block(t: str) -> bool {
+    t == "thinking" || t == "redacted_thinking"
+}
+
+/// `boundedDescription(text)`: 20,000 UTF-16 units, never splitting a pair.
+pub fn bounded_description(text: str) -> str {
+    let limit: u64 = 20000
+    if utf16_len(text) <= limit { return text.clone() }
+    let end = if is_high_at(text, limit - 1) && is_low_at(text, limit) { limit - 1 } else { limit }
+    let out = slice16(text, 0, end)
+    out.push("...(truncated)")
+    out
+}
+
+/// `describeUnknownBlock(block)`.
+pub fn describe_unknown_block(block: std.json.Value) -> str {
+    let t = text_of(prop(block, "type")) ?? "unknown"
+    if t == "tool_reference" {
+        if text_of(prop(block, "tool_name")) is .Some(name) {
+            return bounded_description("[tool reference: $name]")
+        }
+    }
+    let body = empty_object()
+    for k in own_keys(block) {
+        if k == "type" || k == "cache_control" { continue }
+        if block.get_view(k) is .Some(v) { obj_set(mut body, k, v.to_owned()) }
+    }
+    bounded_description("[$t] ${js_json(body)}")
+}
+
+priv fn normalize_block_list(items: buf<std.json.Value>, inside_result: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let t = text_of(prop(item, "type"))
+        let .Some(kind) = t else {
+            out.push(item.clone())
+            continue
+        }
+        if dropped_thinking_block(kind) { continue }
+        let nested = prop(item, "content")
+        let nested_list = if nested is .Some(c) { c is .List { .. } } else { false }
+        if !inside_result && kind == "tool_result" && nested_list {
+            let copy = item.clone()
+            if nested is .Some(c) {
+                if c is .List { items: inner } {
+                    obj_set(mut copy, "content", blood_meridian.openai.list(normalize_block_list(inner, true)))
+                }
+            }
+            out.push(copy)
+        } else if known_message_block(kind) {
+            out.push(item.clone())
+        } else {
+            out.push(text_block_value(describe_unknown_block(item)))
+        }
+    }
+    out
+}
+
+/// `systemMessageText(content)`: `.None` for content that is neither a
+/// string nor an array.
+priv fn system_message_text(content: Option<view std.json.Value>) -> Option<str> fails { AntigravityError } {
+    let .Some(c) = content else { return .None }
+    match c {
+        .Str(s) => .Some(s.clone()),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                let item = items[i]
+                let .Some(kind) = text_of(prop(item, "type")) else {
+                    fail ag_error("Invalid content block in system message; expected a block object with a string type")
+                }
+                if !(item is .Object { .. }) {
+                    fail ag_error("Invalid content block in system message; expected a block object with a string type")
+                }
+                if known_message_block(kind) {
+                    let .Some(text) = text_of(prop(item, "text")) else {
+                        fail ag_error("Unsupported or malformed \"$kind\" block in system message; system messages support text and unknown non-media announcements only")
+                    }
+                    if kind != "text" {
+                        fail ag_error("Unsupported or malformed \"$kind\" block in system message; system messages support text and unknown non-media announcements only")
+                    }
+                    parts.push(text)
+                    continue
+                }
+                if dropped_thinking_block(kind) {
+                    fail ag_error("Unsupported \"$kind\" block in system message")
+                }
+                parts.push(describe_unknown_block(item))
+            }
+            .Some(std.text.join(parts, "\n"))
+        }
+        _ => .None,
+    }
+}
+
+/// What normalisation produced: the value zod parses, the dropped server
+/// tool names, and the synthetic steering block positions per message.
+pub struct Normalized {
+    pub value: std.json.Value
+    pub dropped_tools: Vec<str>
+    pub steering: Vec<(u64, Vec<u64>)>
+}
+
+priv fn steering_set(mut steering: Vec<(u64, Vec<u64>)>, at: u64, move blocks: Vec<u64>) {
+    for e in mut steering {
+        if e.0 == at {
+            e.1 = blocks
+            return
+        }
+    }
+    steering.push((at, blocks))
+}
+
+priv fn flush_pending_system(mut pending: Vec<str>, mut messages: Vec<std.json.Value>, mut steering: Vec<(u64, Vec<u64>)>) {
+    if pending.len() == 0 { return }
+    let text = std.text.join(pending, "\n\n")
+    pending.clear()
+    steering_set(mut steering, messages.len(), [0])
+    let content = blood_meridian.openai.list([text_block_value(text)])
+    messages.push(object_of([("role", jtext("user")), ("content", content)]))
+}
+
+/// `normalizeAgRequestInput(value)`.
+pub fn normalize_ag_request_input(value: std.json.Value) -> Normalized fails { AntigravityError } {
+    let steering: Vec<(u64, Vec<u64>)> = []
+    if !(value is .Object { .. }) {
+        return Normalized { value: value.clone(), dropped_tools: [], steering }
+    }
+    let next = value.clone()
+    if prop(value, "messages") is .Some(raw) {
+        if raw is .List { items } {
+            let messages: Vec<std.json.Value> = []
+            let pending: Vec<str> = []
+            let total = items.len()
+            for index in 0..total {
+                let msg = items[index]
+                if !(msg is .Object { .. }) {
+                    flush_pending_system(mut pending, mut messages, mut steering)
+                    messages.push(msg.clone())
+                    continue
+                }
+                let role = text_of(prop(msg, "role"))
+                let content = prop(msg, "content")
+                if role == .Some("system") {
+                    if system_message_text(content)? is .Some(text) {
+                        if blood_meridian.openai.js_trim(text).len() > 0 { pending.push("[system]\n$text") }
+                        continue
+                    }
+                }
+                let content_ok = if content is .Some(c) { c is .Str(_) || c is .List { .. } } else { false }
+                if role == .Some("user") && pending.len() > 0 && content_ok {
+                    let blocks: Vec<std.json.Value> = []
+                    let at: Vec<u64> = []
+                    for p in pending {
+                        at.push(blocks.len())
+                        blocks.push(text_block_value(p))
+                    }
+                    steering_set(mut steering, messages.len(), at)
+                    pending.clear()
+                    if content is .Some(c) {
+                        match c {
+                            .Str(s) => {
+                                if blood_meridian.openai.js_trim(s).len() > 0 { blocks.push(text_block_value(s)) }
+                            }
+                            .List { items: inner } => {
+                                for b in move normalize_block_list(inner, false) { blocks.push(b) }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let copy = msg.clone()
+                    obj_set(mut copy, "content", blood_meridian.openai.list(move blocks))
+                    messages.push(copy)
+                    continue
+                }
+                flush_pending_system(mut pending, mut messages, mut steering)
+                if content is .Some(c) {
+                    if c is .List { items: inner } {
+                        let normalized = normalize_block_list(inner, false)
+                        let droppable = role == .Some("assistant") || (role == .Some("user") && index + 1 < total)
+                        if normalized.len() == 0 && inner.len() > 0 && droppable { continue }
+                        let copy = msg.clone()
+                        obj_set(mut copy, "content", blood_meridian.openai.list(normalized))
+                        messages.push(copy)
+                        continue
+                    }
+                }
+                messages.push(msg.clone())
+            }
+            flush_pending_system(mut pending, mut messages, mut steering)
+            obj_set(mut next, "messages", blood_meridian.openai.list(move messages))
+        }
+    }
+    let dropped: Vec<str> = []
+    if prop(value, "tools") is .Some(raw_tools) {
+        if raw_tools is .List { items } {
+            let kept: Vec<std.json.Value> = []
+            let schema_defaults = false
+            for i in 0..items.len() {
+                let tool = items[i]
+                let is_obj = tool is .Object { .. }
+                let name = text_of(prop(tool, "name"))
+                let has_schema = prop(tool, "input_schema").is_some()
+                if is_obj && !has_schema {
+                    if name is .Some(n) {
+                        if n.starts_with("mcp__") {
+                            let copy = tool.clone()
+                            let props = empty_object()
+                            obj_set(mut copy, "input_schema", object_of([("type", jtext("object")), ("properties", props), ("additionalProperties", .Bool(false))]))
+                            kept.push(copy)
+                            schema_defaults = true
+                            continue
+                        }
+                    }
+                }
+                if is_obj && !has_schema {
+                    let ty = text_of(prop(tool, "type"))
+                    let desc = prop(tool, "description")
+                    let desc_ok = if desc is .Some(d) { d is .Str(_) } else { true }
+                    if ty is .Some(t) {
+                        if droppable_server_tool_type(t) && desc_ok {
+                            if name is .Some(n) {
+                                if valid_tool_name(n) {
+                                    if !dropped.contains(n) { dropped.push(n.clone()) }
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                if is_obj {
+                    if prop(tool, "input_schema") is .Some(schema) {
+                        if schema is .Object { .. } {
+                            let rep = backfill_array_items(schema, 0)
+                            if rep.1 {
+                                let copy = tool.clone()
+                                obj_set(mut copy, "input_schema", rep.0)
+                                kept.push(copy)
+                                schema_defaults = true
+                                continue
+                            }
+                        }
+                    }
+                }
+                kept.push(tool.clone())
+            }
+            if dropped.len() > 0 || schema_defaults {
+                let kept_names: Vec<str> = []
+                for t in kept {
+                    if t is .Object { .. } {
+                        if text_of(prop(t, "name")) is .Some(n) { kept_names.push(n) }
+                    }
+                }
+                let kept_count = kept.len()
+                obj_set(mut next, "tools", blood_meridian.openai.list(move kept))
+                if prop(value, "tool_choice") is .Some(tc) {
+                    if tc is .Object { .. } {
+                        let valid = zparse(tool_choice_z(), .Some(tc)).issues.len() == 0
+                        let ty = text_of(prop(tc, "type"))
+                        let name = text_of(prop(tc, "name"))
+                        let names_dropped = if name is .Some(n) { dropped.contains(n) && !kept_names.contains(n) } else { false }
+                        let rewrite = (ty == .Some("tool") && names_dropped) || (ty == .Some("any") && kept_count == 0)
+                        if valid && rewrite {
+                            let copy: std.json.Value = tc.to_owned()
+                            obj_delete(mut copy, "name")
+                            obj_set(mut copy, "type", jtext("auto"))
+                            obj_set(mut next, "tool_choice", copy)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Normalized { value: next, dropped_tools: dropped, steering }
+}
+
+/// `DROPPABLE_SERVER_TOOL_TYPE`:
+/// `/^(?:web_search|web_fetch|code_execution|advisor|tool_search_tool)(?:_|$)/`.
+pub fn droppable_server_tool_type(t: str) -> bool {
+    for p in ["web_search", "web_fetch", "code_execution", "advisor", "tool_search_tool"] {
+        if t.starts_with(p) {
+            if t.len() == p.len() || t.byte(p.len()) == '_' { return true }
+        }
+    }
+    false
+}
+
+priv fn schema_map_keyword(k: str) -> bool {
+    k == "properties" || k == "patternProperties" || k == "$$defs" || k == "definitions" || k == "dependentSchemas"
+}
+
+priv fn schema_child_keyword(k: str) -> bool {
+    k == "additionalProperties" || k == "additionalItems" || k == "unevaluatedProperties" || k == "unevaluatedItems" || k == "contains" || k == "propertyNames" || k == "not" || k == "if" || k == "then" || k == "else"
+}
+
+priv fn schema_array_keyword(k: str) -> bool {
+    k == "anyOf" || k == "oneOf" || k == "allOf" || k == "prefixItems"
+}
+
+priv fn backfill_list(list: buf<std.json.Value>, depth: u64) -> (std.json.Value, bool) {
+    let changed = false
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() {
+        let rep = backfill_array_items(list[i], depth)
+        if rep.1 { changed = true }
+        out.push(rep.0)
+    }
+    (blood_meridian.openai.list(move out), changed)
+}
+
+priv fn backfill_map(map: std.json.Value, depth: u64) -> (std.json.Value, bool) {
+    let changed = false
+    let out = empty_object()
+    for name in own_keys(map) {
+        if map.get_view(name) is .Some(nested) {
+            let rep = backfill_array_items(nested, depth)
+            if rep.1 { changed = true }
+            obj_set(mut out, name, rep.0)
+        }
+    }
+    if changed { (out, true) } else { (map.clone(), false) }
+}
+
+/// `backfillArrayItems(node, depth)`: every array-typed schema gains
+/// `items: {}`, walking only schema-valued keywords.
+pub fn backfill_array_items(node: std.json.Value, depth: u64) -> (std.json.Value, bool) {
+    if depth > 32 || !(node is .Object { .. }) { return (node.clone(), false) }
+    let out = node.clone()
+    let changed = false
+    for key in own_keys(node) {
+        let .Some(child) = node.get_view(key) else { continue }
+        let child_record = child is .Object { .. }
+        let child_list = child is .List { .. }
+        if schema_map_keyword(key) && child_record {
+            let rep = backfill_map(child, depth + 1)
+            if rep.1 {
+                obj_set(mut out, key, rep.0)
+                changed = true
+            }
+        } else if schema_child_keyword(key) && child_record {
+            let rep = backfill_array_items(child, depth + 1)
+            if rep.1 {
+                obj_set(mut out, key, rep.0)
+                changed = true
+            }
+        } else if key == "items" {
+            if child is .List { items } {
+                let rep = backfill_list(items, depth + 1)
+                if rep.1 {
+                    obj_set(mut out, key, rep.0)
+                    changed = true
+                }
+            } else if child_record {
+                let rep = backfill_array_items(child, depth + 1)
+                if rep.1 {
+                    obj_set(mut out, key, rep.0)
+                    changed = true
+                }
+            }
+        } else if schema_array_keyword(key) && child_list {
+            if child is .List { items } {
+                let rep = backfill_list(items, depth + 1)
+                if rep.1 {
+                    obj_set(mut out, key, rep.0)
+                    changed = true
+                }
+            }
+        }
+    }
+    if prop_is(node, "type", "array") && prop(node, "items").is_none() {
+        obj_set(mut out, "items", empty_object())
+        changed = true
+    }
+    if changed { (out, true) } else { (node.clone(), false) }
+}
+
+// ---------------------------------------------------------------------------
+// validateAgBase and the effort mapping (antigravityProtocol.ts:340-462)
+// ---------------------------------------------------------------------------
+
+/// A validated request and the server tools normalisation dropped.
+pub struct ParsedAgRequest {
+    pub request: AgRequest
+    pub dropped_tools: Vec<str>
+}
+
+priv fn zod_failure(prefix: str, issues: Vec<Issue>, sep: str) -> AntigravityError {
+    let parts: Vec<str> = []
+    for i in issues { parts.push("${i.path_text()}$sep${i.message}") }
+    ag_error("$prefix${std.text.join(parts, "; ")}")
+}
+
+/// `validateAgBase(value, adaptThinkingBudgets)`.
+pub fn validate_ag_base(value: std.json.Value, adapt_thinking_budgets: bool) -> ParsedAgRequest fails { AntigravityError } {
+    let normalized = normalize_ag_request_input(value)?
+    let parsed = zparse(ag_request_z(), .Some(normalized.value))
+    if parsed.issues.len() > 0 {
+        fail zod_failure("Antigravity supports text, images, documents and adapted media; invalid or unsupported request: ", parsed.issues, " ")
+    }
+    let data = parsed.value ?? empty_object()
+    let messages: Vec<AgMessage> = []
+    if prop(data, "messages") is .Some(ms) {
+        if ms is .List { items } {
+            for i in 0..items.len() { messages.push(message_from_json(items[i])) }
+        }
+    }
+    for e in normalized.steering {
+        if e.0 < messages.len() { mark_steering(mut messages[e.0], e.1) }
+    }
+    let fields = data
+    obj_set(mut fields, "messages", .Null)
+    let request = AgRequest { fields, messages }
+    if text_of(prop_opt(request.get("thinking"), "type")) == .Some("enabled") && !adapt_thinking_budgets {
+        fail ag_error("Numeric thinking budgets require MERIDIAN_AGY_ADAPT_THINKING_BUDGETS=1; this maps budgets to approximate Gemini effort, not token limits")
+    }
+    if request.get("output_format") is .Some(format) {
+        let format_owned = format.to_owned()
+        if prop_opt(request.get("output_config"), "format").is_some() {
+            fail ag_error("Use only one of output_format and output_config.format")
+        }
+        let config = obj_merge(request.get("output_config"), .None)
+        obj_set(mut config, "format", format_owned)
+        request.set("output_config", config)
+        request.remove("output_format")
+    }
+    request.remove("temperature")
+    request.remove("top_p")
+    request.remove("top_k")
+    if request.get("betas").is_some() { fail ag_error("Antigravity does not support betas") }
+    let tools = request.tools()
+    let choice = request.choice_type()
+    if choice == .Some("tool") {
+        let want = request.choice_name() ?? ""
+        let known = false
+        for t in tools { if tool_name(t) == want { known = true } }
+        if !known { fail ag_error("tool_choice names an unknown tool") }
+    }
+    if choice == .Some("any") && tools.len() == 0 { fail ag_error("tool_choice any requires tools") }
+    let names: Set<str> = []
+    for t in tools { names.insert(tool_name(t)) }
+    if names.len() != tools.len() { fail ag_error("Duplicate tool names") }
+    let n = request.messages.len()
+    if n == 0 || request.messages[n - 1].role != "user" { fail ag_error("The last message must be a user message") }
+    if is_empty_message_content(request.messages[n - 1].content) { fail ag_error("The last user message must not be empty") }
+    let seen: Set<str> = []
+    let pending: Vec<str> = []
+    for message in request.messages {
+        let content = message.blocks()
+        let results: u64 = 0
+        for b in content { if b.kind() == "tool_result" { results += 1 } }
+        if pending.len() > 0 && (message.role != "user" || results != pending.len()) {
+            fail ag_error("Every tool call must have a matching result in the next user message")
+        }
+        for b in content {
+            let kind = b.kind()
+            if kind == "tool_use" {
+                let id = text_of(prop(b.v, "id")) ?? ""
+                if message.role != "assistant" || id.len() == 0 || seen.contains(id) {
+                    fail ag_error("Invalid or duplicate historical tool call")
+                }
+                seen.insert(id)
+            }
+            if kind == "tool_result" {
+                let id = text_of(prop(b.v, "tool_use_id")) ?? ""
+                let found = pending.contains(id)
+                if message.role != "user" || !found {
+                    fail ag_error("Unknown or duplicate historical tool result")
+                }
+                pending.retain { p => p != id }
+            }
+        }
+        if pending.len() > 0 { fail ag_error("Missing historical tool result") }
+        for b in content {
+            if b.kind() == "tool_use" {
+                let id = text_of(prop(b.v, "id")) ?? ""
+                if !pending.contains(id) { pending.push(id) }
+            }
+        }
+    }
+    ParsedAgRequest { request, dropped_tools: normalized.dropped_tools }
+}
+
+priv fn mark_steering(mut m: AgMessage, at: Vec<u64>) {
+    let c = std.mem.replace(mut m.content, .Text(""))
+    match move c {
+        .Blocks(bs) => {
+            let marked = bs
+            for i in at {
+                if i < marked.len() { marked[i].steering = true }
+            }
+            m.content = .Blocks(marked)
+        }
+        other => { m.content = other }
+    }
+}
+
+/// `isEmptyMessageContent(content)`.
+priv fn is_empty_message_content(c: AgContent) -> bool {
+    match c {
+        .Text(s) => blood_meridian.openai.js_trim(s).len() == 0,
+        .Blocks(bs) => {
+            for b in bs {
+                if b.kind() != "text" { return false }
+                if blood_meridian.openai.js_trim(b.text()).len() > 0 { return false }
+            }
+            true
+        }
+    }
+}
+
+/// `parseGeminiModel(model)`: the family and an optional effort suffix.
+pub struct GeminiModel {
+    pub family: str
+    pub suffix: Option<str>
+}
+
+priv fn gemini_charset(s: view str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+/// `parseGeminiModel(model)`.
+pub fn parse_gemini_model(model: str) -> Option<GeminiModel> {
+    if !model.starts_with("gemini-") { return .None }
+    let rest: view str = model[7..]
+    if !gemini_charset(rest) { return .None }
+    for level in ["low", "medium", "high", "xhigh"] {
+        let tail = "-$level"
+        if model.ends_with(tail) && model.len() - tail.len() > 7 {
+            return .Some(GeminiModel { family: model[0..model.len() - tail.len()].clone(), suffix: .Some(level.clone()) })
+        }
+    }
+    .Some(GeminiModel { family: model.clone(), suffix: .None })
+}
+
+priv fn has_family_variant(family: str, models: Vec<str>) -> bool {
+    for level in ["low", "medium", "high", "xhigh"] {
+        if models.contains("$family-$level") { return true }
+    }
+    false
+}
+
+priv fn effort_fallback(desired: str) -> Vec<str> {
+    if desired == "low" { return ["low", "medium", "high", "xhigh"] }
+    if desired == "medium" { return ["medium", "high", "low", "xhigh"] }
+    if desired == "high" { return ["high", "medium", "low"] }
+    ["xhigh", "high"]
+}
+
+priv fn resolve_family_effort(family: str, desired: str, models: Option<Vec<str>>) -> (str, str) {
+    if models is .Some(ms) {
+        if ms.len() > 0 && has_family_variant(family, ms) {
+            for level in effort_fallback(desired) {
+                if ms.contains("$family-$level") { return ("$family-$level", level.clone()) }
+            }
+        }
+    }
+    ("$family-$desired", desired.clone())
+}
+
+priv fn set_effort(mut request: AgRequest, effort: str) {
+    let config = obj_merge(request.get("output_config"), .None)
+    obj_set(mut config, "effort", jtext(effort))
+    request.set("output_config", config)
+}
+
+/// `applyAgEffortAndBudget(request, availableModels)`.
+pub fn apply_ag_effort_and_budget(mut request: AgRequest, models: Option<Vec<str>>) fails { AntigravityError } {
+    let gemini = parse_gemini_model(request.model())
+    let thinking_type = text_of(prop_opt(request.get("thinking"), "type"))
+    let effort_now = text_of(prop_opt(request.get("output_config"), "effort"))
+    if thinking_type == .Some("enabled") {
+        let family: Option<str> = .None
+        if gemini is .Some(g) {
+            let variant = if models is .Some(ms) { has_family_variant(g.family, ms) } else { true }
+            if g.suffix.is_some() || variant { family = .Some(g.family.clone()) }
+        }
+        let .Some(fam) = family else {
+            fail ag_error("Thinking-budget adaptation requires a Gemini low/medium/high/xhigh model slug from /v1/models")
+        }
+        let budget = blood_meridian.openai.number_opt(prop_opt(request.get("thinking"), "budget_tokens")) ?? 0.0
+        let desired = if budget <= 2048.0 { "low" } else if budget <= 8192.0 { "medium" } else { "high" }
+        if effort_now is .Some(e) {
+            if e != desired { fail ag_error("Explicit effort conflicts with the adapted thinking budget") }
+        }
+        let resolved = resolve_family_effort(fam, desired, models)
+        request.set("model", jtext(resolved.0))
+        let thinking = object_of([("type", jtext("adaptive"))])
+        if prop_opt(request.get("thinking"), "display") is .Some(d) {
+            if blood_meridian.openai.truthy(.Some(d)) { obj_set(mut thinking, "display", d.to_owned()) }
+        }
+        request.set("thinking", thinking)
+        set_effort(mut request, resolved.1)
+        return
+    }
+    let .Some(first_effort) = effort_now else { return }
+    let effort = first_effort
+    if gemini.is_none() && effort == "xhigh" {
+        effort = "high"
+        set_effort(mut request, "high")
+    }
+    if gemini is .Some(g) {
+        if g.suffix is .Some(s) {
+            set_effort(mut request, s)
+            return
+        }
+        let variant = if models is .Some(ms) { has_family_variant(g.family, ms) } else { true }
+        if variant {
+            let resolved = resolve_family_effort(g.family, effort, models)
+            request.set("model", jtext(resolved.0))
+            set_effort(mut request, resolved.1)
+            return
+        }
+    }
+    let model = request.model()
+    if gemini.is_none() {
+        if models is .Some(ms) {
+            if ms.contains("$model-$effort") {
+                request.set("model", jtext("$model-$effort"))
+                set_effort(mut request, effort)
+                return
+            }
+        }
+    }
+    if !model.ends_with("-$effort") {
+        fail ag_error("This agy model does not support the requested effort override; select the matching low/medium/high/xhigh model slug from /v1/models")
+    }
+}
+
+/// `parseAgRequestWithMeta(value, adaptThinkingBudgets, availableModels)`.
+pub fn parse_ag_request_with_meta(value: std.json.Value, adapt_thinking_budgets: bool, models: Option<Vec<str>>) -> ParsedAgRequest fails { AntigravityError } {
+    let result = validate_ag_base(value, adapt_thinking_budgets)?
+    apply_ag_effort_and_budget(mut result.request, models)?
+    result
+}
+
+/// `parseAgRequest(value, adaptThinkingBudgets, availableModels)`.
+pub fn parse_ag_request(value: std.json.Value, adapt_thinking_budgets: bool, models: Option<Vec<str>>) -> AgRequest fails { AntigravityError } {
+    parse_ag_request_with_meta(value, adapt_thinking_budgets, models)?.request
+}
+
+/// The first half of `resolveAgRequest`: the validated request, and whether
+/// the effort mapping needs the account's model list (`discoverModels`).
+pub struct AgResolvePlan {
+    pub parsed: ParsedAgRequest
+    pub needs_discovery: bool
+    pub budget_adapted: bool
+    input_model: str
+    input_effort: Option<str>
+}
+
+/// `resolveAgRequest` up to the `discoverModels()` call: the I/O half runs
+/// discovery only when `needs_discovery`, then calls `finish_ag_resolve`.
+pub fn plan_ag_resolve(value: std.json.Value, adapt_thinking_budgets: bool) -> AgResolvePlan fails { AntigravityError } {
+    let parsed = validate_ag_base(value, adapt_thinking_budgets)?
+    let input_model = parsed.request.model()
+    let raw_config = prop(value, "output_config")
+    let input_effort: Option<str> = if is_record(raw_config) { text_of(prop_opt(raw_config, "effort")) } else { .None }
+    let budget_adapted = text_of(prop_opt(parsed.request.get("thinking"), "type")) == .Some("enabled")
+    let has_effort = prop_opt(parsed.request.get("output_config"), "effort").is_some()
+    let gemini = parse_gemini_model(input_model)
+    let gemini_needs = if gemini is .Some(g) { budget_adapted || (g.suffix.is_none() && has_effort) } else { false }
+    let suffixed = input_model.ends_with("-low") || input_model.ends_with("-medium") || input_model.ends_with("-high") || input_model.ends_with("-xhigh")
+    let needs = gemini_needs || (has_effort && !suffixed)
+    AgResolvePlan { parsed, needs_discovery: needs, budget_adapted, input_model, input_effort }
+}
+
+/// What `resolveAgRequest` returns.
+pub struct ResolvedAgRequest {
+    pub request: AgRequest
+    pub dropped_tools: Vec<str>
+    pub budget_adapted: bool
+    pub effort_adapted: bool
+}
+
+/// `resolveAgRequest` after discovery: `models` is the discovered list when
+/// the plan needed it, `.None` otherwise.
+pub fn finish_ag_resolve(move plan: AgResolvePlan, models: Option<Vec<str>>) -> ResolvedAgRequest fails { AntigravityError } {
+    let request = plan.parsed.request
+    apply_ag_effort_and_budget(mut request, if plan.needs_discovery { models } else { .None })?
+    let effort = text_of(prop_opt(request.get("output_config"), "effort"))
+    let adapted = request.model() != plan.input_model || effort != plan.input_effort
+    ResolvedAgRequest { request, dropped_tools: plan.parsed.dropped_tools, budget_adapted: plan.budget_adapted, effort_adapted: adapted }
+}

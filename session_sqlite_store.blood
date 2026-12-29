@@ -1,0 +1,1008 @@
+namespace blood_meridian.session
+
+// The SQLite session-store operations (bookkeeping/store*Sql.ts and
+// storeMutationSupport.ts), statement for statement. Each read runs in one
+// `BEGIN` snapshot and each mutation in one admitted `BEGIN IMMEDIATE`
+// transaction that a `false` result rolls back.
+
+// --- Shared support (storeMutationSupport.ts) ---
+
+/// `rollbackProtected(reader, key)`.
+pub fn bk_rollback_protected(mut db: bsqlite.Database, key: str) -> bool needs { std.sys.Fs } fails { BkFailure } {
+    bk_get(mut db, "SELECT route_key FROM priority_rollbacks WHERE mapping_key=? LIMIT 1", [bk_text(key)])?.is_some()
+}
+
+/// `canonicalMapping(reader, key, entry)`: the entry with its locators
+/// taken from the canonical projection columns.
+pub fn bk_canonical_mapping(mut db: bsqlite.Database, key: str, entry: JsMap<Json>) -> JsMap<Json> needs { std.sys.Fs } fails { BkFailure } {
+    let row = bk_get(mut db, "SELECT current_locator_json,previous_locator_json FROM mappings WHERE key=?", [bk_text(key)])?
+    let out = entry.clone()
+    for pair in [("currentTranscript", "current_locator_json"), ("previousTranscript", "previous_locator_json")] {
+        let text: Option<str> = if row is .Some(r) { r.text(pair.1) } else { .None }
+        let .Some(t) = text else {
+            let _ = out.delete(pair.0)
+            continue
+        }
+        let parsed = parse_json(t) catch {
+            JsonBad { .. } => fail bk_fail(.Corrupt, "invalid locator JSON")
+        }
+        let .Some(l) = TranscriptLocator.from_json(parsed) else {
+            fail bk_fail(.Corrupt, "invalid locator JSON")
+        }
+        out.set(pair.0, bk_persisted_locator(l)?.to_json())
+    }
+    out
+}
+
+/// `refreshMappingRoutes(tx, key, generation)`.
+pub fn bk_refresh_mapping_routes(mut db: bsqlite.Database, key: str, generation: str) needs { SessionEnv, std.sys.Fs } fails { BkFailure } {
+    for row in bk_all(mut db, "SELECT route_key FROM priority_assignments WHERE mapping_key=?", [bk_text(key)])? {
+        let route = row.text("route_key") ?? ""
+        let _ = bk_run(mut db, "UPDATE priority_assignments SET mapping_generation=?,generation_id=?,updated_at=? WHERE route_key=?", [bk_text(generation), bk_text(SessionEnv.uuid()), bk_now(), bk_text(route)])?
+        bk_advance_store_slot(mut db, "priority:$route")?
+    }
+}
+
+/// `Date.now()` as a SQL integer.
+priv fn bk_now() -> bsqlite.OwnedVal needs { SessionEnv } {
+    bk_int(SessionEnv.now_ms().to_i64())
+}
+
+priv fn bk_now_num() -> f64 needs { SessionEnv } {
+    SessionEnv.now_ms().to_i64().to_f64()
+}
+
+/// `pruneMappings(tx, limit, protectedKey, retainProtected)`.
+pub fn bk_prune_mappings(mut db: bsqlite.Database, limit: u64, protected_key: Option<str>, retain_protected: bool) -> bool needs { std.sys.Fs } fails { BkFailure } {
+    let protected: Set<str> = Set.new()
+    for row in bk_all(mut db, "SELECT mapping_key FROM priority_assignments\n    UNION SELECT mapping_key FROM priority_rollbacks", [])? {
+        let _ = protected.insert(row.text("mapping_key") ?? "")
+    }
+    if protected_key is .Some(k) {
+        let _ = protected.insert(k.clone())
+    }
+    let keys: Vec<str> = []
+    for row in bk_all(mut db, "SELECT key FROM mappings ORDER BY last_used_at,$BK_MAPPING_ORDER", [])? {
+        keys.push(row.text("key") ?? "")
+    }
+    let protected_count: u64 = 0
+    let removable: Vec<str> = []
+    for k in keys {
+        if protected.contains(k) {
+            protected_count += 1
+        } else {
+            removable.push(k.clone())
+        }
+    }
+    let retained = if retain_protected { std.num.max(limit, protected_count) } else { limit }
+    let remove_count = if keys.len() > retained { keys.len() - retained } else { 0 }
+    if removable.len() < remove_count {
+        return false
+    }
+    for i in 0..remove_count {
+        let _ = bk_run(mut db, "DELETE FROM mappings WHERE key=?", [bk_text(removable[i])])?
+        bk_advance_store_slot(mut db, removable[i])?
+    }
+    true
+}
+
+// --- Reads (storeMappingsSql.ts, storePrioritySql.ts, storeMaintenanceSql.ts) ---
+
+/// `readSharedSession(reader, key)`.
+pub fn bk_read_shared_session(mut db: bsqlite.Database, key: str) -> SessionLookup needs { std.sys.Fs } fails { BkFailure } {
+    let generation = bk_read_mapping_generation(mut db, key)?
+    let .Some(session) = bk_read_mapping(mut db, key)? else {
+        return .Missing { existing: .None, generation: .Some(generation) }
+    }
+    let denied = bk_get(mut db, "SELECT legacy_denial FROM mappings WHERE key=?", [bk_text(key)])?
+    if denied is .Some(d) && d.int("legacy_denial") == .Some(1) {
+        return .Missing { existing: .Some(session), generation: .Some(generation) }
+    }
+    .Found { session, generation }
+}
+
+/// `readSharedSessionByClaudeId(reader, id)`.
+pub fn bk_read_shared_session_by_claude_id(mut db: bsqlite.Database, id: str) -> SessionLookup needs { std.sys.Fs } fails { BkFailure } {
+    let winner = bk_get(mut db, bk_lookup_claude_sql(), [bk_text(id)])?
+    let key = if winner is .Some(w) { w.text("key") ?? "" } else { "" }
+    // The legacy facade's truthy key guard, including the empty-key corner.
+    if key.is_empty() {
+        return .Missing { existing: .None, generation: .None }
+    }
+    bk_read_shared_session(mut db, key)?
+}
+
+priv fn bk_opt_u64(r: BkRow, col: str) -> Option<u64> {
+    if r.int(col) is .Some(n) {
+        return .Some(n.to_u64())
+    }
+    .None
+}
+
+/// `readPriorityAssignment(reader, route)`.
+pub fn bk_read_priority_assignment(mut db: bsqlite.Database, route: str) -> PriorityLookup needs { std.sys.Fs } fails { BkFailure } {
+    let row = bk_get(mut db, "SELECT * FROM priority_assignments WHERE route_key=?", [bk_text(route)])?
+    let pending = bk_get(mut db, "SELECT * FROM priority_attempts WHERE route_key=?", [bk_text(route)])?
+    let attempt: Option<PriorityAttempt> = if pending is .Some(p) {
+        .Some(PriorityAttempt {
+            blocked: p.int("blocked") == .Some(1)
+            blocked_turn_digest: p.text("blocked_turn_digest")
+            blocked_turn_issued_at: bk_opt_u64(p, "blocked_turn_issued_at")
+            pending_turn_digest: p.text("pending_turn_digest")
+            pending_turn_issued_at: bk_opt_u64(p, "pending_turn_issued_at")
+            owner_token: p.text("owner_token")
+            generation_id: p.text("generation_id") ?? ""
+            updated_at: (p.int("updated_at") ?? 0).to_u64()
+        })
+    } else {
+        .None
+    }
+    let .Some(r) = row else {
+        return PriorityLookup { assignment: .None, generation: bk_absence_generation(mut db, priority_generation_key(route))?, attempt }
+    }
+    let assignment = PriorityAssignment {
+        profile_id: r.text("profile_id") ?? ""
+        last_human_turn_digest: r.text("last_human_turn_digest") ?? ""
+        last_human_turn_issued_at: (r.int("last_human_turn_issued_at") ?? 0).to_u64()
+        mapping_key: r.text("mapping_key") ?? ""
+        mapping_generation: r.text("mapping_generation") ?? ""
+        generation_id: r.text("generation_id") ?? ""
+        updated_at: (r.int("updated_at") ?? 0).to_u64()
+    }
+    let generation = priority_assignment_generation_of(assignment, route)
+    PriorityLookup { assignment: .Some(assignment), generation, attempt }
+}
+
+priv fn bk_recovery_info(row: BkRow) -> SessionRecoveryInfo {
+    SessionRecoveryInfo {
+        key: row.text("key") ?? ""
+        claude_session_id: row.text("claude_session_id") ?? ""
+        previous_claude_session_id: row.text("previous_claude_session_id")
+        created_at: (row.int("created_at") ?? 0).to_f64()
+        last_used_at: (row.int("last_used_at") ?? 0).to_f64()
+        message_count: (row.int("message_count") ?? 0).to_f64()
+    }
+}
+
+priv const BK_RECOVERY_COLUMNS: str = "key,claude_session_id,previous_claude_session_id,created_at,last_used_at,message_count"
+
+pub fn BkConn.lookup_shared_session(mut c: BkConn, key: str) -> SessionLookup needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    c.read { db => bk_read_shared_session(mut db, key)? }?
+}
+
+pub fn BkConn.lookup_shared_session_by_claude_id(mut c: BkConn, id: str) -> SessionLookup needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    c.read { db => bk_read_shared_session_by_claude_id(mut db, id)? }?
+}
+
+pub fn BkConn.lookup_priority_assignment(mut c: BkConn, route: str) -> PriorityLookup needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    c.read { db => bk_read_priority_assignment(mut db, route)? }?
+}
+
+/// `readSessionStoreSnapshot()`, with the priority metadata of a v3 store
+/// document so a caller sees one document shape whichever backend runs.
+pub fn BkConn.snapshot(mut c: BkConn) -> StoreDocument needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    c.read { db => bk_read_snapshot(mut db)? }?
+}
+
+priv fn bk_read_snapshot(mut db: bsqlite.Database) -> StoreDocument needs { std.sys.Fs } fails { BkFailure } {
+    let doc = StoreDocument.empty()
+    for row in bk_all(mut db, "SELECT key FROM mappings ORDER BY $BK_MAPPING_ORDER", [])? {
+        let key = row.text("key") ?? ""
+        if bk_read_mapping(mut db, key)? is .Some(e) {
+            doc.sessions.set(key, e)
+        }
+    }
+    let meta = bk_get(mut db, "SELECT store_meta_version FROM schema_meta", [])?
+    if meta is .Some(m) && m.int("store_meta_version") == .Some(3) {
+        doc.meta.upgrade_to_priority()
+    }
+    for row in bk_all(mut db, "SELECT slot,counter FROM fence_slots WHERE namespace='store' ORDER BY slot", [])? {
+        doc.meta.slots.set(row.text("slot") ?? "", (row.int("counter") ?? 0).to_u64())
+    }
+    for row in bk_all(mut db, "SELECT route_key FROM priority_assignments ORDER BY insertion_order", [])? {
+        let route = row.text("route_key") ?? ""
+        let l = bk_read_priority_assignment(mut db, route)?
+        if l.assignment is .Some(a) {
+            doc.meta.priority_assignments.set(route, a)
+        }
+    }
+    for row in bk_all(mut db, "SELECT route_key FROM priority_attempts ORDER BY route_key", [])? {
+        let route = row.text("route_key") ?? ""
+        let l = bk_read_priority_assignment(mut db, route)?
+        if l.attempt is .Some(a) {
+            doc.meta.priority_attempts.set(route, a)
+        }
+    }
+    for row in bk_all(mut db, "SELECT route_key,mapping_key,mapping_generation FROM priority_rollbacks ORDER BY route_key", [])? {
+        doc.meta.priority_rollback_mappings.set(row.text("route_key") ?? "", RollbackMapping { mapping_key: row.text("mapping_key") ?? "", mapping_generation: row.text("mapping_generation") ?? "" })
+    }
+    doc
+}
+
+/// `readGenerationSnapshot(reader, adapter, profiles)`.
+pub fn BkConn.generation_snapshot(mut c: BkConn, adapter: str, profiles: Vec<str>) -> JsMap<str> needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    c.read { db => bk_read_generation_snapshot(mut db, adapter, profiles)? }?
+}
+
+priv fn bk_read_generation_snapshot(mut db: bsqlite.Database, adapter: str, profiles: Vec<str>) -> JsMap<str> needs { std.sys.Fs } fails { BkFailure } {
+    let keys: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let suffix = ":$adapter"
+    for row in bk_all(mut db, "SELECT key FROM mappings ORDER BY $BK_MAPPING_ORDER", [])? {
+        let k = row.text("key") ?? ""
+        if (k == adapter || k.ends_with(suffix)) && seen.insert(k.clone()) {
+            keys.push(k)
+        }
+    }
+    if seen.insert(adapter.clone()) {
+        keys.push(adapter.clone())
+    }
+    for p in profiles {
+        let k = "$p:$adapter"
+        if !p.is_empty() && p != "default" && seen.insert(k.clone()) {
+            keys.push(k)
+        }
+    }
+    let out: JsMap<str> = JsMap.new()
+    for k in keys {
+        out.set(k, bk_read_mapping_generation(mut db, k)?)
+    }
+    out
+}
+
+pub fn BkConn.transcript_pins(mut c: BkConn) -> Vec<TranscriptLocator> needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    c.read { db => bk_read_transcript_pins(mut db)? }?
+}
+
+/// `lookupSessionRecovery(key)`.
+pub fn BkConn.lookup_session_recovery(mut c: BkConn, key: str) -> Option<SessionRecoveryInfo> needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    c.read { db =>
+        let row = bk_get(mut db, "SELECT $BK_RECOVERY_COLUMNS FROM mappings WHERE key=?", [bk_text(key)])?
+        if row is .Some(r) { .Some(bk_recovery_info(r)) } else { .None }
+    }?
+}
+
+/// `listStoredSessions()`.
+pub fn BkConn.list_stored_sessions(mut c: BkConn) -> Vec<SessionRecoveryInfo> needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    c.read { db =>
+        let out: Vec<SessionRecoveryInfo> = []
+        for row in bk_all(mut db, "SELECT $BK_RECOVERY_COLUMNS FROM mappings ORDER BY $BK_MAPPING_ORDER", [])? {
+            out.push(bk_recovery_info(row))
+        }
+        out
+    }?
+}
+
+// --- storeSharedSession (storeWriteSql.ts) ---
+
+priv fn bk_entry_field(e: Option<JsMap<Json>>, k: str) -> Option<Json> {
+    if e is .Some(m) && m.get_view(k) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+priv fn bk_put(mut o: JsMap<Json>, k: str, move v: Option<Json>) {
+    if move v is .Some(x) {
+        o.set(k, x)
+    }
+}
+
+priv fn bk_patch_str(p: Patch<str>, keep: Option<Json>) -> Option<Json> {
+    match p {
+        .Keep => keep
+        .Clear => .None
+        .Set(v) => .Some(Json.Str(v.clone()))
+    }
+}
+
+priv fn bk_or(move a: Option<Json>, move b: Option<Json>) -> Option<Json> {
+    if a.is_some() { a } else { b }
+}
+
+priv fn bk_locator_json(l: Option<TranscriptLocator>) -> Option<Json> {
+    if l is .Some(x) {
+        return .Some(x.to_json())
+    }
+    .None
+}
+
+/// `storeSharedSession(directory, ...args)`.
+pub fn BkConn.store_shared_session(mut c: BkConn, a: StoreSessionArgs) -> Option<str> needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let expected_text: Option<str> = if a.expected_generation is .Set(g) { .Some(g.clone()) } else { .None }
+    let passthrough: Option<str> = if a.passthrough_tool_call_assistant_uuid is .Set(u) { .Some(u.clone()) } else { .None }
+    let texts: Vec<str> = [a.key.clone(), a.claude_session_id.clone(), (a.lineage_hash.clone() ?? ""), passthrough ?? "", expected_text ?? ""]
+    bk_check_texts(texts)?
+    let current = bk_prepare_locator(a.current_transcript, .Some(a.claude_session_id.clone()), "currentTranscript")?
+    let source = bk_prepare_locator(a.source_transcript, .None, "sourceTranscript")?
+    let limit = c.config.limits.max_sessions
+    let out: Option<str> = .None
+    let _ = c.write { db => bk_tx_store_shared_session(mut db, a, current, source, limit, mut out)? }?
+    out
+}
+
+priv fn bk_tx_store_shared_session(mut db: bsqlite.Database, a: StoreSessionArgs, current: Option<TranscriptLocator>, source: Option<TranscriptLocator>, limit: u64, mut out: Option<str>) -> bool needs { SessionEnv, std.sys.Fs } fails { BkFailure } {
+    let key = a.key.clone()
+    if bk_rollback_protected(mut db, key)? {
+        return false
+    }
+    let actual = bk_read_mapping_generation(mut db, key)?
+    let expected: Option<str> = match a.expected_generation {
+        .Keep => .None
+        .Clear => .Some("a:${key_digest(key)}:0")
+        .Set(g) => .Some(g.clone())
+    }
+    if expected is .Some(e) && actual != e {
+        return false
+    }
+    let raw = bk_read_mapping(mut db, key)?
+    let existing: Option<JsMap<Json>> = if raw is .Some(r) { .Some(bk_canonical_mapping(mut db, key, r)?) } else { .None }
+    let existing_id: Option<str> = if existing is .Some(e) { obj_str(e, "claudeSessionId") } else { .None }
+    let changed = existing_id is .Some(id) && id != a.claude_session_id
+    if source is .Some(src) && (!changed || !(existing_id is .Some(eid) && eid == src.session_id)) {
+        fail bk_fail(.Input, "sourceTranscript.sessionId must match the replaced claudeSessionId")
+    }
+    let resolved_current: Option<Json> = if changed { bk_locator_json(current) } else { bk_or(bk_entry_field(existing, "currentTranscript"), bk_locator_json(current)) }
+    let previous: Option<Json> = if changed { bk_or(bk_entry_field(existing, "currentTranscript"), bk_locator_json(source)) } else { bk_entry_field(existing, "previousTranscript") }
+    let previous_id: Option<Json> = if changed { bk_entry_field(existing, "claudeSessionId") } else { bk_entry_field(existing, "previousClaudeSessionId") }
+    let stored: JsMap<Json> = JsMap.new()
+    stored.set("claudeSessionId", .Str(a.claude_session_id.clone()))
+    let revision = if existing is .Some(e) { obj_num(e, "revision") ?? 0.0 } else { 0.0 }
+    stored.set("revision", .Num(revision + 1.0))
+    stored.set("generationId", .Str(SessionEnv.uuid()))
+    let created = bk_entry_field(existing, "createdAt")
+    stored.set("createdAt", if created is .Some(cj) && cj.truthy() { cj.clone() } else { Json.Num(bk_now_num()) })
+    stored.set("lastUsedAt", .Num(bk_now_num()))
+    stored.set("messageCount", if a.message_count is .Some(n) { Json.Num(n) } else { bk_entry_field(existing, "messageCount") ?? Json.Num(0.0) })
+    bk_put(mut stored, "lineageHash", if a.lineage_hash is .Some(h) { .Some(Json.Str(h.clone())) } else { bk_entry_field(existing, "lineageHash") })
+    bk_put(mut stored, "clientLineageHash", bk_patch_str(a.client_lineage_hash, bk_entry_field(existing, "clientLineageHash")))
+    bk_put(mut stored, "resumeContextHash", bk_patch_str(a.resume_context_hash, if changed { .None } else { bk_entry_field(existing, "resumeContextHash") }))
+    bk_put(mut stored, "messageHashes", if a.message_hashes is .Some(h) { .Some(json_strs(h)) } else { bk_entry_field(existing, "messageHashes") })
+    bk_put(mut stored, "messageBlockHashes", if a.message_block_hashes is .Some(h) { .Some(json_str_rows(h)) } else { bk_entry_field(existing, "messageBlockHashes") })
+    bk_put(mut stored, "sdkMessageUuids", if a.sdk_message_uuids is .Some(u) { .Some(json_opt_strs(u)) } else { bk_entry_field(existing, "sdkMessageUuids") })
+    bk_put(mut stored, "contextUsage", if a.context_usage is .Some(u) { .Some(u.clone()) } else { bk_entry_field(existing, "contextUsage") })
+    bk_put(mut stored, "passthroughToolCallAssistantUuid", bk_patch_str(a.passthrough_tool_call_assistant_uuid, bk_entry_field(existing, "passthroughToolCallAssistantUuid")))
+    let ids: Option<Json> = match a.passthrough_tool_call_ids {
+        .Keep => bk_entry_field(existing, "passthroughToolCallIds")
+        .Clear => .None
+        .Set(v) => .Some(json_strs(v))
+    }
+    bk_put(mut stored, "passthroughToolCallIds", ids)
+    bk_put(mut stored, "currentTranscript", resolved_current)
+    bk_put(mut stored, "previousTranscript", previous)
+    if previous_id is .Some(Json.Str(p)) && !p.is_empty() {
+        stored.set("previousClaudeSessionId", .Str(p.clone()))
+    }
+    bk_write_mapping_row(mut db, key, stored, true)?
+    if !bk_prune_mappings(mut db, limit, .Some(key.clone()), false)? {
+        return false
+    }
+    let generation = bk_read_mapping_generation(mut db, key)?
+    bk_refresh_mapping_routes(mut db, key, generation)?
+    out = .Some(generation)
+    true
+}
+
+// --- Priority attempts (storeAttemptsSql.ts) ---
+
+/// `writeAttempt(tx, route, attempt)`.
+pub fn bk_write_attempt(mut db: bsqlite.Database, route: str, a: PriorityAttempt) needs { std.sys.Fs } fails { BkFailure } {
+    let _ = bk_run(mut db, "INSERT INTO priority_attempts VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(route_key) DO UPDATE SET\n    blocked=excluded.blocked,blocked_turn_digest=excluded.blocked_turn_digest,\n    blocked_turn_issued_at=excluded.blocked_turn_issued_at,pending_turn_digest=excluded.pending_turn_digest,\n    pending_turn_issued_at=excluded.pending_turn_issued_at,owner_token=excluded.owner_token,\n    generation_id=excluded.generation_id,updated_at=excluded.updated_at", [
+        bk_text(route),
+        bk_int(if a.blocked { 1 } else { 0 }),
+        bk_opt_text(a.blocked_turn_digest),
+        bk_opt_int(a.blocked_turn_issued_at),
+        bk_opt_text(a.pending_turn_digest),
+        bk_opt_int(a.pending_turn_issued_at),
+        bk_opt_text(a.owner_token),
+        bk_text(a.generation_id),
+        bk_int(a.updated_at.to_i64()),
+    ])?
+}
+
+priv fn bk_bounded_route(route: str) -> bool {
+    !route.is_empty() && utf16_len(route) <= 512
+}
+
+/// `claimPriorityAttempt(directory, options)`: the owner token, or `.None`.
+pub fn BkConn.claim_priority_attempt(mut c: BkConn, route: str, expected: str, turn: Option<PriorityAttemptTurn>) -> Option<str> needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let texts: Vec<str> = [route.clone(), expected.clone()]
+    if turn is .Some(t) {
+        texts.push(t.turn_id.clone())
+    }
+    bk_check_texts(texts)?
+    if !bk_bounded_route(route) {
+        fail bk_fail(.Input, "priority attempt requires a bounded route key")
+    }
+    if turn is .Some(t) && (!is_turn_digest(t.turn_id) || t.issued_at > 9007199254740991) {
+        fail bk_fail(.Input, "priority attempt requires a valid trusted turn")
+    }
+    let owner_token = SessionEnv.uuid()
+    let max_attempts = c.config.limits.max_priority_attempts
+    let claimed = c.write { db => bk_tx_claim_attempt(mut db, route, expected, turn, owner_token, max_attempts)? }?
+    if claimed { .Some(owner_token) } else { .None }
+}
+
+priv fn bk_tx_claim_attempt(mut db: bsqlite.Database, route: str, expected: str, turn: Option<PriorityAttemptTurn>, owner_token: str, max_attempts: u64) -> bool needs { SessionEnv, std.sys.Fs } fails { BkFailure } {
+    let lookup = bk_read_priority_assignment(mut db, route)?
+    if lookup.generation != expected {
+        return false
+    }
+    if lookup.attempt is .Some(previous) {
+        let human: i64 = if lookup.assignment is .Some(a) { a.last_human_turn_issued_at.to_i64() } else { -1 }
+        let blocked_at: i64 = if previous.blocked_turn_issued_at is .Some(b) { b.to_i64() } else { -1 }
+        let pending_at: i64 = if previous.pending_turn_issued_at is .Some(p) { p.to_i64() } else { -1 }
+        let floor = std.num.max(human, std.num.max(blocked_at, pending_at))
+        let .Some(t) = turn else {
+            return false
+        }
+        if t.issued_at.to_i64() <= floor {
+            return false
+        }
+    } else {
+        let count = bk_get(mut db, "SELECT value FROM bookkeeping_counts WHERE kind='priority_attempts'", [])?
+        let n: i64 = if count is .Some(r) { r.int("value") ?? 0 } else { 0 }
+        if n.to_u64() >= max_attempts {
+            return false
+        }
+    }
+    let blocked = false
+    let blocked_digest: Option<str> = .None
+    let blocked_at: Option<u64> = .None
+    if lookup.attempt is .Some(prev) {
+        blocked = prev.blocked
+        blocked_digest = prev.blocked_turn_digest.clone()
+        blocked_at = prev.blocked_turn_issued_at
+        if prev.owner_token is .Some(_) {
+            blocked = true
+            if prev.pending_turn_issued_at is .Some(p) && (blocked_at.is_none() || p > (blocked_at ?? 0)) {
+                blocked_digest = prev.pending_turn_digest.clone()
+                blocked_at = .Some(p)
+            }
+        }
+    }
+    let _ = bk_run(mut db, "UPDATE schema_meta SET store_meta_version=3", [])?
+    bk_write_attempt(mut db, route, PriorityAttempt {
+        blocked
+        blocked_turn_digest: blocked_digest
+        blocked_turn_issued_at: blocked_at
+        pending_turn_digest: if turn is .Some(t) { .Some(t.turn_id.clone()) } else { .None }
+        pending_turn_issued_at: if turn is .Some(t) { .Some(t.issued_at) } else { .None }
+        owner_token: .Some(owner_token.clone())
+        generation_id: SessionEnv.uuid()
+        updated_at: SessionEnv.now_ms().to_u64()
+    })?
+    bk_advance_store_slot(mut db, "priority-attempt:$route")?
+    true
+}
+
+/// `releasePriorityAttempt` (`block` false) and `blockPriorityAttempt`.
+pub fn BkConn.settle_priority_attempt(mut c: BkConn, route: str, token: str, block: bool) -> bool needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    bk_check_texts([route.clone(), token.clone()])?
+    if !bk_bounded_route(route) || !is_uuid_v4(token) {
+        return false
+    }
+    c.write { db => bk_tx_settle_attempt(mut db, route, token, block)? }?
+}
+
+priv fn bk_tx_settle_attempt(mut db: bsqlite.Database, route: str, token: str, block: bool) -> bool needs { SessionEnv, std.sys.Fs } fails { BkFailure } {
+    let lookup = bk_read_priority_assignment(mut db, route)?
+    let .Some(attempt) = lookup.attempt else {
+        return false
+    }
+    if attempt.owner_token != .Some(token.clone()) {
+        return false
+    }
+    let a = attempt
+    if block {
+        a.blocked = true
+        if a.pending_turn_issued_at is .Some(p) && (a.blocked_turn_issued_at.is_none() || p > (a.blocked_turn_issued_at ?? 0)) {
+            a.blocked_turn_digest = a.pending_turn_digest.clone()
+            a.blocked_turn_issued_at = .Some(p)
+        }
+    }
+    if a.blocked {
+        a.pending_turn_digest = .None
+        a.pending_turn_issued_at = .None
+        a.owner_token = .None
+        a.generation_id = SessionEnv.uuid()
+        a.updated_at = SessionEnv.now_ms().to_u64()
+        bk_write_attempt(mut db, route, a)?
+    } else {
+        let _ = bk_run(mut db, "DELETE FROM priority_attempts WHERE route_key=?", [bk_text(route)])?
+    }
+    bk_advance_store_slot(mut db, "priority-attempt:$route")?
+    true
+}
+
+// --- Priority publication (storePublicationSql.ts) ---
+
+/// `writeAssignment(tx, route, row)`.
+pub fn bk_write_assignment(mut db: bsqlite.Database, route: str, a: PriorityAssignment) needs { std.sys.Fs } fails { BkFailure } {
+    let _ = bk_run(mut db, "INSERT INTO priority_assignments VALUES(?,?,?,?,?,?,?,?,\n    (SELECT coalesce(max(insertion_order),0)+1 FROM priority_assignments)) ON CONFLICT(route_key) DO UPDATE SET\n    profile_id=excluded.profile_id,last_human_turn_digest=excluded.last_human_turn_digest,\n    last_human_turn_issued_at=excluded.last_human_turn_issued_at,mapping_key=excluded.mapping_key,\n    mapping_generation=excluded.mapping_generation,generation_id=excluded.generation_id,updated_at=excluded.updated_at", [
+        bk_text(route),
+        bk_text(a.profile_id),
+        bk_text(a.last_human_turn_digest),
+        bk_int(a.last_human_turn_issued_at.to_i64()),
+        bk_text(a.mapping_key),
+        bk_text(a.mapping_generation),
+        bk_text(a.generation_id),
+        bk_int(a.updated_at.to_i64()),
+    ])?
+}
+
+/// `storePublicationSql.ts validate(options)`.
+priv fn bk_validate_publication(a: PriorityStoreArgs) fails { BkFailure } {
+    if a.key.is_empty() || utf16_len(a.key) > 1024 {
+        fail bk_fail(.Input, "priority publication requires a bounded mapping key")
+    }
+    if !bk_bounded_route(a.priority.route_key) {
+        fail bk_fail(.Input, "priority publication requires a bounded route key")
+    }
+    if a.priority.profile_id.is_empty() || utf16_len(a.priority.profile_id) > 128 {
+        fail bk_fail(.Input, "priority publication requires a bounded profile ID")
+    }
+    if !is_turn_digest(a.priority.last_human_turn_digest) {
+        fail bk_fail(.Input, "priority publication requires a valid human-turn digest")
+    }
+    if a.priority.last_human_turn_issued_at > 9007199254740991 {
+        fail bk_fail(.Input, "priority publication requires a valid human-turn issue time")
+    }
+    if a.attempt_owner_token is .Some(t) && !is_uuid_v4(t) {
+        fail bk_fail(.Input, "priority publication requires a valid attempt owner token")
+    }
+    if a.rollback_mapping_key is .Some(k) && (k.is_empty() || utf16_len(k) > 1024) {
+        fail bk_fail(.Input, "priority publication requires a bounded rollback mapping key")
+    }
+}
+
+/// `pruneRoutes(tx, route)`.
+priv fn bk_prune_routes(mut db: bsqlite.Database, route: str, limits: StoreLimits) -> bool needs { std.sys.Fs } fails { BkFailure } {
+    let candidates = bk_all(mut db, "SELECT route_key FROM priority_assignments WHERE route_key<>?\n    AND route_key NOT IN (SELECT route_key FROM priority_rollbacks)\n    ORDER BY updated_at,CASE WHEN CAST(CAST(route_key AS INTEGER) AS TEXT)=route_key\n      AND CAST(route_key AS INTEGER) BETWEEN 0 AND 4294967294 THEN CAST(route_key AS INTEGER) ELSE 4294967295 END,insertion_order", [bk_text(route)])?
+    let index: u64 = 0
+    loop {
+        let count = bk_get(mut db, "SELECT value FROM bookkeeping_counts WHERE kind='priority_assignments'", [])?
+        let assignments: i64 = if count is .Some(r) { r.int("value") ?? 0 } else { 0 }
+        let distinct = bk_get(mut db, "SELECT count(DISTINCT mapping_key) AS n FROM priority_assignments", [])?
+        let mappings: i64 = if distinct is .Some(r) { r.int("n") ?? 0 } else { 0 }
+        if assignments.to_u64() <= limits.max_priority_assignments && mappings.to_u64() <= limits.max_sessions {
+            break
+        }
+        if index >= candidates.len() {
+            return false
+        }
+        let victim = candidates[index].text("route_key") ?? ""
+        index += 1
+        let _ = bk_run(mut db, "DELETE FROM priority_assignments WHERE route_key=?", [bk_text(victim)])?
+        bk_advance_store_slot(mut db, "priority:$victim")?
+    }
+    true
+}
+
+/// `storeSharedSessionAndPriorityAssignment(directory, options)`.
+pub fn BkConn.store_shared_session_and_priority_assignment(mut c: BkConn, a: PriorityStoreArgs) -> Option<PriorityStoreResult> needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    bk_check_texts([a.key.clone(), a.claude_session_id.clone(), a.lineage_hash.clone(), a.expected_mapping_generation.clone(), (a.rollback_mapping_key.clone() ?? ""), (a.attempt_owner_token.clone() ?? ""), a.priority.route_key.clone(), a.priority.profile_id.clone(), a.priority.last_human_turn_digest.clone(), a.priority.expected_assignment_generation.clone()])?
+    bk_validate_publication(a)?
+    let current = bk_prepare_locator(a.current_transcript, .Some(a.claude_session_id.clone()), "currentTranscript")?
+    let source = bk_prepare_locator(a.source_transcript, .None, "sourceTranscript")?
+    let limits = c.config.limits
+    let out: Option<PriorityStoreResult> = .None
+    let _ = c.write { db => bk_tx_publish(mut db, a, current, source, limits, mut out)? }?
+    out
+}
+
+priv fn bk_tx_publish(mut db: bsqlite.Database, a: PriorityStoreArgs, current: Option<TranscriptLocator>, source: Option<TranscriptLocator>, limits: StoreLimits, mut out: Option<PriorityStoreResult>) -> bool needs { SessionEnv, std.sys.Fs } fails { BkFailure } {
+    let key = a.key.clone()
+    let route = a.priority.route_key.clone()
+    let actual = bk_read_mapping_generation(mut db, key)?
+    if actual != a.expected_mapping_generation {
+        return false
+    }
+    for m in bk_all(mut db, "SELECT * FROM priority_rollbacks WHERE mapping_key=?", [bk_text(key)])? {
+        if m.text("route_key") != .Some(route.clone()) || m.text("mapping_generation") != .Some(actual.clone()) {
+            return false
+        }
+    }
+    let lookup = bk_read_priority_assignment(mut db, route)?
+    if lookup.generation != a.priority.expected_assignment_generation {
+        return false
+    }
+    let attempt_owner: Option<str> = if lookup.attempt is .Some(t) { t.owner_token.clone() } else { .None }
+    if a.attempt_owner_token is .Some(token) {
+        if attempt_owner != .Some(token.clone()) {
+            return false
+        }
+    } else if lookup.attempt.is_some() {
+        return false
+    }
+    let existing_assignment = lookup.assignment
+    let raw = bk_read_mapping(mut db, key)?
+    let existing: Option<JsMap<Json>> = if raw is .Some(r) { .Some(bk_canonical_mapping(mut db, key, r)?) } else { .None }
+    let existing_id: Option<str> = if existing is .Some(e) { obj_str(e, "claudeSessionId") } else { .None }
+    let changed = existing_id is .Some(id) && id != a.claude_session_id
+    if source is .Some(src) && (!changed || !(existing_id is .Some(eid) && eid == src.session_id)) {
+        fail bk_fail(.Input, "sourceTranscript.sessionId must match the replaced claudeSessionId")
+    }
+    let stored: JsMap<Json> = JsMap.new()
+    stored.set("claudeSessionId", .Str(a.claude_session_id.clone()))
+    let revision = if existing is .Some(e) { obj_num(e, "revision") ?? 0.0 } else { 0.0 }
+    stored.set("revision", .Num(revision + 1.0))
+    stored.set("generationId", .Str(SessionEnv.uuid()))
+    let created = bk_entry_field(existing, "createdAt")
+    stored.set("createdAt", if created is .Some(cj) && cj.truthy() { cj.clone() } else { Json.Num(bk_now_num()) })
+    stored.set("lastUsedAt", .Num(bk_now_num()))
+    stored.set("messageCount", .Num(a.message_count))
+    stored.set("lineageHash", .Str(a.lineage_hash.clone()))
+    stored.set("messageHashes", json_strs(a.message_hashes))
+    bk_put(mut stored, "clientLineageHash", if a.client_lineage_hash is .Some(h) { .Some(Json.Str(h.clone())) } else { .None })
+    bk_put(mut stored, "resumeContextHash", if a.resume_context_hash is .Some(h) { .Some(Json.Str(h.clone())) } else { .None })
+    stored.set("messageBlockHashes", json_str_rows(a.message_block_hashes))
+    bk_put(mut stored, "sdkMessageUuids", if a.sdk_message_uuids is .Some(u) { .Some(json_opt_strs(u)) } else { .None })
+    bk_put(mut stored, "passthroughToolCallAssistantUuid", if a.passthrough_tool_call_assistant_uuid is .Set(u) { .Some(Json.Str(u.clone())) } else { .None })
+    bk_put(mut stored, "passthroughToolCallIds", if a.passthrough_tool_call_ids is .Set(v) { .Some(json_strs(v)) } else { .None })
+    bk_put(mut stored, "contextUsage", if a.context_usage is .Some(u) { .Some(u.clone()) } else { .None })
+    bk_put(mut stored, "currentTranscript", if changed { bk_locator_json(current) } else { bk_or(bk_entry_field(existing, "currentTranscript"), bk_locator_json(current)) })
+    bk_put(mut stored, "previousTranscript", if changed { bk_or(bk_entry_field(existing, "currentTranscript"), bk_locator_json(source)) } else { bk_entry_field(existing, "previousTranscript") })
+    let previous_id: Option<Json> = if changed { bk_entry_field(existing, "claudeSessionId") } else { bk_entry_field(existing, "previousClaudeSessionId") }
+    bk_put(mut stored, "previousClaudeSessionId", previous_id)
+    bk_write_mapping_row(mut db, key, stored, true)?
+    let mapping_generation = bk_read_mapping_generation(mut db, key)?
+    let _ = bk_run(mut db, "UPDATE schema_meta SET store_meta_version=3", [])?
+    bk_write_assignment(mut db, route, PriorityAssignment {
+        profile_id: a.priority.profile_id.clone()
+        last_human_turn_digest: a.priority.last_human_turn_digest.clone()
+        last_human_turn_issued_at: a.priority.last_human_turn_issued_at
+        mapping_key: key.clone()
+        mapping_generation: mapping_generation.clone()
+        generation_id: SessionEnv.uuid()
+        updated_at: SessionEnv.now_ms().to_u64()
+    })?
+    let existing_rollback = bk_get(mut db, "SELECT * FROM priority_rollbacks WHERE route_key=?", [bk_text(route)])?
+    let rollback_key: Option<str> = if a.rollback_mapping_key is .Some(k) { .Some(k.clone()) } else if existing_assignment is .Some(x) { .Some(x.mapping_key.clone()) } else { .None }
+    if rollback_key is .Some(rk) && !rk.is_empty() && rk != key {
+        if bk_get(mut db, "SELECT key FROM mappings WHERE key=?", [bk_text(rk)])?.is_none() {
+            fail bk_fail(.Failed, "priority rollback mapping disappeared before publication")
+        }
+        let rollback_generation = bk_read_mapping_generation(mut db, rk)?
+        if existing_assignment is .Some(x) && x.mapping_key == rk && x.mapping_generation != rollback_generation {
+            return false
+        }
+        let existing_key: Option<str> = if existing_rollback is .Some(r) { r.text("mapping_key") } else { .None }
+        if existing_key != .Some(rk.clone()) {
+            let _ = bk_run(mut db, "INSERT INTO priority_rollbacks VALUES(?,?,?) ON CONFLICT(route_key) DO UPDATE SET\n          mapping_key=excluded.mapping_key,mapping_generation=excluded.mapping_generation", [bk_text(route), bk_text(rk), bk_text(rollback_generation)])?
+        }
+    } else {
+        let _ = bk_run(mut db, "DELETE FROM priority_rollbacks WHERE route_key=?", [bk_text(route)])?
+    }
+    bk_advance_store_slot(mut db, "priority:$route")?
+    if !bk_prune_routes(mut db, route, limits)? || !bk_prune_mappings(mut db, limits.max_sessions, .Some(key.clone()), true)? {
+        return false
+    }
+    let published = bk_read_priority_assignment(mut db, route)?
+    out = .Some(PriorityStoreResult {
+        mapping_generation
+        assignment_generation: published.generation
+        previous_mapping: existing
+        previous_assignment: existing_assignment
+    })
+    true
+}
+
+// --- Settlement (storeSettlementSql.ts) ---
+
+/// `finalizeSharedSessionAndPriorityAssignment(directory, options)`.
+pub fn BkConn.finalize_shared_session_and_priority_assignment(mut c: BkConn, a: PriorityFinalizeArgs) -> bool needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    bk_check_texts([a.key.clone(), a.route_key.clone(), a.expected_mapping_generation.clone(), a.expected_assignment_generation.clone(), (a.rollback_mapping_key.clone() ?? ""), (a.attempt_owner_token.clone() ?? "")])?
+    let limit = c.config.limits.max_sessions
+    c.write { db => bk_tx_finalize(mut db, a, limit)? }?
+}
+
+priv fn bk_tx_finalize(mut db: bsqlite.Database, a: PriorityFinalizeArgs, limit: u64) -> bool needs { SessionEnv, std.sys.Fs } fails { BkFailure } {
+    if bk_read_mapping_generation(mut db, a.key)? != a.expected_mapping_generation {
+        return false
+    }
+    let lookup = bk_read_priority_assignment(mut db, a.route_key)?
+    let .Some(assignment) = lookup.assignment else {
+        return false
+    }
+    if lookup.generation != a.expected_assignment_generation {
+        return false
+    }
+    let rollback = bk_get(mut db, "SELECT mapping_key FROM priority_rollbacks WHERE route_key=?", [bk_text(a.route_key)])?
+    let rollback_key: Option<str> = if rollback is .Some(r) { r.text("mapping_key") } else { .None }
+    if rollback_key != a.rollback_mapping_key {
+        return false
+    }
+    let attempt_owner: Option<str> = if lookup.attempt is .Some(t) { t.owner_token.clone() } else { .None }
+    if a.attempt_owner_token is .Some(token) {
+        if attempt_owner != .Some(token.clone()) {
+            return false
+        }
+    } else if lookup.attempt.is_some() {
+        return false
+    }
+    let _ = bk_run(mut db, "DELETE FROM priority_rollbacks WHERE route_key=?", [bk_text(a.route_key)])?
+    if a.attempt_owner_token.is_some() {
+        let _ = bk_run(mut db, "DELETE FROM priority_attempts WHERE route_key=?", [bk_text(a.route_key)])?
+        bk_advance_store_slot(mut db, "priority-attempt:${a.route_key}")?
+    }
+    bk_write_assignment(mut db, a.route_key, PriorityAssignment { generation_id: SessionEnv.uuid(), updated_at: SessionEnv.now_ms().to_u64(), ..assignment })?
+    bk_advance_store_slot(mut db, "priority:${a.route_key}")?
+    bk_prune_mappings(mut db, limit, .None, true)?
+}
+
+/// `rollbackSharedSessionAndPriorityAssignment` (`.Plain`) and
+/// `recoverPriorityPublicationRollback` (`.Recover`, or
+/// `.RecoverBlockingAttempt` for `settlePendingAttempt: "block"`).
+pub fn BkConn.rollback_shared_session_and_priority_assignment(mut c: BkConn, a: PriorityRollbackArgs, mode: RollbackMode) -> Option<PriorityRollbackResult> needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    bk_check_texts([a.key.clone(), a.route_key.clone(), a.expected_mapping_generation.clone(), a.expected_assignment_generation.clone(), (a.attempt_owner_token.clone() ?? "")])?
+    let previous = a.previous_mapping.clone()
+    let current = bk_prepare_locator(if previous is .Some(p) { bk_entry_locator_of(p, "currentTranscript") } else { .None }, .None, "currentTranscript")?
+    let prior = bk_prepare_locator(if previous is .Some(p) { bk_entry_locator_of(p, "previousTranscript") } else { .None }, .None, "currentTranscript")?
+    let out: Option<PriorityRollbackResult> = .None
+    let _ = c.write { db => bk_tx_rollback(mut db, a, mode, current, prior, mut out)? }?
+    out
+}
+
+priv fn bk_entry_locator_of(e: JsMap<Json>, field: str) -> Option<TranscriptLocator> {
+    if e.get_view(field) is .Some(j) {
+        return TranscriptLocator.from_json(j)
+    }
+    .None
+}
+
+priv fn bk_tx_rollback(mut db: bsqlite.Database, a: PriorityRollbackArgs, mode: RollbackMode, current: Option<TranscriptLocator>, prior: Option<TranscriptLocator>, mut out: Option<PriorityRollbackResult>) -> bool needs { SessionEnv, std.sys.Fs } fails { BkFailure } {
+    let meta = bk_get(mut db, "SELECT store_meta_version FROM schema_meta", [])?
+    if !(meta is .Some(m) && m.int("store_meta_version") == .Some(3)) {
+        return false
+    }
+    if bk_read_mapping_generation(mut db, a.key)? != a.expected_mapping_generation {
+        return false
+    }
+    let lookup = bk_read_priority_assignment(mut db, a.route_key)?
+    if lookup.generation != a.expected_assignment_generation {
+        return false
+    }
+    let attempt = lookup.attempt
+    let attempt_owner: Option<str> = if attempt is .Some(t) { t.owner_token.clone() } else { .None }
+    if mode != RollbackMode.Plain {
+        if a.attempt_owner_token is .Some(token) {
+            if attempt_owner is .Some(o) && o != token {
+                return false
+            }
+        } else if attempt.is_some() {
+            return false
+        }
+    } else if a.attempt_owner_token is .Some(token) {
+        if attempt_owner != .Some(token.clone()) {
+            return false
+        }
+    } else if attempt.is_some() {
+        return false
+    }
+    let expected: Option<PriorityAssignment> = if a.previous_assignment is .Some(p) && p.mapping_key != a.key { .Some(p.clone()) } else { .None }
+    let actual = bk_get(mut db, "SELECT * FROM priority_rollbacks WHERE route_key=?", [bk_text(a.route_key)])?
+    let actual_key: Option<str> = if actual is .Some(r) { r.text("mapping_key") } else { .None }
+    let actual_generation: Option<str> = if actual is .Some(r) { r.text("mapping_generation") } else { .None }
+    let expected_key: Option<str> = if expected is .Some(e) { .Some(e.mapping_key.clone()) } else { .None }
+    let expected_generation: Option<str> = if expected is .Some(e) { .Some(e.mapping_generation.clone()) } else { .None }
+    if actual_key != expected_key || actual_generation != expected_generation {
+        return false
+    }
+    let restored_mapping: Option<JsMap<Json>> = .None
+    if a.previous_mapping is .Some(previous) {
+        let m = previous.clone()
+        m.set("revision", .Num((obj_num(previous, "revision") ?? 0.0) + 1.0))
+        m.set("generationId", .Str(SessionEnv.uuid()))
+        let _ = m.delete("currentTranscript")
+        let _ = m.delete("previousTranscript")
+        if current is .Some(l) {
+            m.set("currentTranscript", bk_persisted_locator(l)?.to_json())
+        }
+        if prior is .Some(l) {
+            m.set("previousTranscript", bk_persisted_locator(l)?.to_json())
+        }
+        bk_write_mapping_row(mut db, a.key, m, true)?
+        restored_mapping = .Some(m)
+    } else {
+        let _ = bk_run(mut db, "DELETE FROM mappings WHERE key=?", [bk_text(a.key)])?
+        bk_advance_store_slot(mut db, a.key)?
+    }
+    let mapping_generation = bk_read_mapping_generation(mut db, a.key)?
+    let restored_assignment: Option<PriorityAssignment> = .None
+    if a.previous_assignment is .Some(p) {
+        let r = PriorityAssignment {
+            mapping_generation: if p.mapping_key == a.key { mapping_generation.clone() } else { p.mapping_generation.clone() }
+            generation_id: SessionEnv.uuid()
+            updated_at: SessionEnv.now_ms().to_u64()
+            ..p.clone()
+        }
+        bk_write_assignment(mut db, a.route_key, r)?
+        restored_assignment = .Some(r)
+    } else {
+        let _ = bk_run(mut db, "DELETE FROM priority_assignments WHERE route_key=?", [bk_text(a.route_key)])?
+    }
+    let _ = bk_run(mut db, "DELETE FROM priority_rollbacks WHERE route_key=?", [bk_text(a.route_key)])?
+    if mode == RollbackMode.RecoverBlockingAttempt && a.attempt_owner_token is .Some(token) && attempt is .Some(t) && t.owner_token == .Some(token.clone()) {
+        let pending_newer = t.pending_turn_issued_at is .Some(p) && (t.blocked_turn_issued_at.is_none() || p > (t.blocked_turn_issued_at ?? 0))
+        bk_write_attempt(mut db, a.route_key, PriorityAttempt {
+            blocked: true
+            blocked_turn_digest: if pending_newer { t.pending_turn_digest.clone() } else { t.blocked_turn_digest.clone() }
+            blocked_turn_issued_at: if pending_newer { t.pending_turn_issued_at } else { t.blocked_turn_issued_at }
+            pending_turn_digest: .None
+            pending_turn_issued_at: .None
+            owner_token: .None
+            generation_id: SessionEnv.uuid()
+            updated_at: SessionEnv.now_ms().to_u64()
+        })?
+        bk_advance_store_slot(mut db, "priority-attempt:${a.route_key}")?
+    }
+    bk_advance_store_slot(mut db, "priority:${a.route_key}")?
+    let restored = bk_read_priority_assignment(mut db, a.route_key)?
+    out = .Some(PriorityRollbackResult { mapping_generation, assignment_generation: restored.generation, restored_mapping, restored_assignment })
+    true
+}
+
+// --- Maintenance writes (storeMaintenanceWriteSql.ts) ---
+
+/// `attachSharedTranscriptLocator(directory, key, id, locator, generation)`.
+pub fn BkConn.attach_shared_transcript_locator(mut c: BkConn, key: str, id: str, l: TranscriptLocator, expected: Option<str>) -> Option<str> needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let .Some(prepared) = bk_prepare_locator(.Some(l.clone()), .Some(id.clone()), "currentTranscript")? else {
+        fail bk_fail(.Input, "currentTranscript is required")
+    }
+    let out: Option<str> = .None
+    let _ = c.write { db => bk_tx_attach(mut db, key, id, prepared, expected, mut out)? }?
+    out
+}
+
+priv fn bk_tx_attach(mut db: bsqlite.Database, key: str, id: str, prepared: TranscriptLocator, expected: Option<str>, mut out: Option<str>) -> bool needs { SessionEnv, std.sys.Fs } fails { BkFailure } {
+    if bk_rollback_protected(mut db, key)? {
+        return false
+    }
+    let .Some(raw) = bk_read_mapping(mut db, key)? else {
+        return false
+    }
+    if obj_str(raw, "claudeSessionId") != .Some(id.clone()) {
+        return false
+    }
+    let generation = bk_read_mapping_generation(mut db, key)?
+    if expected is .Some(e) && generation != e {
+        return false
+    }
+    let existing = bk_canonical_mapping(mut db, key, raw)?
+    if bk_entry_locator_of(existing, "currentTranscript") is .Some(cur) && cur == prepared {
+        out = .Some(generation)
+        return true
+    }
+    existing.set("currentTranscript", prepared.to_json())
+    existing.set("revision", .Num((obj_num(existing, "revision") ?? 0.0) + 1.0))
+    existing.set("generationId", .Str(SessionEnv.uuid()))
+    bk_write_mapping_row(mut db, key, existing, true)?
+    let attached = bk_read_mapping_generation(mut db, key)?
+    bk_refresh_mapping_routes(mut db, key, attached)?
+    out = .Some(attached)
+    true
+}
+
+/// `evictSharedSession(directory, key, generation)`: deleting a mapping
+/// does not revoke its route authority or pending attempt.
+pub fn BkConn.evict_shared_session(mut c: BkConn, key: str, expected: Option<str>) -> bool needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    c.write { db => bk_tx_evict(mut db, key, expected)? }?
+}
+
+priv fn bk_tx_evict(mut db: bsqlite.Database, key: str, expected: Option<str>) -> bool needs { std.sys.Fs } fails { BkFailure } {
+    if bk_get(mut db, "SELECT key FROM mappings WHERE key=?", [bk_text(key)])?.is_none() {
+        return true
+    }
+    if expected is .Some(e) && bk_read_mapping_generation(mut db, key)? != e {
+        return false
+    }
+    if bk_rollback_protected(mut db, key)? {
+        return false
+    }
+    let _ = bk_run(mut db, "DELETE FROM mappings WHERE key=?", [bk_text(key)])?
+    bk_advance_store_slot(mut db, key)?
+    true
+}
+
+/// `clearSharedSessions(directory)`.
+pub fn BkConn.clear_shared_sessions(mut c: BkConn) needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let _ = c.write { db => bk_tx_clear(mut db)? }?
+}
+
+priv fn bk_tx_clear(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { BkFailure } {
+    for row in bk_all(mut db, "SELECT key FROM mappings", [])? {
+        bk_advance_store_slot(mut db, row.text("key") ?? "")?
+    }
+    let _ = bk_run(mut db, "DELETE FROM mappings", [])?
+    for row in bk_all(mut db, "SELECT route_key FROM priority_assignments", [])? {
+        bk_advance_store_slot(mut db, "priority:${row.text("route_key") ?? ""}")?
+    }
+    let _ = bk_run(mut db, "DELETE FROM priority_assignments", [])?
+    for row in bk_all(mut db, "SELECT route_key FROM priority_attempts", [])? {
+        bk_advance_store_slot(mut db, "priority-attempt:${row.text("route_key") ?? ""}")?
+    }
+    let _ = bk_run(mut db, "DELETE FROM priority_attempts", [])?
+    true
+}
+
+// --- Profile copies (storeProfileCopiesSql.ts) ---
+
+/// Mapping metadata the profile-copy selection reads, and its protected keys.
+pub struct BkProfileSnapshot {
+    pub entries: Vec<ProfileCopy>
+    pub generations: Map<str, str>
+    pub protected: Set<str>
+}
+
+priv fn bk_profile_snapshot(mut db: bsqlite.Database) -> BkProfileSnapshot needs { std.sys.Fs } fails { BkFailure } {
+    let entries: Vec<ProfileCopy> = []
+    let generations: Map<str, str> = Map.new()
+    let rows = bk_all(mut db, "SELECT key,last_used_at,generation_token,\n    (CASE WHEN json_extract(current_locator_json,'$$.sessionId')=claude_session_id THEN 1 ELSE 0 END\n    + CASE WHEN json_extract(previous_locator_json,'$$.sessionId')=previous_claude_session_id THEN 1 ELSE 0 END) AS pin_count\n    FROM mappings ORDER BY $BK_MAPPING_ORDER", [])?
+    for row in rows {
+        let key = row.text("key") ?? ""
+        generations.insert(key.clone(), row.text("generation_token") ?? "")
+        entries.push(ProfileCopy { key, last_used_at: (row.int("last_used_at") ?? 0).to_f64(), pinned_transcripts: (row.int("pin_count") ?? 0).to_u64() })
+    }
+    let protected: Set<str> = Set.new()
+    for row in bk_all(mut db, "SELECT mapping_key FROM priority_assignments\n    UNION SELECT mapping_key FROM priority_rollbacks", [])? {
+        let _ = protected.insert(row.text("mapping_key") ?? "")
+    }
+    BkProfileSnapshot { entries, generations, protected }
+}
+
+/// `prepareProfileCopyPrune(directory, options)`: the selected keys with
+/// their generations, chosen after the read scope closed.
+pub fn BkConn.prepare_profile_copy_prune(mut c: BkConn, options: ProfileCopyPruneOptions, active: Vec<str>) -> (Map<str, str>, Vec<str>) needs { SessionEnv, std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    let observed = c.read { db => bk_profile_snapshot(mut db)? }?
+    let profiles: Set<str> = Set.new()
+    for p in options.profile_ids {
+        let _ = profiles.insert(p.clone())
+    }
+    let selected = select_profile_copies(observed.entries, observed.protected, options, SessionEnv.now_ms()) { conversation => active.contains(conversation) }
+    let generations: Map<str, str> = Map.new()
+    let conversations: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for key in selected {
+        generations.insert(key.clone(), observed.generations.lookup(key) ?? "")
+        let conversation = profile_conversation_id(key, profiles)
+        if seen.insert(conversation.clone()) {
+            conversations.push(conversation)
+        }
+    }
+    (generations, conversations)
+}
+
+/// `listSupersededProfileConversations(directory, options)`.
+pub fn BkConn.list_superseded_profile_conversations(mut c: BkConn, options: ProfileCopyPruneOptions, active: Vec<str>) -> Vec<str> needs { SessionEnv, std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    c.prepare_profile_copy_prune(options, active)?.1
+}
+
+/// `pruneSupersededProfileCopies(directory, options)`.
+pub fn BkConn.prune_superseded_profile_copies(mut c: BkConn, options: ProfileCopyPruneOptions, active: Vec<str>) -> u64 needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let prepared = c.prepare_profile_copy_prune(options, active)?
+    if prepared.0.len() == 0 {
+        return 0
+    }
+    let removed: u64 = 0
+    let _ = c.write { db => bk_tx_prune_profile_copies(mut db, prepared.0, prepared.1, options, mut removed)? }?
+    removed
+}
+
+priv fn bk_tx_prune_profile_copies(mut db: bsqlite.Database, generations: Map<str, str>, conversations: Vec<str>, options: ProfileCopyPruneOptions, mut removed: u64) -> bool needs { SessionEnv, std.sys.Fs } fails { BkFailure } {
+    let current = bk_profile_snapshot(mut db)?
+    for e in current.entries {
+        // Only a selected key whose exact generation is unchanged stays
+        // eligible; every other mapping is protected here.
+        if generations.lookup(e.key) != current.generations.lookup(e.key) {
+            let _ = current.protected.insert(e.key.clone())
+        }
+    }
+    let victims = select_profile_copies(current.entries, current.protected, options, SessionEnv.now_ms()) { conversation => !conversations.contains(conversation) }
+    for key in victims {
+        let _ = bk_run(mut db, "DELETE FROM mappings WHERE key=?", [bk_text(key)])?
+        bk_advance_store_slot(mut db, key)?
+        removed += 1
+    }
+    true
+}

@@ -1,0 +1,172 @@
+namespace blood_meridian.antigravity
+
+// Upstream's own Antigravity unit tests, ported case by case. Each title
+// names the upstream file and case. The planning tests of
+// antigravity-split-plan.test.ts and antigravity-prompt-budget.test.ts replay
+// call by call in antigravity_trace_tests.blood.
+
+priv fn unit_request(text: str) -> AgRequest {
+    let v = blood_meridian.openai.parse(text) catch { std.json.Bad { .. } => .Null }
+    parse_ag_request(v, false, .None) catch { AntigravityError { .. } => AgRequest { fields: empty_object(), messages: [] } }
+}
+
+test "antigravity-stops.test.ts > never emits a stop prefix across any chunk boundary" {
+    let text = "before🧪STOPafter"
+    let n = utf16_len(text)
+    for split in 0..(n + 1) {
+        let stops = AgTextStops.new(["🧪STOP"])
+        let out = stops.push(slice16(text, 0, split))
+        out.push(stops.push(slice16(text, split, n)))
+        out.push(stops.flush())
+        assert out == "before"
+        assert stops.matched == .Some("🧪STOP")
+    }
+}
+
+test "antigravity-stops.test.ts > selects the first stop and flushes unfinished prefixes" {
+    let stops = AgTextStops.new(["END", "STOP"])
+    assert stops.push("aSTOPbENDc") == "a"
+    assert stops.matched == .Some("STOP")
+    let incomplete = AgTextStops.new(["STOP"])
+    assert incomplete.push("textST") == "text"
+    assert incomplete.flush() == "ST"
+}
+
+test "antigravity-media.test.ts > uses selected frame timestamps including variable-rate gaps" {
+    let log = "Duration: 00:00:30\n[Parsed_showinfo_1] n:   0 pts: 0 pts_time:0 duration:1\n[Parsed_showinfo_1] n: 1 pts: 10400 pts_time:10.4 duration:1\n[Parsed_showinfo_1] n: 2 pts: 22000 pts_time:2.2e1 duration:1"
+    let three = ag_frame_times(log, 3) catch { AntigravityError { .. } => [] }
+    assert three == [0.0, 10.4, 22.0]
+    let two = ag_frame_times(log, 2) catch { AntigravityError { .. } => [] }
+    assert two == [0.0, 10.4]
+}
+
+test "antigravity-media.test.ts > rejects missing or unusable timestamps" {
+    for log in ["pts_time:10", "n: 0 pts: -1 pts_time:-1", "n: 0 pts: 0 pts_time:1e999"] {
+        let msg = ""
+        let _: Vec<f64> = ag_frame_times(log, 1) catch { e => {
+            msg = e.message
+            []
+        } }
+        assert msg.contains("source frame timestamps")
+    }
+}
+
+test "antigravity-model-budget.test.ts > raises the confirmed Gemini budgets and limits only the measured smaller models" {
+    for m in ["gemini-4-neon-high", "gemini-3.8-flash-low", "gemini-4-carbon-medium", "gemini-4-hydrogen-xhigh", "gemini-4-argon-low"] {
+        assert ag_context_budget(m) == 1000000
+    }
+    for m in ["gemini-pro-orchestrator", "gemini-new-model", "claude-opus-4-6-other", "claude-opus-5-5-low", "claude-sonnet-5-5-low", "gpt-oss-other", "vendor-new-model"] {
+        assert ag_context_budget(m) == 480000
+    }
+    assert ag_context_budget("claude-sonnet-4-6") == 230000
+    assert ag_context_budget("claude-opus-4-6-thinking") == 230000
+    assert ag_context_budget("gpt-oss-120b-medium") == 120000
+}
+
+test "antigravity-model-budget.test.ts > allows explicit budgets up to the reported Gemini window" {
+    let plain = ag_history_limits([]) catch { AgConfigError { .. } => return }
+    assert plain.context_budget("gpt-oss-120b-medium") == 120000
+    let set = ag_history_limits([("MERIDIAN_AGY_MAX_CONTEXT_TOKENS", "300000")]) catch { AgConfigError { .. } => return }
+    assert set.context_budget("gpt-oss-120b-medium") == 300000
+    let top = ag_history_limits([("MERIDIAN_AGY_MAX_CONTEXT_TOKENS", "1048576")]) catch { AgConfigError { .. } => return }
+    assert top.context_budget("gpt-oss-120b-medium") == 1048576
+    let over = ag_history_limits([("MERIDIAN_AGY_MAX_CONTEXT_TOKENS", "1048577")]) catch { AgConfigError { .. } => AgHistoryLimits { chunked: true, allow_split: false, step_bytes: 0, step_tokens: 0, max_steps: 0, context_override: .None } }
+    assert over.step_bytes == 0
+}
+
+test "antigravity-model-budget.test.ts > distinguishes unset, 0, and 1 for MERIDIAN_AGY_CHUNKED_HISTORY" {
+    let unset = ag_history_limits([]) catch { AgConfigError { .. } => return }
+    assert !unset.chunked && unset.allow_split
+    let empty = ag_history_limits([("MERIDIAN_AGY_CHUNKED_HISTORY", "")]) catch { AgConfigError { .. } => return }
+    assert !empty.chunked && empty.allow_split
+    let zero = ag_history_limits([("MERIDIAN_AGY_CHUNKED_HISTORY", "0")]) catch { AgConfigError { .. } => return }
+    assert !zero.chunked && !zero.allow_split
+    let one = ag_history_limits([("MERIDIAN_AGY_CHUNKED_HISTORY", "1")]) catch { AgConfigError { .. } => return }
+    assert one.chunked && one.allow_split
+    let msg = ""
+    let _ = ag_history_limits([("MERIDIAN_AGY_CHUNKED_HISTORY", "2")]) catch { e => {
+        msg = e.message
+        AgHistoryLimits { chunked: false, allow_split: false, step_bytes: 0, step_tokens: 0, max_steps: 0, context_override: .None }
+    } }
+    assert msg == "MERIDIAN_AGY_CHUNKED_HISTORY must be 0 or 1"
+}
+
+priv fn invoke_one(agent: str) -> bool {
+    let a = blood_meridian.openai.parse("{\"Subagents\":[$agent]}") catch { std.json.Bad { .. } => .Null }
+    let name = jtext("invoke_subagent")
+    ag_native_allowed(.Some(name), .Some(a), ag_native_tools(false, true), false, true)
+}
+
+test "antigravity-expansion.test.ts > keeps native subagents inside the inherited policy and separates browser grants" {
+    assert invoke_one("{\"TypeName\":\"self\",\"Workspace\":\"inherit\"}")
+    assert !invoke_one("{\"TypeName\":\"self\",\"Workspace\":\"branch\"}")
+    assert !invoke_one("{\"TypeName\":\"browser\"}")
+    assert !invoke_one("{\"TypeName\":\"self\",\"WorkspacePath\":\"/private\"}")
+    let browser = ag_native_tools(true, false)
+    let shot = jtext("mcp_chrome_devtools_take_screenshot")
+    let path_args = object_of([("filePath", jtext("/tmp/unrequested"))])
+    assert !ag_native_allowed(.Some(shot), .Some(path_args), browser, true, false)
+    let page = jtext("mcp_chrome_devtools_new_page")
+    let file_url = object_of([("url", jtext("file:///etc/passwd"))])
+    assert !ag_native_allowed(.Some(page), .Some(file_url), browser, true, false)
+    let run = jtext("run_command")
+    assert !ag_native_allowed(.Some(run), .Some(empty_object()), ag_native_tools(false, true), false, true)
+    let invoke = jtext("invoke_subagent")
+    let b = blood_meridian.openai.parse("{\"Subagents\":[{\"TypeName\":\"browser\"}]}") catch { std.json.Bad { .. } => .Null }
+    assert ag_native_allowed(.Some(invoke), .Some(b), browser, true, false)
+}
+
+test "antigravity-expansion.test.ts > blocks private, mapped, loopback and special-use attachment addresses" {
+    for address in ["127.0.0.1", "10.0.0.1", "100.100.100.200", "169.254.169.254", "192.168.1.1", "172.16.1.1", "::1", "::ffff:127.0.0.1", "fc00::1", "fe80::1", "2001:db8::1", "2002:7f00:1::"] {
+        assert !public_ag_address(address)
+    }
+    assert public_ag_address("1.1.1.1")
+    assert public_ag_address("2606:4700:4700::1111")
+}
+
+test "antigravity-expansion.test.ts > labels token estimates and never treats base64 bytes as image text tokens" {
+    let r = unit_request("{\"model\":\"fixture\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}")
+    let count = estimate_ag_tokens(r, false, [], "")
+    assert prop(count, "estimated") == .Some(.Bool(true))
+    assert prop_opt(prop(count, "estimation"), "includes_cli_context") == .Some(.Bool(false))
+    assert (blood_meridian.openai.number_opt(prop(count, "input_tokens")) ?? 0.0) > 0.0
+}
+
+test "antigravity-expansion.test.ts > excludes unprocessed binary media at both top level and inside tool results" {
+    let data: str = ""
+    for _ in 0..1000 { data.push("YQ==") }
+    let audio = "{\"type\":\"audio\",\"source\":{\"type\":\"base64\",\"media_type\":\"audio/wav\",\"data\":\"$data\"}}"
+    let r = unit_request("{\"model\":\"fixture\",\"messages\":[{\"role\":\"user\",\"content\":[$audio]},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"call\",\"name\":\"read\",\"input\":{}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call\",\"content\":[$audio]}]}]}")
+    let count = estimate_ag_tokens(r, false, [], "")
+    assert blood_meridian.openai.number_opt(prop_opt(prop(count, "estimation"), "excluded_unprocessed_media")) == .Some(2.0)
+    assert (blood_meridian.openai.number_opt(prop(count, "input_tokens")) ?? 99999.0) < 1800.0
+}
+
+test "antigravity-expansion.test.ts > counts client images at top level and inside tool results" {
+    let image = "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}"
+    let r = unit_request("{\"model\":\"fixture\",\"messages\":[{\"role\":\"user\",\"content\":[$image,{\"type\":\"text\",\"text\":\"Look\"},$image]},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"call\",\"name\":\"read\",\"input\":{}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call\",\"content\":[{\"type\":\"text\",\"text\":\"shot\"},$image]}]}]}")
+    assert count_ag_images(r.messages) == 3
+}
+
+test "antigravity-normalize.test.ts > drops whitespace-only system messages" {
+    let r = unit_request("{\"model\":\"m\",\"messages\":[{\"role\":\"system\",\"content\":\" \\n\\t \"},{\"role\":\"user\",\"content\":\"hi\"}]}")
+    assert r.messages.len() == 1
+}
+
+test "antigravity-normalize.test.ts > drops thinking-only historical user messages but still rejects an empty final user" {
+    let v = blood_meridian.openai.parse("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"synthetic discarded block\"}]}]}") catch { std.json.Bad { .. } => .Null }
+    let msg = ""
+    let _ = parse_ag_request(v, false, .None) catch { e => {
+        msg = e.message
+        AgRequest { fields: empty_object(), messages: [] }
+    } }
+    assert msg.contains("must not be empty")
+}
+
+test "antigravity-normalize.test.ts > matches droppable server tool types on underscore or end boundary only" {
+    assert droppable_server_tool_type("web_search")
+    assert droppable_server_tool_type("web_search_20250305")
+    assert droppable_server_tool_type("tool_search_tool_regex")
+    assert !droppable_server_tool_type("web_searchx")
+    assert !droppable_server_tool_type("bash_20250124")
+}

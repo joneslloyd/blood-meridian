@@ -1,0 +1,716 @@
+namespace blood_meridian.session
+
+// Opening, fresh bootstrap and transactions of the SQLite bookkeeping
+// (bookkeeping/connection.ts, freshBootstrap.ts, maintenanceJournal.ts,
+// transaction.ts). One `BkConn` is one runtime owner of one session
+// directory: the main WAL connection plus the shared guard lease.
+
+/// `SOURCE_NAMES`.
+pub fn bk_source_names() -> Vec<str> {
+    ["session-gc.json", "sessions.json"]
+}
+
+/// `barrierBytes(id)`.
+pub fn bk_barrier_bytes(id: str) -> str {
+    let o: JsMap<Json> = JsMap.new()
+    o.set("backend", .Str("sqlite"))
+    o.set("migration_id", .Str(id.clone()))
+    o.set("format", .Str("meridian-bookkeeping-barrier-v1"))
+    o.set("instruction", .Str("Stop all writers; use meridian-bookkeeping export-json. Never delete this barrier manually."))
+    let s = stringify(.Obj(o))
+    s.push("\n")
+    s
+}
+
+/// `SourceIdentity` of a source that did not exist.
+priv fn bk_absent_source(name: str) -> Json {
+    let o: JsMap<Json> = JsMap.new()
+    o.set("path", .Str(name.clone()))
+    o.set("existed", .Bool(false))
+    o.set("dev", .Null)
+    o.set("ino", .Null)
+    o.set("digest", .Null)
+    o.set("bytes", .Num(0.0))
+    .Obj(o)
+}
+
+/// A parsed `MigrationJournal`, kept as its JSON object so a rewrite keeps
+/// upstream's field order.
+pub struct BkJournal {
+    pub raw: JsMap<Json>
+    pub id: str
+    pub phase: str
+}
+
+priv fn bk_valid_sources(v: Option<Json>) -> bool {
+    let .Some(Json.Arr(items)) = v else {
+        return false
+    }
+    let names = bk_source_names()
+    if items.len() != 2 {
+        return false
+    }
+    for i in 0..2 {
+        let row = items[i]
+        if row.str_field("path") != .Some(names[i].clone()) {
+            return false
+        }
+        let .Some(existed) = (row.field("existed") ?? Json.Null).as_bool() else {
+            return false
+        }
+        let .Some(bytes) = row.num_field("bytes") else {
+            return false
+        }
+        if !is_safe_integer(bytes) || bytes < 0.0 {
+            return false
+        }
+        let dev = row.field("dev") ?? Json.Str("")
+        let ino = row.field("ino") ?? Json.Str("")
+        let digest = row.field("digest") ?? Json.Str("")
+        if existed {
+            let ok_digest = digest.as_str() is .Some(d) && is_sha256_hex(d)
+            if !(dev.as_num() is .Some(_)) || !(ino.as_num() is .Some(_)) || !ok_digest {
+                return false
+            }
+        } else if !dev.is_null() || !ino.is_null() || !digest.is_null() || bytes != 0.0 {
+            return false
+        }
+    }
+    true
+}
+
+/// `readJournal(directory)`: `.None` when no migration journal exists.
+pub fn bk_read_journal(directory: str) -> Option<BkJournal> needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    let path = std.path.join(directory, BK_JOURNAL_NAME)
+    if !bk_exists(path) {
+        return .None
+    }
+    let _ = bk_check_owned(path, false, true, false) catch {
+        std.sys.IoError { .. } => fail bk_fail(.Failed, "cannot read migration journal")
+        BkFailure { kind, why } => fail BkFailure { kind, why }
+    }
+    let invalid = bk_fail(.Corrupt, "invalid migration journal")
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail invalid
+    }
+    let parsed = parse_json(text) catch {
+        JsonBad { .. } => fail invalid
+    }
+    let .Obj(o) = parsed else {
+        fail invalid
+    }
+    let id = obj_str(o, "id") ?? ""
+    let phase = obj_str(o, "phase") ?? ""
+    let phases: Vec<str> = ["PREPARED", "BARRIERS", "IMPORTED", "READY", "ABORTING", "ABORTED"]
+    if obj_str(o, "format") != .Some("meridian-bookkeeping-migration") || obj_num(o, "version") != .Some(1.0)
+        || obj_num(o, "targetVersion") != .Some(1.0) || !is_uuid_v4(id) || !phases.contains(phase)
+        || !bk_valid_sources(field_of(o, "sources"))
+        || (o.has("finalSources") && !bk_valid_sources(field_of(o, "finalSources")))
+        || (phase != "PREPARED" && !o.has("finalSources")) {
+        fail invalid
+    }
+    .Some(BkJournal { raw: o, id, phase })
+}
+
+priv fn field_of(o: JsMap<Json>, k: str) -> Option<Json> {
+    if o.get_view(k) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+/// `saveJournal(directory, journal)`.
+pub fn bk_save_journal(directory: str, j: BkJournal) needs { SessionEnv, std.sys.Fs } fails { BkFailure } {
+    let text = stringify(.Obj(j.raw.clone()))
+    text.push("\n")
+    bk_write_durably(std.path.join(directory, BK_JOURNAL_NAME), text)?
+}
+
+/// `isOwnBarrier(directory, source, id)`.
+pub fn bk_is_own_barrier(directory: str, source: str, id: str) -> bool needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    let path = std.path.join(directory, "$source.lock")
+    if !bk_check_owned_if_present(path, false, false, true)? {
+        return false
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    text == bk_barrier_bytes(id)
+}
+
+/// `requireBarriers(directory, id)`.
+pub fn bk_require_barriers(directory: str, id: str) needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    for source in bk_source_names() {
+        if !bk_is_own_barrier(directory, source, id)? {
+            fail bk_fail(.Failed, "missing or foreign barrier: $source.lock")
+        }
+    }
+}
+
+/// `prepareFreshBootstrap(directory, guard)`: the empty-input migration
+/// journal, its two barrier locks, then phase BARRIERS.
+pub fn bk_prepare_fresh_bootstrap(directory: str) -> BkJournal needs { SessionEnv, std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    let refuse = bk_fail(.Maintenance, "legacy bookkeeping requires offline migration; refuse fresh adoption")
+    if bk_read_journal(directory)?.is_some() {
+        fail refuse
+    }
+    let names: Vec<str> = [BK_FILENAME, BK_EXPORT_JOURNAL_NAME, "session-bookkeeping-cycle.json"]
+    for s in bk_source_names() {
+        names.push(s.clone())
+    }
+    for s in bk_source_names() {
+        names.push("$s.lock")
+    }
+    for n in names {
+        if bk_exists(std.path.join(directory, n)) {
+            fail refuse
+        }
+    }
+    let sources: Vec<Json> = []
+    for s in bk_source_names() {
+        sources.push(bk_absent_source(s))
+    }
+    let id = SessionEnv.uuid()
+    let raw: JsMap<Json> = JsMap.new()
+    raw.set("format", .Str("meridian-bookkeeping-migration"))
+    raw.set("version", .Num(1.0))
+    raw.set("targetVersion", .Num(1.0))
+    raw.set("id", .Str(id.clone()))
+    raw.set("phase", .Str("PREPARED"))
+    raw.set("sources", .Arr(sources.clone()))
+    let journal = BkJournal { raw, id: id.clone(), phase: "PREPARED" }
+    bk_save_journal(directory, journal)?
+    for name in bk_source_names() {
+        let path = std.path.join(directory, "$name.lock")
+        let temporary = "$path.fresh.releasing-$id-${SessionEnv.uuid()}"
+        bk_write_durably(temporary, bk_barrier_bytes(id))?
+        let linked = try {
+            // Never overwrite an old writer's lock inode.
+            std.os.link(temporary, path) catch {
+                std.os.Errno { .. } => fail bk_fail(.Failed, "cannot publish barrier $name.lock")
+            }
+            bk_sync_dir(directory)?
+        }
+        let _ = try std.sys.Fs.remove(temporary)
+        linked?
+    }
+    for s in bk_source_names() {
+        if bk_exists(std.path.join(directory, s)) {
+            fail bk_fail(.Maintenance, "legacy data appeared during fresh bootstrap; resume explicit migration")
+        }
+    }
+    journal.raw.set("finalSources", .Arr(sources))
+    journal.raw.set("phase", .Str("BARRIERS"))
+    journal.phase = "BARRIERS"
+    bk_save_journal(directory, journal)?
+    journal
+}
+
+/// `connection.ts pragmas(db, journal)`.
+pub fn bk_main_pragmas(mut db: bsqlite.Database, journal: str) needs { std.sys.Fs } fails { BkFailure } {
+    let settings: Vec<(str, str, bsqlite.OwnedVal)> = [
+        ("busy_timeout=0", "busy_timeout", bsqlite.OwnedVal.Int(0)),
+        ("wal_autocheckpoint=0", "wal_autocheckpoint", bsqlite.OwnedVal.Int(0)),
+        ("foreign_keys=ON", "foreign_keys", bsqlite.OwnedVal.Int(1)),
+        ("journal_mode=$journal", "journal_mode", bk_text(journal.lower())),
+        ("synchronous=FULL", "synchronous", bsqlite.OwnedVal.Int(2)),
+    ]
+    for s in settings {
+        let _ = bk_pragma(mut db, s.0)?
+        if !bk_val_eq(bk_pragma(mut db, s.1)?, s.2) {
+            fail bk_fail(.Failed, "pragma refused: ${s.0}")
+        }
+    }
+}
+
+/// `connection.ts bootstrap(path, phase, provenance)`: build the database
+/// under a private temporary name in DELETE mode, fsync, publish by link.
+pub fn bk_bootstrap_main(path: str, phase: str, provenance: Option<BkJournal>, host: HostIdentity) needs { SessionEnv, std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    if bk_exists(path) {
+        return
+    }
+    let temporary = bk_create_bootstrap_path(path, host)?
+    let made = try bk_bootstrap_main_into(temporary, path, phase, provenance)
+    bk_finish_bootstrap(temporary)
+    made?
+}
+
+priv fn bk_bootstrap_main_into(temporary: str, path: str, phase: str, provenance: Option<BkJournal>) needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    if !bk_write_new(temporary, "") {
+        fail bk_fail(.Failed, "cannot create bookkeeping bootstrap file")
+    }
+    let db = bsqlite.Database.open_rw(temporary) catch {
+        e => fail bk_sql_failure(e)
+    }
+    let r = try {
+        bk_main_pragmas(mut db, "DELETE")?
+        bk_exec(mut db, "BEGIN IMMEDIATE")?
+        bk_initialize_schema(mut db, true)?
+        let _ = bk_run(mut db, "UPDATE schema_meta SET phase=?", [bk_text(phase)])?
+        if provenance is .Some(p) {
+            let finals = stringify(field_of(p.raw, "finalSources") ?? Json.Null)
+            let _ = bk_run(mut db, "UPDATE schema_meta SET migration_id=?,source_digests_json=?", [bk_text(p.id), bk_text(finals)])?
+        }
+        bk_exec(mut db, "COMMIT")?
+    }
+    bk_close(move db)
+    r?
+    bk_fsync_path(temporary)?
+    let _ = bk_link_publication(temporary, path)?
+}
+
+/// `checkFiles(path)`: the main file and every present sidecar are owned.
+priv fn bk_check_files(path: str) needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    let _ = bk_check_owned(path, false, false, false) catch {
+        std.sys.IoError { path: p, .. } => fail bk_fail(.Failed, "not an owned regular path: $p")
+        BkFailure { kind, why } => fail BkFailure { kind, why }
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = bk_check_owned_if_present("$path$suffix", false, false, false)?
+    }
+}
+
+/// `openDatabase(path, phase, full)`: WAL pragmas, then the strict schema,
+/// counter, pin and resource validation under one read transaction.
+pub fn bk_open_database(path: str, phase: str, full: bool) -> bsqlite.Database needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    bk_check_files(path)?
+    let db = bsqlite.Database.open_rw(path) catch {
+        e => fail bk_sql_failure(e)
+    }
+    let audit = BkAudit { locators: [], legacy: [] }
+    let r = try {
+        bk_main_pragmas(mut db, "WAL")?
+        bk_exec(mut db, "BEGIN")?
+        let meta = bk_get(mut db, "SELECT phase FROM schema_meta", [])?
+        if !(meta is .Some(m) && m.text("phase") == .Some(phase.clone())) {
+            fail bk_fail(.Maintenance, "bookkeeping phase is not $phase")
+        }
+        bk_validate_schema(mut db, phase, full)?
+        if full {
+            bk_validate_mapping_pins(mut db, mut audit)?
+            bk_validate_resource_rows(mut db, mut audit.locators)?
+        }
+        bk_exec(mut db, "COMMIT")?
+    }
+    if r.is_err() {
+        bk_close(move db)
+        r?
+        fail bk_fail(.Failed, "unreachable")
+    }
+    // The realpath audit runs after COMMIT, as upstream runs it.
+    match try bk_run_audit(audit) {
+        .Ok(_) => db
+        .Err(e) => {
+            bk_close(move db)
+            fail e
+        }
+    }
+}
+
+/// `validateResourceRows(reader)` without the lease JSON re-parse: every
+/// resource row's key, generation and fence counter.
+priv fn bk_validate_resource_rows(mut db: bsqlite.Database, mut audit: Vec<TranscriptLocator>) needs { std.sys.Fs } fails { BkFailure } {
+    for row in bk_all(mut db, "SELECT * FROM resources", [])? {
+        let l = TranscriptLocator {
+            session_id: row.text("session_id") ?? ""
+            config_dir: row.text("config_dir") ?? ""
+            project_dir: row.text("project_dir")
+        }
+        if !bk_is_persisted_canonical(l) {
+            fail bk_fail(.Input, "noncanonical persisted locator")
+        }
+        let key = transcript_resource_key(l)
+        let generation = row.text("generation") ?? ""
+        let prefix = "r:$key:"
+        let counter: u64 = if generation.starts_with(prefix) { std.num.parse_u64(generation[prefix.len()..]) ?? 0 } else { 0 }
+        if row.text("key") != .Some(key.clone()) || counter == 0 {
+            fail bk_fail(.Input, "invalid resource key/generation")
+        }
+        let fence = bk_get(mut db, "SELECT counter FROM fence_slots WHERE namespace='lifecycle' AND slot=?", [bk_text(key[0..4])])?
+        let have: i64 = if fence is .Some(f) { f.int("counter") ?? -1 } else { -1 }
+        if have < counter.to_i64() {
+            fail bk_fail(.Failed, "resource generation exceeds lifecycle fence")
+        }
+        audit.push(l)
+    }
+    for row in bk_all(mut db, "SELECT owner_json,executor_json FROM resource_leases", [])? {
+        for c in ["owner_json", "executor_json"] {
+            if row.text(c) is .Some(t) {
+                let ok = parse_process_incarnation(parse_json(t) ?? Json.Null).is_some()
+                if !ok {
+                    fail bk_fail(.Input, "invalid process incarnation")
+                }
+            }
+        }
+    }
+}
+
+// --- The runtime owner ---
+
+/// Settings of one SQLite bookkeeping runtime.
+pub struct BkConfig {
+    /// The session directory (`getSessionStoreDir()`).
+    pub dir: str
+    pub limits: StoreLimits = StoreLimits {}
+    /// `getBookkeepingLockWaitMs()`: the admission budget.
+    pub lock_wait_ms: u64 = 10000
+    /// `lockRetryMs`.
+    pub retry_ms: u64 = 25
+    pub host_id_pin: Option<str> = .None
+}
+
+/// `getBookkeepingLockWaitMs(env)`: the larger of the GC lock wait
+/// (default 2 s) and the session lock timeout (default 10 s).
+pub fn bk_lock_wait_ms(gc_wait: Option<str>, lock_timeout: Option<str>) -> u64 {
+    std.num.max(bk_parse_wait(gc_wait, 2000), bk_parse_wait(lock_timeout, 10000))
+}
+
+priv fn bk_parse_wait(raw: Option<str>, fallback: u64) -> u64 {
+    let .Some(r) = raw else {
+        return fallback
+    }
+    let t = r.trim()
+    if t.is_empty() {
+        return fallback
+    }
+    std.num.parse_u64(t) ?? fallback
+}
+
+/// One runtime's ownership of a session directory: the main connection and
+/// the shared guard lease that keeps maintenance out.
+pub linear struct BkConn {
+    priv db: bsqlite.Database
+    priv guard: BkGuard
+    pub dir: str
+    pub path: str
+    pub config: BkConfig
+    pub host: HostIdentity
+    priv poisoned: bool = false
+    /// How many times `BEGIN IMMEDIATE` found another writer and retried.
+    pub busy_retries: u64 = 0
+}
+
+priv fn bk_refuse_runtime_directory(canonical: str, path: str) -> Option<BkJournal> needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    let migration = bk_read_journal(canonical)?
+    if bk_exists(std.path.join(canonical, BK_EXPORT_JOURNAL_NAME)) {
+        fail bk_fail(.Maintenance, "export in progress or completed; resume export-json, not runtime")
+    }
+    if migration is .Some(m) {
+        if m.phase != "READY" || !bk_exists(path) {
+            fail bk_fail(.Maintenance, "migration in progress; resume explicit maintenance")
+        }
+        bk_require_barriers(canonical, m.id)?
+    }
+    for name in ["sessions.json", "session-gc.json", "sessions.json.lock", "session-gc.json.lock"] {
+        if bk_exists(std.path.join(canonical, name)) {
+            if migration.is_some() && name.ends_with(".lock") {
+                continue
+            }
+            fail bk_fail(.Maintenance, "legacy bookkeeping requires offline migration")
+        }
+    }
+    if migration.is_none() {
+        fail bk_fail(.Maintenance, "database without owned provenance; refuse implicit adoption")
+    }
+    migration
+}
+
+/// `initializeSessionBookkeeping(directory)`: open (creating on a fresh
+/// directory) the runtime's bookkeeping under a shared guard lease.
+pub fn BkConn.open(move config: BkConfig) -> BkConn needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Env } fails { BkFailure } {
+    let host = HostIdentity.capture(config.host_id_pin)
+    std.sys.Fs.create_dir_mode(config.dir, 0o700) ?? ()
+    std.sys.Fs.make_dir_all(config.dir) ?? ()
+    let canonical = bk_realpath(config.dir)?
+    let _ = bk_check_owned(canonical, true, false, false) catch {
+        std.sys.IoError { path, .. } => fail bk_fail(.Failed, "not an owned regular path: $path")
+        BkFailure { kind, why } => fail BkFailure { kind, why }
+    }
+    let path = std.path.join(canonical, BK_FILENAME)
+    let fresh = !bk_exists(path) && bk_read_journal(canonical)?.is_none()
+    let guard = bk_open_guard(canonical, if fresh { BkGuardMode.Exclusive } else { BkGuardMode.Shared }, host)?
+    let opened = try bk_open_under_guard(canonical, path, fresh, mut guard, host)
+    match opened {
+        .Ok(db) => BkConn { db, guard, dir: canonical, path, config, host }
+        .Err(e) => {
+            guard.close()
+            if e.kind == BkKind.Busy {
+                fail bk_fail(.Busy, "bookkeeping startup busy; retry admission")
+            }
+            fail e
+        }
+    }
+}
+
+priv fn bk_open_under_guard(canonical: str, path: str, fresh: bool, mut guard: BkGuard, host: HostIdentity) -> bsqlite.Database needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Env } fails { BkFailure } {
+    if fresh {
+        let provenance = bk_prepare_fresh_bootstrap(canonical)?
+        bk_bootstrap_main(path, "READY", .Some(provenance.clone()), host)?
+        provenance.raw.set("phase", .Str("READY"))
+        provenance.phase = "READY"
+        bk_save_journal(canonical, provenance)?
+        guard.to_shared()?
+        let after = bk_read_journal(canonical)?
+        if !(after is .Some(j) && j.phase == "READY") {
+            fail bk_fail(.Failed, "fresh handoff lost READY")
+        }
+        bk_require_barriers(canonical, provenance.id)?
+    }
+    let migration = bk_refuse_runtime_directory(canonical, path)?
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => fail bk_fail(.Failed, "cannot stat $path")
+    }
+    if st.kind is .File && st.nlink != 1 {
+        fail bk_fail(.Maintenance, "published bootstrap alias requires recover-bootstrap --writers-stopped before runtime")
+    }
+    bk_cleanup_bootstrap_orphans(path, host)?
+    let db = bk_open_database(path, "READY", true)?
+    let checked = try bk_check_provenance(mut db, migration)
+    if checked.is_err() {
+        bk_close(move db)
+        checked?
+        fail bk_fail(.Failed, "unreachable")
+    }
+    db
+}
+
+priv fn bk_check_provenance(mut db: bsqlite.Database, migration: Option<BkJournal>) needs { std.sys.Fs } fails { BkFailure } {
+    let meta = bk_get(mut db, "SELECT migration_id,source_digests_json FROM schema_meta", [])?
+    let mismatch = bk_fail(.Maintenance, "migration database/journal identity mismatch")
+    let .Some(m) = meta else {
+        fail mismatch
+    }
+    let .Some(j) = migration else {
+        fail mismatch
+    }
+    if m.text("migration_id") != .Some(j.id.clone()) {
+        fail mismatch
+    }
+    let finals = stringify(field_of(j.raw, "finalSources") ?? Json.Null)
+    if m.text("source_digests_json") != .Some(finals) {
+        fail mismatch
+    }
+}
+
+/// `cleanupBootstrapOrphans(path)`: remove the temporaries of a bootstrap
+/// whose owner provably died. Never opens a SQLite inode.
+pub fn bk_cleanup_bootstrap_orphans(path: str, host: HostIdentity) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { BkFailure } {
+    let dir = std.path.parent(path) ?? "."
+    let base = BK_FILENAME
+    let prefix = "$base.tmp-"
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail bk_fail(.Failed, "cannot list $dir")
+    }
+    for e in entries {
+        if !e.name.starts_with(prefix) || !e.name.ends_with(".owner.json") {
+            continue
+        }
+        let stem: view str = e.name[prefix.len()..e.name.len() - ".owner.json".len()]
+        let .Some(sep) = (try stem.find("-")).ok() else {
+            continue
+        }
+        let pid = std.num.parse_u64(stem[0..sep]) ?? 0
+        if pid == 0 {
+            continue
+        }
+        if !is_uuid_v4(stem[sep + 1..]) {
+            continue
+        }
+        let owner_path = std.path.join(dir, e.name)
+        let text = std.sys.Fs.read_text(owner_path) ?? ""
+        let .Some(owner) = parse_process_incarnation(parse_json(text) ?? Json.Null) else {
+            continue
+        }
+        if owner.pid != pid || !process_incarnation_is_dead(host, owner) {
+            continue
+        }
+        let temporary: str = owner_path[0..owner_path.len() - ".owner.json".len()]
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let candidate = "$temporary$suffix"
+            let .Ok(st) = try std.sys.Fs.lstat(candidate) else {
+                continue
+            }
+            if !(st.kind is .File) || (st.nlink != 1 && !(suffix.is_empty() && st.nlink == 2)) {
+                fail bk_fail(.Failed, "foreign bootstrap hardlink: $candidate")
+            }
+            let _ = try std.sys.Fs.remove(candidate)
+        }
+        let _ = try std.sys.Fs.remove(owner_path)
+        bk_sync_dir(dir)?
+    }
+}
+
+/// `handle.close()` of the final owner: close SQLite, then the guard.
+pub fn BkConn.close(move c: BkConn) needs { std.sys.Fs } {
+    let BkConn { db, guard, .. } = move c
+    bk_close(move db)
+    guard.close()
+}
+
+/// `recover(connection)`: reopen a poisoned connection without the full
+/// validation.
+priv fn BkConn.recover(mut c: BkConn) needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    if !c.poisoned {
+        return
+    }
+    let fresh = bk_open_database(c.path, "READY", false)?
+    let old = std.mem.replace(mut c.db, fresh)
+    bk_close(move old)
+    c.poisoned = false
+}
+
+/// `poison(connection)`: drop the native handle after an uncertain outcome.
+priv fn BkConn.poison(mut c: BkConn) needs { std.sys.Fs } {
+    let placeholder = bsqlite.Database.open_memory_rw() catch {
+        _ => return
+    }
+    let old = std.mem.replace(mut c.db, placeholder)
+    bk_close(move old)
+    c.poisoned = true
+}
+
+priv fn BkConn.assert_held(c: BkConn) fails { BkFailure } {
+    if c.poisoned {
+        fail bk_fail(.Failed, "bookkeeping connection is closed")
+    }
+    if !c.guard.is_held() {
+        fail bk_fail(.Failed, "guard does not hold the required lock")
+    }
+}
+
+priv fn BkConn.rollback(mut c: BkConn) needs { std.sys.Fs } {
+    if !c.db.is_in_transaction() {
+        return
+    }
+    if (try c.db.exec("ROLLBACK")).is_err() {
+        c.poison()
+    }
+}
+
+priv fn BkConn.commit(mut c: BkConn) needs { std.sys.Fs } fails { BkFailure } {
+    let r = try c.db.exec("COMMIT")
+    match r {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e == bsqlite.Error.Busy {
+                fail bk_fail(.Busy, "bookkeeping COMMIT busy; callback not replayed")
+            }
+            c.poison()
+            fail bk_fail(.Uncertain, "bookkeeping COMMIT outcome unknown; retain publication pins")
+        }
+    }
+}
+
+/// `withBookkeepingRead(directory, callback)`: one snapshot under `BEGIN`.
+/// A failing callback rolls back.
+pub fn BkConn.read<T>(mut c: BkConn, f: (mut bsqlite.Database) -> T fails E) -> T needs { std.sys.Fs, std.os.Libc } fails { BkFailure, E } {
+    c.recover()?
+    c.assert_held()?
+    bk_exec(mut c.db, "BEGIN")?
+    let settled = false
+    defer {
+        if !settled {
+            c.rollback()
+        }
+    }
+    let v = f(mut c.db)?
+    settled = true
+    c.commit()?
+    v
+}
+
+priv fn bk_jitter(retry_ms: u64) -> u64 needs { SessionEnv } {
+    // `retry * (0.75 + Math.random() * 0.5)`, the random draw taken from a
+    // fresh UUID's low bits.
+    let u = SessionEnv.uuid()
+    let n: u64 = 0
+    for i in u.len() - 4..u.len() {
+        n = n * 16 + (std.enc.hex_nibble(u.byte(i)) ?? 0).to_u64()
+    }
+    retry_ms * 3 / 4 + retry_ms * n / 65536 / 2
+}
+
+/// `withBookkeepingWriteAsync(directory, { scope: "store" }, callback)`:
+/// FIFO admission with `BEGIN IMMEDIATE` retried on busy until the budget
+/// expires, then the callback; `false` rolls back, anything else commits.
+/// A failing callback rolls back.
+pub fn BkConn.write(mut c: BkConn, f: (mut bsqlite.Database) -> bool fails E) -> bool needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure, E } {
+    let budget = c.config.lock_wait_ms
+    let started = std.sys.Clock.now()
+    let deadline = started + budget * 1_000_000
+    loop {
+        c.recover()?
+        c.assert_held()?
+        let begun = try c.db.exec("BEGIN IMMEDIATE")
+        match begun {
+            .Ok(_) => break
+            .Err(e) => {
+                if e != bsqlite.Error.Busy {
+                    fail bk_sql_failure(e)
+                }
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    fail bk_fail(.Timeout, "bookkeeping admission expired")
+                }
+                c.busy_retries += 1
+                let left_ms = (deadline - now) / 1_000_000
+                let wait = std.num.min(left_ms, bk_jitter(c.config.retry_ms))
+                std.sys.Clock.sleep(std.time.Duration { ns: (std.num.max(wait, 1) * 1_000_000).to_i64() })
+            }
+        }
+    }
+    if budget != 0 && std.sys.Clock.now() >= deadline {
+        c.rollback()
+        fail bk_fail(.Timeout, "bookkeeping admission expired")
+    }
+    let settled = false
+    defer {
+        if !settled {
+            c.rollback()
+        }
+    }
+    let keep = f(mut c.db)?
+    settled = true
+    if !keep {
+        c.rollback()
+        return false
+    }
+    c.commit()?
+    true
+}
+
+/// `checkpointBookkeeping(directory, "PASSIVE")`: frames still owed.
+@derive(Copy)
+pub struct BkCheckpoint {
+    pub busy: i64
+    pub log: i64
+    pub checkpointed: i64
+}
+
+/// `checkpointIdle(connection, "PASSIVE")`.
+pub fn BkConn.checkpoint(mut c: BkConn) -> BkCheckpoint needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    c.recover()?
+    c.assert_held()?
+    if c.db.is_in_transaction() {
+        fail bk_fail(.Failed, "checkpoint requires idle bookkeeping connection")
+    }
+    let rows = bk_all(mut c.db, "PRAGMA wal_checkpoint(PASSIVE)", []) catch {
+        BkFailure { kind, why } => {
+            if kind == BkKind.Busy {
+                fail bk_fail(.Busy, "bookkeeping checkpoint busy")
+            }
+            fail BkFailure { kind, why }
+        }
+    }
+    if rows.is_empty() {
+        fail bk_fail(.Failed, "missing checkpoint result")
+    }
+    let .Some(busy) = rows[0].int("busy") else {
+        fail bk_fail(.Failed, "invalid checkpoint result")
+    }
+    let .Some(log) = rows[0].int("log") else {
+        fail bk_fail(.Failed, "invalid checkpoint result")
+    }
+    let .Some(done) = rows[0].int("checkpointed") else {
+        fail bk_fail(.Failed, "invalid checkpoint result")
+    }
+    BkCheckpoint { busy, log, checkpointed: done }
+}

@@ -1,0 +1,970 @@
+namespace blood_meridian.antigravity
+
+// The OpenAI Chat Completions and Responses front of the Antigravity
+// backend: upstream/src/proxy/backends/antigravityOpenai.ts and
+// antigravityOpenaiMedia.ts, without their I/O. Validation is strict and
+// provider-specific, so a field the generic converters would drop is
+// refused instead. The I/O half supplies the response-store lookup, random
+// UUIDs, the clock, the internal `/v1/messages` call and the store writes.
+
+// ---------------------------------------------------------------------------
+// Identifiers
+// ---------------------------------------------------------------------------
+
+/// The UUIDs one request consumes, in order (`randomUUID()` calls). The I/O
+/// half fills it with random v4 UUIDs; once it runs out, it continues with
+/// counter-derived ones, which keep placeholders distinct.
+pub struct AgIds {
+    pub uuids: Vec<str>
+    at: u64 = 0
+}
+
+/// A source over `uuids`.
+pub fn AgIds.new(move uuids: Vec<str>) -> AgIds {
+    AgIds { uuids }
+}
+
+/// `randomUUID()`.
+pub fn AgIds.next(mut ids: AgIds) -> str {
+    let i = ids.at
+    ids.at += 1
+    if i < ids.uuids.len() { return ids.uuids[i].clone() }
+    let hex = std.bytes.Bytes.new()
+    let n = i
+    for _ in 0..12 {
+        hex.push_byte(hex_digit_lower((n & 15).to_u8()))
+        n = n >> 4
+    }
+    let digits = hex.to_str() ?? "000000000000"
+    "00000000-0000-4000-8000-$digits"
+}
+
+priv fn hex_digit_lower(d: u8) -> u8 {
+    if d < 10 { '0' + d } else { 'a' + d - 10 }
+}
+
+/// `agResponseScope(headers)` (antigravityResponses.ts:59): the SHA-256 hex
+/// of `x-api-key` when nonempty, else of a `Bearer ` token, else of `""`.
+pub fn ag_response_scope(api_key: Option<str>, authorization: Option<str>) -> str {
+    let key: str = ""
+    if api_key is .Some(k) {
+        if k.len() > 0 { key = k.clone() }
+    }
+    if key.len() == 0 {
+        if authorization is .Some(b) {
+            if b.starts_with("Bearer ") { key = b[7..].clone() }
+        }
+    }
+    sha256_hex(key)
+}
+
+/// The lowercase hex SHA-256 of `text`'s UTF-8 bytes.
+pub fn sha256_hex(text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(text))
+    let digest = h.finish()
+    let out = std.bytes.Bytes.new()
+    for i in 0..32 {
+        out.push_byte(hex_digit_lower(digest[i] >> 4))
+        out.push_byte(hex_digit_lower(digest[i] & 15))
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Schemas (antigravityOpenai.ts:12-65)
+// ---------------------------------------------------------------------------
+
+priv fn args_z() -> Z {
+    Z.Refined { inner: [zstr([])], kind: .JsonObjectText, message: "Tool arguments must be a JSON object" }
+}
+
+priv fn image_url_z() -> Z {
+    Z.Refined { inner: [zstr([])], kind: .ImageUrl, message: "Image must be a data URL or public HTTPS URL" }
+}
+
+priv fn function_tool_keys() -> Vec<str> { ["name", "description", "parameters", "strict"] }
+
+priv fn function_tool_vals() -> Vec<Z> {
+    let default_params = object_of([("type", jtext("object")), ("properties", empty_object())])
+    [zstr([]), zopt(zstr([])), Z.Default { inner: [zjson_record()], value: default_params }, zopt(Z.Bool)]
+}
+
+priv fn audio_part_z() -> Z {
+    let inner = zobj(["data", "format"], [zstr([]), zenum(["wav", "mp3"])], .Strict)
+    zobj(["type", "input_audio"], [zlit("input_audio"), inner], .Strict)
+}
+
+priv fn file_part_z() -> Z {
+    zobj(["type", "file_data", "filename"], [zlit("input_file"), zstr([]), zopt(zstr([]))], .Strict)
+}
+
+priv fn detail_z() -> Z { zopt(zenum(["auto", "low", "high"])) }
+
+priv fn chat_part_z() -> Z {
+    let text = zobj(["type", "text"], [zlit("text"), zstr([])], .Strict)
+    let image_url = zobj(["url", "detail"], [image_url_z(), detail_z()], .Strip)
+    let image = zobj(["type", "image_url"], [zlit("image_url"), image_url], .Strict)
+    Z.Disc { key: "type", opts: [audio_part_z(), text, image] }
+}
+
+/// `chatSchema`.
+pub fn chat_schema_z() -> Z {
+    let function = zobj(["name", "arguments"], [zstr([]), args_z()], .Strict)
+    let call = zobj(["id", "type", "function"], [zstr([]), zlit("function"), function], .Strict)
+    let content = zopt(Z.Nullable([Z.Union([zstr([]), zarr(chat_part_z())])]))
+    let message = zobj(["role", "content", "tool_call_id", "tool_calls"], [zenum(["system", "user", "assistant", "tool"]), content, zopt(zstr([])), zopt(zarr(call))], .Strict)
+    let tool = zobj(["type", "function"], [zlit("function"), zobj(function_tool_keys(), function_tool_vals(), .Strict)], .Strict)
+    let choice = Z.Union([zenum(["auto", "none", "required"]), zobj(["type", "function"], [zlit("function"), zobj(["name"], [zstr([])], .Strict)], .Strict)])
+    let json_schema = zobj(["name", "schema", "strict", "description"], [zstr([]), zjson_record(), zopt(Z.Bool), zopt(zstr([]))], .Strict)
+    let format = Z.Disc { key: "type", opts: [zobj(["type"], [zlit("text")], .Strict), zobj(["type", "json_schema"], [zlit("json_schema"), json_schema], .Strict)] }
+    let keys: Vec<str> = ["model", "messages", "tools", "tool_choice", "parallel_tool_calls", "stream", "stream_options", "max_tokens", "max_completion_tokens", "reasoning_effort", "response_format", "temperature", "top_p", "stop", "n", "store", "user"]
+    let vals: Vec<Z> = [
+        zstr([]),
+        Z.Arr { elem: [message], min: .Some(1), max: .None },
+        zopt(zarr(tool)),
+        zopt(choice),
+        zopt(Z.Bool),
+        zopt(Z.Bool),
+        zopt(zobj(["include_usage"], [zopt(Z.Bool)], .Strict)),
+        zopt(Z.Num([.Int, .Gt(0.0)])),
+        zopt(Z.Num([.Int, .Gt(0.0)])),
+        zopt(zenum(["minimal", "low", "medium", "high", "xhigh", "max"])),
+        zopt(format),
+        zopt(Z.Num([])),
+        zopt(Z.Num([])),
+        zopt(Z.Union([zstr([]), zarr(zstr([]))])),
+        zopt(Z.Lit(jnum(1))),
+        zopt(Z.Lit(.Bool(false))),
+        zopt(zstr([])),
+    ]
+    zobj(keys, vals, .Strict)
+}
+
+priv fn response_part_z() -> Z {
+    let text = zobj(["type", "text", "annotations"], [zenum(["input_text", "output_text"]), zstr([]), zopt(zarr(Z.Unknown))], .Strict)
+    let image = zobj(["type", "image_url", "detail"], [zlit("input_image"), image_url_z(), detail_z()], .Strict)
+    Z.Disc { key: "type", opts: [audio_part_z(), file_part_z(), text, image] }
+}
+
+priv fn response_tool_z() -> Z {
+    let fkeys = function_tool_keys()
+    fkeys.push("type")
+    let fvals = function_tool_vals()
+    fvals.push(zlit("function"))
+    let function = zobj(fkeys, fvals, .Strict)
+    let grammar = zobj(["type", "syntax", "definition"], [zlit("grammar"), zenum(["lark", "regex"]), zstr([.Max(65536)])], .Strict)
+    let format = Z.Union([zobj(["type"], [zlit("text")], .Strict), grammar])
+    let custom = zobj(["type", "name", "description", "format"], [zlit("custom"), zstr([]), zopt(zstr([])), zopt(format)], .Strict)
+    Z.Union([function, custom])
+}
+
+/// `responsesSchema.shape.input`.
+pub fn responses_input_z() -> Z {
+    let opt_str = zopt(zstr([]))
+    let message = zobj(["type", "phase", "id", "status", "role", "content"], [zopt(zlit("message")), zopt(zenum(["commentary", "final_answer"])), opt_str.clone(), opt_str.clone(), zenum(["user", "assistant", "system", "developer"]), Z.Union([zstr([]), zarr(response_part_z())])], .Strict)
+    let call = zobj(["type", "call_id", "name", "arguments", "namespace", "id", "status"], [zlit("function_call"), zstr([]), zstr([]), args_z(), opt_str.clone(), opt_str.clone(), opt_str.clone()], .Strict)
+    let custom_call = zobj(["type", "call_id", "name", "namespace", "input", "id", "status"], [zlit("custom_tool_call"), zstr([]), zstr([]), opt_str.clone(), zstr([]), opt_str.clone(), opt_str.clone()], .Strict)
+    let custom_out = zobj(["type", "id", "status", "call_id", "output"], [zlit("custom_tool_call_output"), opt_str.clone(), opt_str.clone(), zstr([]), zstr([])], .Strict)
+    let call_out = zobj(["type", "id", "status", "call_id", "output"], [zlit("function_call_output"), opt_str.clone(), opt_str.clone(), zstr([]), Z.Union([zstr([]), zarr(response_part_z())])], .Strict)
+    Z.Union([zstr([]), zarr(Z.Union([message, call, custom_call, custom_out, call_out]))])
+}
+
+/// `responsesSchema`.
+pub fn responses_schema_z() -> Z {
+    let ns_tool = zobj(["type", "name", "description", "tools"], [zlit("namespace"), zstr([]), zopt(zstr([])), zarr(response_tool_z())], .Strict)
+    let choice = Z.Union([zenum(["auto", "none", "required"]), zobj(["type", "name", "namespace"], [zenum(["function", "custom"]), zstr([]), zopt(zstr([]))], .Strict)])
+    let reasoning = zobj(["effort", "summary"], [zopt(zenum(["minimal", "low", "medium", "high", "xhigh", "max"])), zopt(zlit("auto"))], .Strict)
+    let json_format = zobj(["type", "name", "schema", "strict"], [zlit("json_schema"), zstr([]), zjson_record(), zopt(Z.Bool)], .Strict)
+    let text = zobj(["format"], [Z.Union([zobj(["type"], [zlit("text")], .Strict), json_format])], .Strict)
+    let keys: Vec<str> = ["model", "instructions", "input", "tools", "tool_choice", "parallel_tool_calls", "stream", "max_output_tokens", "reasoning", "include", "prompt_cache_key", "client_metadata", "text", "background", "previous_response_id", "temperature", "top_p", "store", "metadata"]
+    let vals: Vec<Z> = [
+        zstr([]),
+        zopt(zstr([])),
+        responses_input_z(),
+        zopt(zarr(Z.Union([response_tool_z(), ns_tool]))),
+        zopt(choice),
+        zopt(Z.Bool),
+        zopt(Z.Bool),
+        zopt(Z.Num([.Int, .Gt(0.0)])),
+        zopt(reasoning),
+        zopt(zarr(zlit("reasoning.encrypted_content"))),
+        zopt(zstr([.Max(256)])),
+        zopt(Z.Record([zstr([])])),
+        zopt(text),
+        zopt(Z.Bool),
+        zopt(Z.Nullable([zstr([.Min(1), .Max(128)])])),
+        zopt(Z.Num([])),
+        zopt(Z.Num([])),
+        zopt(Z.Bool),
+        zopt(Z.Record([zstr([])])),
+    ]
+    zobj(keys, vals, .Strict)
+}
+
+// ---------------------------------------------------------------------------
+// Media placeholders (antigravityOpenaiMedia.ts)
+// ---------------------------------------------------------------------------
+
+/// `AgOpenaiMedia`: audio and files become text placeholders that survive
+/// the generic converters, and `restore` swaps the blocks back in.
+pub struct AgOpenaiMedia {
+    keys: Vec<str>
+    blocks: Vec<std.json.Value>
+}
+
+/// An empty placeholder table.
+pub fn AgOpenaiMedia.new() -> AgOpenaiMedia {
+    AgOpenaiMedia { keys: [], blocks: [] }
+}
+
+priv fn AgOpenaiMedia.placeholder(mut m: AgOpenaiMedia, mut ids: AgIds, move block: std.json.Value) -> str {
+    let text = "meridian-attachment:${ids.next()}"
+    m.keys.push(text.clone())
+    m.blocks.push(move block)
+    text
+}
+
+priv fn base64_source(media_type: str, data: str) -> std.json.Value {
+    object_of([("type", jtext("base64")), ("media_type", jtext(media_type)), ("data", jtext(data))])
+}
+
+/// `audio(data, format)`.
+pub fn AgOpenaiMedia.audio(mut m: AgOpenaiMedia, mut ids: AgIds, data: str, format: str) -> str {
+    let mime = if format == "wav" { "audio/wav" } else { "audio/mpeg" }
+    m.placeholder(mut ids, object_of([("type", jtext("audio")), ("source", base64_source(mime, data))]))
+}
+
+/// `file(data, title)`: a base64 data URL of a document, audio or video.
+pub fn AgOpenaiMedia.file(mut m: AgOpenaiMedia, mut ids: AgIds, data: str, title: Option<str>) -> str fails { AntigravityError } {
+    // `/^data:([^;,]+);base64,([A-Za-z0-9+/=]+)$/`
+    if !data.starts_with("data:") { fail ag_error("input_file requires a base64 data URL with its media type") }
+    let at: u64 = 5
+    while at < data.len() && data.byte(at) != ';' && data.byte(at) != ',' { at += 1 }
+    if at == 5 || !data[at..].starts_with(";base64,") { fail ag_error("input_file requires a base64 data URL with its media type") }
+    let mime = data[5..at].clone()
+    let bytes = data[at + 8..].clone()
+    if bytes.len() == 0 { fail ag_error("input_file requires a base64 data URL with its media type") }
+    for i in 0..bytes.len() {
+        let c = bytes.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '='
+        if !ok { fail ag_error("input_file requires a base64 data URL with its media type") }
+    }
+    if mime == "application/pdf" || mime == "text/plain" {
+        let block = object_of([("type", jtext("document"))])
+        if title is .Some(t) { obj_set(mut block, "title", jtext(t)) }
+        obj_set(mut block, "source", base64_source(mime, bytes))
+        return m.placeholder(mut ids, block)
+    }
+    if mime == "audio/wav" || mime == "audio/mpeg" || mime == "audio/mp4" || mime == "audio/ogg" || mime == "audio/flac" {
+        return m.placeholder(mut ids, object_of([("type", jtext("audio")), ("source", base64_source(mime, bytes))]))
+    }
+    if mime == "video/mp4" || mime == "video/webm" || mime == "video/quicktime" {
+        return m.placeholder(mut ids, object_of([("type", jtext("video")), ("source", base64_source(mime, bytes))]))
+    }
+    fail ag_error("Unsupported input_file media type: $mime")
+}
+
+priv fn AgOpenaiMedia.lookup(m: AgOpenaiMedia, text: str) -> Option<std.json.Value> {
+    for i in 0..m.keys.len() {
+        if m.keys[i] == text { return .Some(m.blocks[i].clone()) }
+    }
+    .None
+}
+
+/// `text.split(/(meridian-attachment:[a-f0-9-]{36})/g).filter(Boolean)`.
+pub fn split_attachment_markers(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let marker = "meridian-attachment:"
+    let start: u64 = 0
+    let from: u64 = 0
+    loop {
+        let at = text.find_from(marker, from) catch { NotFound => break }
+        let id_from = at + marker.len()
+        let ok = id_from + 36 <= text.len()
+        if ok {
+            for i in id_from..id_from + 36 {
+                let c = text.byte(i)
+                if !((c >= 'a' && c <= 'f') || (c >= '0' && c <= '9') || c == '-') { ok = false }
+            }
+        }
+        if !ok {
+            from = at + 1
+            continue
+        }
+        if at > start { out.push(text[start..at].clone()) }
+        out.push(text[at..id_from + 36].clone())
+        start = id_from + 36
+        from = start
+    }
+    if start < text.len() { out.push(text[start..].clone()) }
+    out
+}
+
+/// `restore(value)`: placeholder text blocks become their blocks again. In
+/// an array, every text block is re-split, so it loses any other members
+/// and an empty one disappears.
+pub fn AgOpenaiMedia.restore(m: AgOpenaiMedia, v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let item = items[i]
+                let is_text = prop_is(item, "type", "text")
+                if is_text {
+                    if text_of(prop(item, "text")) is .Some(t) {
+                        for piece in split_attachment_markers(t) {
+                            out.push(m.lookup(piece) ?? text_block_value(piece))
+                        }
+                        continue
+                    }
+                }
+                out.push(m.restore(item))
+            }
+            blood_meridian.openai.list(move out)
+        }
+        .Object { .. } => {
+            if prop_is(v, "type", "text") {
+                if text_of(prop(v, "text")) is .Some(t) {
+                    if m.lookup(t) is .Some(b) { return b }
+                }
+            }
+            let out = empty_object()
+            for k in own_keys(v) {
+                if v.get_view(k) is .Some(x) { obj_set(mut out, k, m.restore(x)) }
+            }
+            out
+        }
+        other => other.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request preparation (antigravityOpenai.ts:69-170)
+// ---------------------------------------------------------------------------
+
+/// A request that passed the provider-specific schema.
+pub struct AgOpenaiValidated {
+    pub responses: bool
+    /// zod's output.
+    pub data: std.json.Value
+    /// `meridian_tool_grammars` from Responses custom grammar tools.
+    pub grammars: std.json.Value
+}
+
+/// The response id `previous_response_id` names, which the I/O half looks
+/// up in the response store before `ag_openai_prepare`.
+pub fn AgOpenaiValidated.previous_response_id(v: AgOpenaiValidated) -> Option<str> {
+    if !v.responses { return .None }
+    let id = text_of(prop(v.data, "previous_response_id"))
+    if id is .Some(s) {
+        if s.len() > 0 { return id }
+    }
+    .None
+}
+
+/// The schema, alias and grammar steps of `agOpenai`.
+pub fn ag_openai_validate(raw: std.json.Value, responses: bool) -> AgOpenaiValidated fails { AntigravityError } {
+    let z = if responses { responses_schema_z() } else { chat_schema_z() }
+    let parsed = zparse(z, .Some(raw))
+    if parsed.issues.len() > 0 {
+        let parts: Vec<str> = []
+        for i in parsed.issues { parts.push("${i.path_text()}: ${i.message}") }
+        fail ag_error("Unsupported OpenAI request: ${std.text.join(parts, "; ")}")
+    }
+    let data = parsed.value ?? empty_object()
+    let grammars = empty_object()
+    if responses {
+        let names: Vec<str> = []
+        for entry in responses_tools(data) {
+            let alias = entry.0
+            if names.contains(alias) { fail ag_error("Ambiguous or duplicate tool alias: $alias") }
+            names.push(alias.clone())
+        }
+        for entry in responses_tools(data) {
+            let nested = entry.1
+            if !prop_is(nested, "type", "custom") { continue }
+            let format = prop(nested, "format")
+            if !blood_meridian.openai.is_str(prop_opt(format, "type"), "grammar") { continue }
+            let g = object_of([
+                ("syntax", owned_opt(prop_opt(format, "syntax")) ?? .Null),
+                ("definition", owned_opt(prop_opt(format, "definition")) ?? .Null),
+            ])
+            obj_set(mut grammars, entry.2, g)
+        }
+    }
+    AgOpenaiValidated { responses, data, grammars }
+}
+
+/// Every Responses tool with its duplicate-check alias, its definition, and
+/// its grammar alias.
+priv fn responses_tools(data: std.json.Value) -> Vec<(str, std.json.Value, str)> {
+    let out: Vec<(str, std.json.Value, str)> = []
+    let .Some(tools) = prop(data, "tools") else { return out }
+    let .List { items } = tools else { return out }
+    for i in 0..items.len() {
+        let tool = items[i]
+        if prop_is(tool, "type", "namespace") {
+            let ns = text_of(prop(tool, "name")) ?? ""
+            if prop(tool, "tools") is .Some(nested) {
+                if nested is .List { items: inner } {
+                    for k in 0..inner.len() {
+                        let name = text_of(prop(inner[k], "name")) ?? ""
+                        let alias = blood_meridian.openai.tool_alias(.Some(ns), name)
+                        out.push((alias.clone(), inner[k].clone(), alias))
+                    }
+                }
+            }
+        } else {
+            let name = text_of(prop(tool, "name")) ?? ""
+            let alias = if prop_is(tool, "type", "custom") { blood_meridian.openai.tool_alias(.None, name) } else { name.clone() }
+            out.push((alias, tool.clone(), blood_meridian.openai.tool_alias(.None, name)))
+        }
+    }
+    out
+}
+
+/// A stored response the I/O half read for `previous_response_id`.
+pub struct PreviousResponse {
+    pub input: Vec<std.json.Value>
+    pub response: std.json.Value
+}
+
+/// The pure inputs of one `agOpenai` call.
+pub struct AgOpenaiContext {
+    /// `agResponseScope(request.headers)`.
+    pub scope: str
+    /// `x-codex-turn-metadata`.
+    pub codex_metadata: Option<str> = .None
+    pub max_request_mib: u64 = 8
+}
+
+/// Everything `agOpenai` derives before it calls `/v1/messages`.
+pub struct AgOpenaiPrepared {
+    pub responses: bool
+    pub data: std.json.Value
+    /// The Anthropic body for the internal `/v1/messages` request.
+    pub body: std.json.Value
+    /// `parseAgRequest(body)`.
+    pub validated: AgRequest
+    /// The input items a stored response keeps, before placeholders.
+    pub saved_input: Vec<std.json.Value>
+    pub scope: str
+}
+
+priv fn bytes_of(v: std.json.Value) -> u64 { js_json(v).len() }
+
+/// `imagePlaceholder(url)`: an HTTPS URL becomes a data URL that carries a
+/// fresh marker, so the shared converters keep it; `restoreImages` undoes it.
+priv fn image_placeholder(url: str, mut ids: AgIds, mut urls: Vec<(str, str)>) -> str {
+    if !url.starts_with("https://") { return url.clone() }
+    let marker = "meridian-url:${ids.next()}"
+    let data = std.enc.base64_str(std.bytes.of_str(marker), .Standard)
+    urls.push((data.clone(), url.clone()))
+    "data:image/png;base64,$data"
+}
+
+priv fn with_list(v: std.json.Value, key: str, move items: Vec<std.json.Value>) -> std.json.Value {
+    let copy = v.clone()
+    obj_set(mut copy, key, blood_meridian.openai.list(move items))
+    copy
+}
+
+priv fn list_items(v: Option<view std.json.Value>) -> Option<Vec<std.json.Value>> {
+    let .Some(x) = v else { return .None }
+    let .List { items } = x else { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .Some(out)
+}
+
+priv fn restore_images(v: std.json.Value, urls: Vec<(str, str)>) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(restore_images(items[i], urls)) }
+            blood_meridian.openai.list(move out)
+        }
+        .Object { .. } => {
+            if prop_is(v, "type", "image") {
+                let source = prop(v, "source")
+                if is_record(source) {
+                    if text_of(prop_opt(source, "data")) is .Some(d) {
+                        for u in urls {
+                            if u.0 == d {
+                                let src = object_of([("type", jtext("url")), ("url", jtext(u.1))])
+                                return object_of([("type", jtext("image")), ("source", src)])
+                            }
+                        }
+                    }
+                }
+            }
+            let out = empty_object()
+            for k in own_keys(v) {
+                if v.get_view(k) is .Some(x) { obj_set(mut out, k, restore_images(x, urls)) }
+            }
+            out
+        }
+        other => other.clone(),
+    }
+}
+
+priv fn js_failure(e: blood_meridian.openai.JsTypeError) -> AntigravityError {
+    ag_error_with(e.message, 500, "api_error")
+}
+
+/// `agOpenai` from validation to `parseAgRequest(body)`. `previous` is the
+/// stored response for `previous_response_id`, which the caller has already
+/// read (a miss is the store's 404).
+pub fn ag_openai_prepare(move v: AgOpenaiValidated, previous: Option<PreviousResponse>, ctx: AgOpenaiContext, mut ids: AgIds) -> AgOpenaiPrepared fails { AntigravityError } {
+    let data = v.data
+    let responses = v.responses
+    let max_bytes = ctx.max_request_mib * 1024 * 1024
+    let saved_input: Vec<std.json.Value> = []
+    if responses {
+        let incoming: Vec<std.json.Value> = []
+        if prop(data, "input") is .Some(input) {
+            match input {
+                .Str(s) => incoming.push(object_of([("role", jtext("user")), ("content", jtext(s))])),
+                .List { items } => { for i in 0..items.len() { incoming.push(items[i].clone()) } }
+                _ => {}
+            }
+        }
+        let combined: Vec<std.json.Value> = []
+        let has_previous = (text_of(prop(data, "previous_response_id")) ?? "").len() > 0
+        if has_previous {
+            if previous is .Some(p) {
+                for x in p.input { combined.push(x.clone()) }
+                let .Some(out) = list_items(prop(p.response, "output")) else {
+                    fail ag_error_with("Stored response output is not an array", 500, "api_error")
+                }
+                for x in move out { combined.push(x) }
+            }
+        }
+        for x in move incoming { combined.push(x) }
+        let combined_json = blood_meridian.openai.list(combined.clone())
+        if has_previous {
+            if bytes_of(combined_json) > max_bytes {
+                fail ag_error_status("Expanded Responses history exceeds ${ctx.max_request_mib} MiB; send compacted full input without previous_response_id or raise MERIDIAN_AGY_MAX_REQUEST_MIB", 413)
+            }
+        } else if prop(data, "input") is .Some(input) {
+            if bytes_of(input) > max_bytes {
+                fail ag_error_status("Request exceeds ${ctx.max_request_mib} MiB; compact the conversation or raise MERIDIAN_AGY_MAX_REQUEST_MIB", 413)
+            }
+        }
+        let reparsed = zparse(responses_input_z(), .Some(combined_json))
+        if reparsed.issues.len() > 0 {
+            // Upstream lets zod's own error escape here (a 500).
+            let parts: Vec<str> = []
+            for i in reparsed.issues { parts.push("${i.path_text()}: ${i.message}") }
+            fail ag_error_with(std.text.join(parts, "; "), 500, "api_error")
+        }
+        obj_set(mut data, "input", reparsed.value ?? blood_meridian.openai.empty_list())
+        saved_input = combined
+    }
+    // Image URLs become placeholders until the request is validated.
+    let urls: Vec<(str, str)> = []
+    if !responses {
+        let ms = list_items(prop(data, "messages")) ?? []
+        let out: Vec<std.json.Value> = []
+        for m in ms {
+            let parts = list_items(prop(m, "content"))
+            if parts is .Some(ps) {
+                let next: Vec<std.json.Value> = []
+                for p in ps {
+                    if prop_is(p, "type", "image_url") {
+                        let image = owned_opt(prop(p, "image_url")) ?? empty_object()
+                        let url = text_of(prop(image, "url")) ?? ""
+                        obj_set(mut image, "url", jtext(image_placeholder(url, mut ids, mut urls)))
+                        let copy = p.clone()
+                        obj_set(mut copy, "image_url", image)
+                        next.push(copy)
+                    } else {
+                        next.push(p.clone())
+                    }
+                }
+                out.push(with_list(m, "content", next))
+            } else {
+                out.push(m.clone())
+            }
+        }
+        obj_set(mut data, "messages", blood_meridian.openai.list(move out))
+    } else if list_items(prop(data, "input")) is .Some(items) {
+        let out: Vec<std.json.Value> = []
+        for item in items {
+            let key = if prop(item, "content").is_some() { "content" } else if prop(item, "output").is_some() { "output" } else { "" }
+            let parts: Option<Vec<std.json.Value>> = if key.len() > 0 { list_items(prop(item, key)) } else { .None }
+            if parts is .Some(ps) {
+                let next: Vec<std.json.Value> = []
+                for p in ps {
+                    if prop_is(p, "type", "input_image") {
+                        let url = text_of(prop(p, "image_url")) ?? ""
+                        let copy = p.clone()
+                        obj_set(mut copy, "image_url", jtext(image_placeholder(url, mut ids, mut urls)))
+                        next.push(copy)
+                    } else {
+                        next.push(p.clone())
+                    }
+                }
+                out.push(with_list(item, key, next))
+            } else {
+                out.push(item.clone())
+            }
+        }
+        obj_set(mut data, "input", blood_meridian.openai.list(move out))
+    }
+    // Audio and files become placeholder text for the shared converters.
+    let media = AgOpenaiMedia.new()
+    let translated_opt: Option<std.json.Value> = .None
+    if !responses {
+        let chat = data.clone()
+        let ms = list_items(prop(data, "messages")) ?? []
+        let out: Vec<std.json.Value> = []
+        for m in ms {
+            let copy = m.clone()
+            if list_items(prop(m, "content")) is .Some(ps) {
+                let next: Vec<std.json.Value> = []
+                for p in ps {
+                    if prop_is(p, "type", "input_audio") {
+                        let audio = prop(p, "input_audio")
+                        let text = media.audio(mut ids, text_of(prop_opt(audio, "data")) ?? "", text_of(prop_opt(audio, "format")) ?? "")
+                        next.push(text_block_value(text))
+                    } else {
+                        next.push(p.clone())
+                    }
+                }
+                obj_set(mut copy, "content", blood_meridian.openai.list(move next))
+            } else if blood_meridian.openai.nullish(prop(m, "content")) {
+                // `content: message.content ?? ""` for the converter.
+                obj_set(mut copy, "content", jtext(""))
+            }
+            out.push(copy)
+        }
+        obj_set(mut chat, "messages", blood_meridian.openai.list(move out))
+        let options = blood_meridian.openai.ChatOptions { preserve_conversation_history: true, preserve_thinking_text: true }
+        translated_opt = blood_meridian.openai.chat_request_to_anthropic(chat, options) catch { e => fail js_failure(e) }
+    } else {
+        let resp = data.clone()
+        if list_items(prop(data, "input")) is .Some(items) {
+            let out: Vec<std.json.Value> = []
+            for item in items {
+                if prop(item, "content") is .Some(c) {
+                    if c is .Str(_) {
+                        out.push(item.clone())
+                    } else {
+                        let parts = list_items(.Some(c)) ?? []
+                        out.push(with_list(item, "content", normalize_parts(parts, mut media, mut ids)?))
+                    }
+                } else if prop_is(item, "type", "function_call_output") {
+                    if list_items(prop(item, "output")) is .Some(parts) {
+                        out.push(with_list(item, "output", normalize_parts(parts, mut media, mut ids)?))
+                    } else {
+                        out.push(item.clone())
+                    }
+                } else {
+                    out.push(item.clone())
+                }
+            }
+            obj_set(mut resp, "input", blood_meridian.openai.list(move out))
+        }
+        translated_opt = blood_meridian.openai.responses_request_to_anthropic(resp) catch { e => fail js_failure(e) }
+    }
+    let .Some(translated) = translated_opt else { fail ag_error("OpenAI request has no supported conversation") }
+    // Assistant turns with tool calls drop their empty text blocks.
+    let tmsgs = list_items(prop(translated, "messages")) ?? []
+    let cleaned: Vec<std.json.Value> = []
+    for m in tmsgs {
+        let blocks = list_items(prop(m, "content"))
+        let has_use = false
+        if blocks is .Some(bs) { for b in bs { if prop_is(b, "type", "tool_use") { has_use = true } } }
+        if prop_is(m, "role", "assistant") && has_use {
+            let kept: Vec<std.json.Value> = []
+            for b in blocks ?? [] {
+                if prop_is(b, "type", "text") && blood_meridian.openai.is_str(prop(b, "text"), "") { continue }
+                kept.push(b.clone())
+            }
+            cleaned.push(with_list(m, "content", kept))
+        } else {
+            cleaned.push(m.clone())
+        }
+    }
+    // Tool choice.
+    let selection = prop(data, "tool_choice")
+    let tool_choice = object_of([("type", jtext("auto"))])
+    if selection is .Some(sel) {
+        match sel {
+            .Str(s) => {
+                if s == "none" { tool_choice = object_of([("type", jtext("none"))]) }
+                if s == "required" { tool_choice = object_of([("type", jtext("any"))]) }
+            }
+            .Object { .. } => {
+                let name: Option<str> = .None
+                if prop(sel, "function") is .Some(f) {
+                    name = text_of(prop(f, "name"))
+                } else {
+                    let ns = text_of(prop(sel, "namespace"))
+                    let truthy_ns = if ns is .Some(n) { n.len() > 0 } else { false }
+                    let n = text_of(prop(sel, "name")) ?? ""
+                    if truthy_ns || prop_is(sel, "type", "custom") {
+                        let ns_text = ns ?? ""
+                        name = .Some(blood_meridian.openai.tool_alias(.Some(ns_text), n))
+                    } else {
+                        name = .Some(n)
+                    }
+                }
+                tool_choice = object_of([("type", jtext("tool"))])
+                if name is .Some(n) { obj_set(mut tool_choice, "name", jtext(n)) }
+            }
+            _ => {}
+        }
+    }
+    if prop(data, "parallel_tool_calls") == .Some(.Bool(false)) && !prop_is(tool_choice, "type", "none") {
+        obj_set(mut tool_choice, "disable_parallel_tool_use", .Bool(true))
+    }
+    let effort: Option<str> = if responses {
+        text_of(prop_opt(prop(data, "reasoning"), "effort"))
+    } else {
+        text_of(prop(data, "reasoning_effort"))
+    }
+    let output_format: Option<std.json.Value> = if responses { owned_opt(prop_opt(prop(data, "text"), "format")) } else { .None }
+    // The body for /v1/messages.
+    let body = translated.clone()
+    if own_keys(v.grammars).len() > 0 { obj_set(mut body, "meridian_tool_grammars", v.grammars.clone()) }
+    if responses {
+        let identity = blood_meridian.openai.codex_thread_identity(data, ctx.codex_metadata)
+        if identity.session_key is .Some(k) {
+            obj_set(mut body, "meridian_session_key", jtext(k))
+        } else {
+            obj_delete(mut body, "meridian_session_key")
+        }
+    }
+    let restored = media.restore(restore_images(blood_meridian.openai.list(move cleaned), urls))
+    obj_set(mut body, "messages", restored)
+    obj_set(mut body, "tool_choice", tool_choice)
+    if !responses {
+        if prop(data, "stop") is .Some(stop) {
+            let list_v = if stop is .Str(_) { blood_meridian.openai.list([stop.to_owned()]) } else { stop.to_owned() }
+            obj_set(mut body, "stop_sequences", list_v)
+        }
+    }
+    let config = obj_merge(prop(translated, "output_config"), .None)
+    if effort is .Some(e) {
+        if e.len() > 0 { obj_set(mut config, "effort", jtext(e)) }
+    }
+    if output_format is .Some(f) {
+        if prop_is(f, "type", "json_schema") {
+            let schema = owned_opt(prop(f, "schema")) ?? .Null
+            obj_set(mut config, "format", object_of([("type", jtext("json_schema")), ("schema", schema)]))
+        }
+    }
+    obj_set(mut body, "output_config", config)
+    let validated = parse_ag_request(body, false, .None)?
+    AgOpenaiPrepared { responses, data, body, validated, saved_input, scope: ctx.scope.clone() }
+}
+
+priv fn normalize_parts(parts: Vec<std.json.Value>, mut media: AgOpenaiMedia, mut ids: AgIds) -> Vec<std.json.Value> fails { AntigravityError } {
+    let out: Vec<std.json.Value> = []
+    for p in parts {
+        if prop_is(p, "type", "input_audio") {
+            let audio = prop(p, "input_audio")
+            let text = media.audio(mut ids, text_of(prop_opt(audio, "data")) ?? "", text_of(prop_opt(audio, "format")) ?? "")
+            out.push(object_of([("type", jtext("input_text")), ("text", jtext(text))]))
+        } else if prop_is(p, "type", "input_file") {
+            let text = media.file(mut ids, text_of(prop(p, "file_data")) ?? "", text_of(prop(p, "filename")))?
+            out.push(object_of([("type", jtext("input_text")), ("text", jtext(text))]))
+        } else {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// The background checks of `agOpenai` before it queues a job: `.None` when
+/// the request runs in the foreground.
+pub fn ag_openai_background_check(p: AgOpenaiPrepared, jobs_available: bool) -> bool fails { AntigravityError } {
+    if !p.responses { return false }
+    if prop(p.data, "background") != .Some(.Bool(true)) { return false }
+    if !jobs_available { fail ag_error_status("Background response service unavailable", 503) }
+    if prop(p.data, "store") == .Some(.Bool(false)) { fail ag_error("Background responses require store: true") }
+    true
+}
+
+/// `decorate(value)`: the Responses request fields echoed on a response.
+pub fn ag_openai_decorate(p: AgOpenaiPrepared, move value: std.json.Value, background: bool) -> std.json.Value {
+    if !p.responses { return value }
+    let out = value
+    let d = p.data
+    obj_set(mut out, "background", .Bool(background))
+    obj_set(mut out, "store", .Bool(prop(d, "store") != .Some(.Bool(false))))
+    obj_set(mut out, "previous_response_id", owned_opt(prop(d, "previous_response_id")) ?? .Null)
+    obj_set(mut out, "instructions", owned_opt(prop(d, "instructions")) ?? .Null)
+    obj_set(mut out, "metadata", owned_opt(prop(d, "metadata")) ?? empty_object())
+    obj_set(mut out, "tools", owned_opt(prop(d, "tools")) ?? blood_meridian.openai.empty_list())
+    obj_set(mut out, "tool_choice", owned_opt(prop(d, "tool_choice")) ?? jtext("auto"))
+    obj_set(mut out, "parallel_tool_calls", owned_opt(prop(d, "parallel_tool_calls")) ?? .Bool(true))
+    out
+}
+
+/// Whether a terminal Responses result is written to the store.
+pub fn AgOpenaiPrepared.stores(p: AgOpenaiPrepared) -> bool {
+    p.responses && prop(p.data, "store") != .Some(.Bool(false))
+}
+
+/// The translation context of one response: ids from the I/O half.
+pub struct AgOpenaiIds {
+    /// `execution.id`, or `resp_agy_` and a dashless UUID.
+    pub response_id: str
+    /// `chatcmpl-agy-` and a UUID.
+    pub completion_id: str
+    /// `Math.floor(Date.now() / 1000)`.
+    pub created: u64
+}
+
+/// The ids `agOpenai` mints: `execution_id` when the job runner supplied one.
+pub fn ag_openai_ids(execution_id: Option<str>, mut ids: AgIds, now_ms: u64) -> AgOpenaiIds {
+    let response_id = if execution_id is .Some(id) { id.clone() } else { "resp_agy_${ids.next().replace("-", "")}" }
+    AgOpenaiIds { response_id, completion_id: "chatcmpl-agy-${ids.next()}", created: now_ms / 1000 }
+}
+
+priv fn model_of(p: AgOpenaiPrepared) -> str { text_of(prop(p.data, "model")) ?? "" }
+
+/// The non-streaming client body from the upstream Anthropic JSON.
+pub fn ag_openai_response(p: AgOpenaiPrepared, value: std.json.Value, i: AgOpenaiIds, background: bool) -> std.json.Value fails { AntigravityError } {
+    if p.responses {
+        let aliases = blood_meridian.openai.tool_aliases(prop(p.data, "tools")) catch { e => fail js_failure(e) }
+        let rctx = blood_meridian.openai.ResponsesContext { response_id: i.response_id.clone(), model: model_of(p), created: i.created, tool_aliases: aliases }
+        let out = blood_meridian.openai.responses_from_anthropic(value, rctx) catch { e => fail js_failure(e) }
+        return ag_openai_decorate(p, out, background)
+    }
+    blood_meridian.openai.chat_response_from_anthropic(value, i.completion_id, model_of(p), i.created, .None) catch { e => fail js_failure(e) }
+}
+
+/// A store write the stream asks the I/O half to perform:
+/// `store.put(responseId, scope, savedInput, response, events)`.
+pub struct AgStorePut {
+    pub id: str
+    pub response: std.json.Value
+    pub events: Vec<std.json.Value>
+}
+
+/// The streaming transformer of `agOpenai` (antigravityOpenai.ts:173-215):
+/// Anthropic SSE text in, client SSE text out.
+pub struct AgOpenaiStream {
+    responses: bool
+    pending: str = ""
+    failed: bool = false
+    finished: bool = false
+    chat: blood_meridian.openai.ChatStream
+    resp: blood_meridian.openai.ResponsesStream
+    log: Vec<std.json.Value>
+    log_bytes: u64 = 0
+    response_id: str
+    stores: bool
+    prepared: AgOpenaiPrepared
+    background: bool
+}
+
+/// A transformer for one response.
+pub fn AgOpenaiStream.new(move p: AgOpenaiPrepared, i: AgOpenaiIds, background: bool) -> AgOpenaiStream fails { AntigravityError } {
+    let model = model_of(p)
+    let include_usage = blood_meridian.openai.truthy(prop_opt(prop(p.data, "stream_options"), "include_usage"))
+    let chat = blood_meridian.openai.ChatStream.new(blood_meridian.openai.ChatStreamContext { completion_id: i.completion_id.clone(), model: model.clone(), created: i.created, include_usage })
+    let aliases = if p.responses {
+        blood_meridian.openai.tool_aliases(prop(p.data, "tools")) catch { e => fail js_failure(e) }
+    } else { blood_meridian.openai.ToolAliases.new() }
+    let resp = blood_meridian.openai.ResponsesStream.new(blood_meridian.openai.ResponsesContext { response_id: i.response_id.clone(), model, created: i.created, tool_aliases: aliases })
+    let stores = p.stores()
+    AgOpenaiStream { responses: p.responses, chat, resp, log: [], response_id: i.response_id.clone(), stores, prepared: p, background }
+}
+
+/// What one chunk produced.
+pub struct AgStreamOutput {
+    pub text: str
+    pub puts: Vec<AgStorePut>
+}
+
+/// A stream failure upstream raises as a plain `Error` (or a `SyntaxError`
+/// from `JSON.parse`), which aborts the client stream.
+@derive(Eq, Show)
+pub struct AgStreamError {
+    pub message: str
+}
+
+priv fn is_terminal_event(e: str) -> bool {
+    e == "response.completed" || e == "response.incomplete"
+}
+
+/// `transform(chunk)`.
+pub fn AgOpenaiStream.feed(mut s: AgOpenaiStream, chunk: str) -> AgStreamOutput fails { AgStreamError } {
+    let out = AgStreamOutput { text: "", puts: [] }
+    s.pending.push(chunk)
+    if utf16_len(s.pending) > 1024 * 1024 { fail AgStreamError { message: "OpenAI stream frame exceeded 1 MiB" } }
+    loop {
+        let boundary = s.pending.find("\n\n") catch { NotFound => break }
+        let frame = s.pending[0..boundary].clone()
+        s.pending = s.pending[boundary + 2..].clone()
+        let line: Option<str> = .None
+        for l in frame.split("\n") {
+            if l.starts_with("data: ") {
+                line = .Some(l.clone())
+                break
+            }
+        }
+        let .Some(data_line) = line else { continue }
+        let event = blood_meridian.openai.parse(data_line[6..]) catch { std.json.Bad { .. } => fail AgStreamError { message: "Unexpected token in JSON" } }
+        let kind = text_of(prop(event, "type")) ?? ""
+        if kind == "message_stop" { s.finished = true }
+        if kind == "error" {
+            s.failed = true
+            let err = object_of([("type", jtext("error"))])
+            if prop(event, "error") is .Some(e) { obj_set(mut err, "error", e.to_owned()) }
+            out.text.push("event: error\ndata: ${js_json(err)}\n\n")
+        } else if s.responses {
+            for item in s.resp.translate(event) {
+                let data = item.data.clone()
+                s.log_bytes += js_json(data).len()
+                if s.log_bytes > 8 * 1024 * 1024 || s.log.len() >= 50000 {
+                    fail AgStreamError { message: "Response event log exceeds its budget" }
+                }
+                // The log holds the event object itself, so it sees the decoration below.
+                let terminal = !s.failed && is_terminal_event(item.event)
+                let first_put: Option<AgStorePut> = .None
+                if prop(data, "response").is_some() {
+                    let response = owned_opt(prop(data, "response")) ?? .Null
+                    let decorated = ag_openai_decorate(s.prepared, response, s.background)
+                    if terminal && s.stores {
+                        first_put = .Some(AgStorePut { id: text_of(prop(decorated, "id")) ?? "", response: decorated.clone(), events: [] })
+                    }
+                    obj_set(mut data, "response", decorated)
+                }
+                s.log.push(data.clone())
+                if first_put is .Some(fp) {
+                    out.puts.push(AgStorePut { id: fp.id.clone(), response: fp.response.clone(), events: s.log.clone() })
+                }
+                if s.stores && terminal {
+                    let response = owned_opt(prop(data, "response")) ?? .Null
+                    out.puts.push(AgStorePut { id: s.response_id.clone(), response, events: s.log.clone() })
+                }
+                out.text.push("event: ${item.event}\ndata: ${js_json(data)}\n\n")
+            }
+        } else {
+            if s.chat.translate(event) is .Some(c) { out.text.push("data: ${js_json(c)}\n\n") }
+            if kind == "message_stop" {
+                if s.chat.usage_chunk() is .Some(u) { out.text.push("data: ${js_json(u)}\n\n") }
+                out.text.push("data: [DONE]\n\n")
+            }
+        }
+    }
+    out
+}
+
+/// `flush()`: the stream must end on a complete frame after `message_stop`.
+pub fn AgOpenaiStream.flush(s: AgOpenaiStream) fails { AgStreamError } {
+    if blood_meridian.openai.js_trim(s.pending).len() > 0 { fail AgStreamError { message: "Incomplete upstream SSE frame" } }
+    if !s.finished && !s.failed { fail AgStreamError { message: "Upstream stream ended before message_stop" } }
+}
+
+/// The SSE response headers of a streaming OpenAI answer.
+pub fn ag_openai_stream_headers() -> Vec<(str, str)> {
+    [("content-type", "text/event-stream"), ("cache-control", "no-cache"), ("x-accel-buffering", "no")]
+}

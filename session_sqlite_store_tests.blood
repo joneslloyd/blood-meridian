@@ -1,0 +1,402 @@
+namespace blood_meridian.session
+
+// Upstream's SQLite bookkeeping unit tests, ported case by case. Each test
+// names its upstream file and case; the scenarios are reduced to what the
+// Blood store interface exposes.
+
+priv fn bk_gen(mut c: BkConn, key: str) -> str needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    match c.lookup_shared_session(key)? {
+        .Found { generation, .. } => generation
+        .Missing { generation, .. } => generation ?? ""
+    }
+}
+
+priv fn bk_route_gen(mut c: BkConn, route: str) -> str needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    c.lookup_priority_assignment(route)?.generation
+}
+
+priv fn bk_test_publish(mut c: BkConn, key: str, route: str, owner: Option<str>) -> Option<PriorityStoreResult> needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let a = PriorityStoreArgs {
+        key: key.clone()
+        claude_session_id: "sdk-$key"
+        message_count: 2.0
+        lineage_hash: "lineage"
+        message_hashes: ["a", "b"]
+        message_block_hashes: [["a"], ["b"]]
+        expected_mapping_generation: bk_gen(mut c, key)?
+        attempt_owner_token: owner.clone()
+        priority: PriorityPublication {
+            route_key: route.clone()
+            profile_id: "p"
+            last_human_turn_digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            last_human_turn_issued_at: 1
+            expected_assignment_generation: bk_route_gen(mut c, route)?
+        }
+    }
+    c.store_shared_session_and_priority_assignment(a)?
+}
+
+priv fn bk_count(db: str, sql: str) -> i64 needs { std.sys.Fs } fails { BkFailure } {
+    let d = bsqlite.Database.open(db) catch {
+        e => fail bk_sql_failure(e)
+    }
+    let r = try bk_get(mut d, sql, [])
+    bk_close(move d)
+    let row = r?
+    if row is .Some(x) { x.first().as_i64() ?? -1 } else { -1 }
+}
+
+// --- bookkeeping-store-contract.test.ts ---
+
+priv fn bk_case_nul(mut c: BkConn) needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let bad = c.store_shared_session(StoreSessionArgs { key: "k\u{0}", claude_session_id: "sdk" }) catch {
+        BkFailure { kind, .. } => {
+            assert kind == BkKind.Input
+            .Some("refused")
+        }
+    }
+    assert bad == .Some("refused")
+    let loc = c.store_shared_session(StoreSessionArgs { key: "k", claude_session_id: "sdk", current_transcript: .Some(TranscriptLocator { session_id: "sdk", config_dir: "/tmp/a\u{0}b" }) }) catch {
+        BkFailure { kind, .. } => {
+            assert kind == BkKind.Input
+            .Some("refused")
+        }
+    }
+    assert loc == .Some("refused")
+    assert c.lookup_shared_session("k")? is .Missing { .. }
+    assert c.list_stored_sessions()?.is_empty()
+}
+
+// --- bookkeeping-store-mutations.test.ts ---
+
+priv fn bk_case_store_cas(mut c: BkConn) needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let absent = bk_gen(mut c, "key")?
+    assert absent == "a:${key_digest("key")}:0"
+    let first = c.store_shared_session(StoreSessionArgs { key: "key", claude_session_id: "one", expected_generation: .Clear })?
+    assert first is .Some(g) && g.starts_with("p:${key_digest("key")}:")
+    // Null expects absence at slot 0: a present key refuses.
+    assert c.store_shared_session(StoreSessionArgs { key: "key", claude_session_id: "two", expected_generation: .Clear })?.is_none()
+    assert c.store_shared_session(StoreSessionArgs { key: "key", claude_session_id: "two", expected_generation: .Set("stale") })?.is_none()
+    let exact = c.store_shared_session(StoreSessionArgs { key: "key", claude_session_id: "two", expected_generation: .Set(first.clone() ?? "") })?
+    assert exact.is_some() && exact != first
+    let .Found { session, .. } = c.lookup_shared_session("key")? else {
+        fail bk_fail(.Failed, "missing")
+    }
+    // Replacement lineage keeps the replaced Claude session.
+    assert obj_str(session, "claudeSessionId") == .Some("two")
+    assert obj_str(session, "previousClaudeSessionId") == .Some("one")
+    assert obj_num(session, "revision") == .Some(2.0)
+}
+
+priv fn bk_case_evict(mut c: BkConn) needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    assert c.evict_shared_session("absent", .None)?
+    let route_owner = bk_test_publish(mut c, "key", "route", .None)?
+    assert route_owner.is_some()
+    let claim = c.claim_priority_attempt("route", bk_route_gen(mut c, "route")?, .Some(PriorityAttemptTurn { turn_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", issued_at: 5 }))?
+    assert claim.is_some()
+    assert !c.evict_shared_session("key", .Some("stale"))?
+    assert c.evict_shared_session("key", .Some(bk_gen(mut c, "key")?))?
+    // Removal advances the key's absence slot.
+    assert bk_gen(mut c, "key")? == "a:${key_digest("key")}:1"
+    // The route and its pending attempt survive the mapping's eviction.
+    let l = c.lookup_priority_assignment("route")?
+    assert l.assignment.is_some() && l.attempt.is_some()
+}
+
+priv fn bk_case_refresh_routes(mut c: BkConn) needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let p = bk_test_publish(mut c, "key", "route", .None)?
+    let .Some(r) = p else {
+        fail bk_fail(.Failed, "publish")
+    }
+    let g = c.store_shared_session(StoreSessionArgs { key: "key", claude_session_id: "sdk-key", expected_generation: .Set(r.mapping_generation.clone()) })?
+    let l = c.lookup_priority_assignment("route")?
+    assert l.assignment is .Some(a) && g is .Some(x) && x == a.mapping_generation
+    assert l.generation != r.assignment_generation
+}
+
+priv fn bk_case_claim(mut c: BkConn) needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let bad = c.claim_priority_attempt("route", bk_route_gen(mut c, "route")?, .Some(PriorityAttemptTurn { turn_id: "short", issued_at: 1 })) catch {
+        BkFailure { kind, .. } => {
+            assert kind == BkKind.Input
+            .Some("refused")
+        }
+    }
+    assert bad == .Some("refused")
+    assert c.claim_priority_attempt("route", "stale", .None)?.is_none()
+    let t1 = PriorityAttemptTurn { turn_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", issued_at: 5 }
+    let first = c.claim_priority_attempt("route", bk_route_gen(mut c, "route")?, .Some(t1))?
+    assert first.is_some()
+    // With an attempt present, an older or equal turn is below the floor.
+    let same = PriorityAttemptTurn { turn_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", issued_at: 5 }
+    assert c.claim_priority_attempt("route", bk_route_gen(mut c, "route")?, .Some(same))?.is_none()
+    let newer = PriorityAttemptTurn { turn_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", issued_at: 6 }
+    let second = c.claim_priority_attempt("route", bk_route_gen(mut c, "route")?, .Some(newer))?
+    assert second.is_some()
+    // The superseded pending turn became the blocker.
+    let l = c.lookup_priority_assignment("route")?
+    assert l.attempt is .Some(t) && t.blocked && t.blocked_turn_issued_at == .Some(5) && t.pending_turn_issued_at == .Some(6)
+    c.config.limits.max_priority_attempts = 1
+    assert c.claim_priority_attempt("other", bk_route_gen(mut c, "other")?, .None)?.is_none()
+}
+
+priv fn bk_case_release(mut c: BkConn) needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let .Some(owner) = c.claim_priority_attempt("route", bk_route_gen(mut c, "route")?, .None)? else {
+        fail bk_fail(.Failed, "claim")
+    }
+    assert !c.settle_priority_attempt("route", "not-a-uuid", false)?
+    assert !c.settle_priority_attempt("route", "11111111-1111-4111-8111-111111111111", false)?
+    assert !c.settle_priority_attempt("missing", owner, false)?
+    assert c.settle_priority_attempt("route", owner, false)?
+    // A clean (unblocked) attempt is deleted on release.
+    assert c.lookup_priority_assignment("route")?.attempt.is_none()
+    assert !c.settle_priority_attempt("route", owner, false)?
+}
+
+priv fn bk_case_clear(mut c: BkConn, db: str) needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let _ = bk_test_publish(mut c, "a", "route", .None)?
+    let _ = bk_test_publish(mut c, "b", "route", .None)?
+    let _ = c.claim_priority_attempt("other", bk_route_gen(mut c, "other")?, .None)?
+    c.clear_shared_sessions()?
+    assert c.list_stored_sessions()?.is_empty()
+    assert c.lookup_priority_assignment("route")?.assignment.is_none()
+    assert bk_count(db, "SELECT count(*) FROM mapping_history")? == 0
+    assert bk_count(db, "SELECT count(*) FROM mapping_pins")? == 0
+    assert bk_count(db, "SELECT count(*) FROM priority_rollbacks")? == 0
+    assert bk_count(db, "SELECT count(*) FROM priority_attempts")? == 0
+    assert bk_gen(mut c, "a")? == "a:${key_digest("a")}:1"
+    assert bk_route_gen(mut c, "route")? == "a:${key_digest("priority:route")}:${bk_count(db, "SELECT counter FROM fence_slots WHERE namespace='store' AND slot='${key_slot("priority:route")}'")?}"
+}
+
+priv fn bk_case_attach(mut c: BkConn, dir: str) needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let l = TranscriptLocator { session_id: "sdk", config_dir: dir.clone() }
+    assert c.attach_shared_transcript_locator("missing", "sdk", l, .None)?.is_none()
+    let g = c.store_shared_session(StoreSessionArgs { key: "k", claude_session_id: "sdk" })?
+    // Upstream refuses a locator for another session before its transaction.
+    let other = TranscriptLocator { session_id: "other", config_dir: dir.clone() }
+    assert c.attach_shared_transcript_locator("k", "other", other, .None)?.is_none()
+    assert c.attach_shared_transcript_locator("k", "sdk", l, .Some("stale"))?.is_none()
+    let attached = c.attach_shared_transcript_locator("k", "sdk", l, g)?
+    assert attached.is_some() && attached != g
+    // Attaching the same locator again is an exact no-op.
+    assert c.attach_shared_transcript_locator("k", "sdk", l, attached)? == attached
+    assert c.transcript_pins()?.len() == 1
+}
+
+priv fn bk_case_rollback(mut c: BkConn) needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let .Some(seed) = bk_test_publish(mut c, "fallback", "route", .None)? else {
+        fail bk_fail(.Failed, "seed")
+    }
+    let .Some(p) = bk_test_publish(mut c, "promoted", "route", .None)? else {
+        fail bk_fail(.Failed, "publish")
+    }
+    assert p.previous_assignment is .Some(a) && a.mapping_key == "fallback"
+    // The fallback is rollback-protected until settlement.
+    assert !c.evict_shared_session("fallback", .None)?
+    let args = PriorityRollbackArgs { key: "promoted", route_key: "route", expected_mapping_generation: p.mapping_generation.clone(), expected_assignment_generation: p.assignment_generation.clone(), previous_mapping: p.previous_mapping.clone(), previous_assignment: p.previous_assignment.clone() }
+    let r = c.rollback_shared_session_and_priority_assignment(args, .Plain)?
+    assert r is .Some(x) && x.restored_mapping.is_none() && x.restored_assignment is .Some(a) && a.mapping_generation == seed.mapping_generation
+    assert c.lookup_shared_session("promoted")? is .Missing { .. }
+    assert c.evict_shared_session("fallback", .None)?
+}
+
+// --- bookkeeping-schema.test.ts and bookkeeping-runtime.test.ts ---
+
+test "bookkeeping-store-contract.test.ts: rejects scalar NUL before SQL writes, including locator paths" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = BkConn.open(BkConfig { dir })?
+        let r = try bk_case_nul(mut c)
+        c.close()
+        r?
+    }
+}
+
+test "bookkeeping-store-mutations.test.ts: store: absent/null, exact/stale/present CAS and replacement lineage" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = BkConn.open(BkConfig { dir })?
+        let r = try bk_case_store_cas(mut c)
+        c.close()
+        r?
+    }
+}
+
+test "bookkeeping-store-mutations.test.ts: evict: absent no-op, stale/protected false; keeps assignment and attempt" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = BkConn.open(BkConfig { dir })?
+        let r = try bk_case_evict(mut c)
+        c.close()
+        r?
+    }
+}
+
+test "bookkeeping-store-mutations.test.ts: store: route generations refresh" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = BkConn.open(BkConfig { dir })?
+        let r = try bk_case_refresh_routes(mut c)
+        c.close()
+        r?
+    }
+}
+
+test "bookkeeping-store-mutations.test.ts: claim: generation, floor, capacity, input validation and newer pending supersession" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = BkConn.open(BkConfig { dir })?
+        let r = try bk_case_claim(mut c)
+        c.close()
+        r?
+    }
+}
+
+test "bookkeeping-store-mutations.test.ts: release: invalid/missing/stale token false; deletes clean attempt" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = BkConn.open(BkConfig { dir })?
+        let r = try bk_case_release(mut c)
+        c.close()
+        r?
+    }
+}
+
+test "bookkeeping-store-mutations.test.ts: clear: removes mapping/history/pins/routes/rollbacks/attempts and advances slots" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = BkConn.open(BkConfig { dir: dir.clone() })?
+        let r = try bk_case_clear(mut c, std.path.join(c.dir, BK_FILENAME))
+        c.close()
+        r?
+    }
+}
+
+test "bookkeeping-store-mutations.test.ts: attach: missing/id/generation false; exact no-op and pins" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = BkConn.open(BkConfig { dir })?
+        let r = try bk_case_attach(mut c, c.dir.clone())
+        c.close()
+        r?
+    }
+}
+
+test "bookkeeping-store-mutations.test.ts: rollback: restore prior route with fresh authorities" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = BkConn.open(BkConfig { dir })?
+        let r = try bk_case_rollback(mut c)
+        c.close()
+        r?
+    }
+}
+
+test "bookkeeping-schema.test.ts: fails closed on schema/counter mismatch" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = BkConn.open(BkConfig { dir: dir.clone() })?
+        let db = std.path.join(c.dir, BK_FILENAME)
+        c.close()
+        let raw = bsqlite.Database.open_rw(db) catch {
+            e => fail bk_sql_failure(e)
+        }
+        let r = try bk_exec(mut raw, "UPDATE bookkeeping_counts SET value=value+1 WHERE kind='mappings'")
+        bk_close(move raw)
+        r?
+        let refused = try BkConn.open(BkConfig { dir })
+        match move refused {
+            .Ok(again) => {
+                again.close()
+                assert false
+            }
+            .Err(e) => assert e.kind == BkKind.Corrupt && e.why == "bookkeeping counters disagree with rows"
+        }
+    }
+}
+
+test "bookkeeping-schema.test.ts: refuses legacy directories rather than silently creating an empty authority" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.write_text(std.path.join(dir, "sessions.json"), "{}")?
+        let refused = try BkConn.open(BkConfig { dir: dir.clone() })
+        match move refused {
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+            .Err(e) => assert e.kind == BkKind.Maintenance
+        }
+        assert !std.sys.Fs.exists(std.path.join(dir, BK_FILENAME))?
+    }
+}
+
+test "bookkeeping-schema.test.ts: does not initialize an existing zero-byte database as a fresh store" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        assert bk_write_new(std.path.join(dir, BK_FILENAME), "")
+        let refused = try BkConn.open(BkConfig { dir: dir.clone() })
+        match move refused {
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+            .Err(e) => assert e.kind == BkKind.Maintenance
+        }
+        assert std.sys.Fs.stat(std.path.join(dir, BK_FILENAME))?.len == 0
+    }
+}
+
+test "guard.ts: a runtime's shared lease excludes maintenance but admits a second runtime" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-bkt")?
+        let dir = std.path.join(t.path(), "s")
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = BkConn.open(BkConfig { dir: dir.clone() })?
+        let canonical = c.dir.clone()
+        let exclusive = try bk_open_guard(canonical, .Exclusive, c.host)
+        let second = try BkConn.open(BkConfig { dir })
+        c.close()
+        match move exclusive {
+            .Ok(g) => {
+                g.close()
+                assert false
+            }
+            .Err(e) => assert e.kind == BkKind.Busy
+        }
+        match move second {
+            .Ok(s) => s.close()
+            .Err(_) => assert false
+        }
+        // With every runtime gone, maintenance can take the lease.
+        let host = HostIdentity.capture(.None)
+        let g = bk_open_guard(canonical, .Exclusive, host)?
+        assert g.epoch >= 2
+        g.close()
+    }
+}

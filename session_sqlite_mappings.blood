@@ -1,0 +1,532 @@
+namespace blood_meridian.session
+
+// Mapping rows of the SQLite bookkeeping (bookkeeping/mappings.ts,
+// mappingMetadata.ts, locator.ts): the row codec between a stored session
+// entry (`JsMap<Json>`, as the JSON store keeps it) and the `mappings`,
+// `mapping_history` and `mapping_pins` rows, generations, and the startup
+// projection audit.
+
+/// `MAPPING_OBJECT_ORDER`.
+pub const BK_MAPPING_ORDER: str = "object_index,insertion_order"
+
+/// `mappingObjectIndex(key)`: ECMAScript array-index keys sort first.
+pub fn bk_mapping_object_index(key: str) -> i64 {
+    if is_array_index(key) {
+        return std.num.parse_i64(key) ?? 4294967295
+    }
+    4294967295
+}
+
+/// `legacyUserDenial(entry)`.
+pub fn bk_legacy_user_denial(entry: JsMap<Json>) -> i64 {
+    if has_legacy_user_denial_boundary(entry) { 1 } else { 0 }
+}
+
+/// `slot` of `advanceStoreSlot(tx, key)`: the key digest's first four digits.
+pub fn bk_advance_store_slot(mut db: bsqlite.Database, key: str) needs { std.sys.Fs } fails { BkFailure } {
+    let _ = bk_run(mut db, "INSERT INTO fence_slots VALUES('store',?,1)\n    ON CONFLICT(namespace,slot) DO UPDATE SET counter=counter+1", [bk_text(key_slot(key))])?
+}
+
+// --- Locators (locator.ts) ---
+
+/// `validateLocator(locator)`, with upstream's `label.` prefix.
+pub fn bk_validate_locator(l: TranscriptLocator, label: str) fails { BkFailure } {
+    if l.session_id.is_empty() {
+        fail bk_fail(.Input, "$label.sessionId must be a non-empty string")
+    }
+    if !is_absolute_path(l.config_dir) {
+        fail bk_fail(.Input, "$label.configDir must be an absolute path")
+    }
+    if l.project_dir is .Some(p) && !is_absolute_path(p) {
+        fail bk_fail(.Input, "$label.projectDir must be an absolute path when provided")
+    }
+    if l.lifecycle_generation is .Some(g) && g.is_empty() {
+        fail bk_fail(.Input, "$label.lifecycleGeneration must be a non-empty string when provided")
+    }
+}
+
+/// `resolve(value)` then `realpathSync.native`, keeping the lexical path
+/// when it does not exist.
+priv fn bk_canonical_path(p: str) -> str needs { std.sys.Fs } {
+    let lexical = std.path.normalize(p)
+    if !bk_exists(lexical) {
+        return lexical
+    }
+    std.sys.Fs.resolve(lexical) ?? lexical
+}
+
+/// `canonicalizeLocator(locator)`.
+pub fn bk_canonical_locator(l: TranscriptLocator) -> TranscriptLocator needs { std.sys.Fs } {
+    let project: Option<str> = if l.project_dir is .Some(p) && !p.is_empty() { .Some(bk_canonical_path(p)) } else { .None }
+    let generation: Option<str> = if l.lifecycle_generation is .Some(g) && !g.is_empty() { .Some(g.clone()) } else { .None }
+    TranscriptLocator { session_id: l.session_id.clone(), config_dir: bk_canonical_path(l.config_dir), project_dir: project, lifecycle_generation: generation }
+}
+
+/// Whether `persistedCanonicalLocator(locator)` accepts the locator.
+pub fn bk_is_persisted_canonical(l: TranscriptLocator) -> bool {
+    if l.session_id.is_empty() || !is_absolute_path(l.config_dir) || std.path.normalize(l.config_dir) != l.config_dir {
+        return false
+    }
+    if l.project_dir is .Some(p) && (!is_absolute_path(p) || std.path.normalize(p) != p) {
+        return false
+    }
+    true
+}
+
+/// `persistedCanonicalLocator(locator)`.
+pub fn bk_persisted_locator(l: TranscriptLocator) -> TranscriptLocator fails { BkFailure } {
+    bk_validate_locator(l, "locator")?
+    if !bk_is_persisted_canonical(l) {
+        fail bk_fail(.Input, "noncanonical persisted locator")
+    }
+    l.clone()
+}
+
+/// `prepareStoreLocator(directory, locator, sessionId, label)` outside a
+/// publication scope: validate, then canonicalize before any transaction.
+pub fn bk_prepare_locator(l: Option<TranscriptLocator>, session_id: Option<str>, label: str) -> Option<TranscriptLocator> needs { std.sys.Fs } fails { BkFailure } {
+    let .Some(loc) = l else {
+        return .None
+    }
+    let texts: Vec<str> = [loc.session_id.clone(), loc.config_dir.clone()]
+    if loc.project_dir is .Some(p) {
+        texts.push(p.clone())
+    }
+    if loc.lifecycle_generation is .Some(g) {
+        texts.push(g.clone())
+    }
+    bk_check_texts(texts)?
+    bk_validate_locator(loc, label)?
+    if session_id is .Some(id) && loc.session_id != id {
+        fail bk_fail(.Input, "currentTranscript.sessionId must match claudeSessionId")
+    }
+    .Some(bk_canonical_locator(loc))
+}
+
+// --- Entry validation (mappings.ts validateEntry) ---
+
+priv fn bk_is_safe_nonneg(v: Option<view Json>) -> bool {
+    v is .Some(Json.Num(n)) && is_safe_integer(n) && n >= 0.0
+}
+
+priv fn bk_is_str_array(v: Json) -> bool {
+    let .Arr(items) = v else {
+        return false
+    }
+    for x in items {
+        if !(x is .Str(_)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bk_entry_locator(entry: JsMap<Json>, field: str) -> Option<TranscriptLocator> {
+    if entry.get_view(field) is .Some(j) {
+        return TranscriptLocator.from_json(j)
+    }
+    .None
+}
+
+/// `validateEntry(entry)`.
+pub fn bk_validate_entry(entry: JsMap<Json>) fails { BkFailure } {
+    let id_ok = entry.get_view("claudeSessionId") is .Some(Json.Str(s)) && !s.is_empty()
+    let gen_ok = !entry.has("generationId") || (entry.get_view("generationId") is .Some(Json.Str(g)) && !g.is_empty())
+    let rev_ok = !entry.has("revision") || (entry.get_view("revision") is .Some(Json.Num(r)) && is_safe_integer(r) && r >= 1.0)
+    if !id_ok || !gen_ok || !rev_ok {
+        fail bk_fail(.Input, "invalid mapping identity/revision")
+    }
+    for k in ["createdAt", "lastUsedAt", "messageCount"] {
+        if !bk_is_safe_nonneg(entry.get_view(k)) {
+            fail bk_fail(.Input, "invalid mapping $k")
+        }
+    }
+    if entry.has("clientLineageHash") && !(entry.get_view("clientLineageHash") is .Some(Json.Str(_))) {
+        fail bk_fail(.Input, "invalid mapping clientLineageHash")
+    }
+    if entry.has("resumeContextHash") && !(entry.get_view("resumeContextHash") is .Some(Json.Str(h)) && is_sha256_hex(h)) {
+        fail bk_fail(.Input, "invalid mapping resumeContextHash")
+    }
+    for f in ["messageHashes", "passthroughToolCallIds"] {
+        if entry.get_view(f) is .Some(v) && !bk_is_str_array(v) {
+            fail bk_fail(.Input, "invalid $f")
+        }
+    }
+    if entry.get_view("messageBlockHashes") is .Some(v) {
+        let ok = if v is .Arr(rows) { (rows.find_index { r => !bk_is_str_array(r) }).is_none() } else { false }
+        if !ok {
+            fail bk_fail(.Input, "invalid messageBlockHashes")
+        }
+    }
+    if entry.get_view("sdkMessageUuids") is .Some(v) {
+        let ok = if v is .Arr(items) { (items.find_index { x => !(x is .Str(_) | .Null) }).is_none() } else { false }
+        if !ok {
+            fail bk_fail(.Input, "invalid sdkMessageUuids")
+        }
+    }
+    for pair in [("currentTranscript", "claudeSessionId"), ("previousTranscript", "previousClaudeSessionId")] {
+        if !entry.has(pair.0) {
+            continue
+        }
+        let .Some(l) = bk_entry_locator(entry, pair.0) else {
+            fail bk_fail(.Input, "mapping locator/session mismatch")
+        }
+        bk_validate_locator(l, "locator")?
+        if obj_str(entry, pair.1) != .Some(l.session_id.clone()) {
+            fail bk_fail(.Input, "mapping locator/session mismatch")
+        }
+    }
+}
+
+// --- Row codec ---
+
+/// `optionalColumns`: entry field, column, JSON-encoded.
+priv fn bk_optional_columns() -> Vec<(str, str, bool)> {
+    [
+        ("revision", "revision", false),
+        ("generationId", "generation_id", false),
+        ("lineageHash", "lineage_hash", false),
+        ("previousClaudeSessionId", "previous_claude_session_id", false),
+        ("contextUsage", "context_usage_json", true),
+        ("passthroughToolCallAssistantUuid", "passthrough_tool_call_assistant_uuid", false),
+        ("passthroughToolCallIds", "passthrough_tool_call_ids_json", true),
+        ("currentTranscript", "current_locator_json", true),
+        ("previousTranscript", "previous_locator_json", true),
+    ]
+}
+
+/// The history payload fields a `history` row may hold, in their order.
+priv fn bk_history_fields() -> Vec<str> {
+    ["clientLineageHash", "resumeContextHash", "messageHashes", "messageBlockHashes", "sdkMessageUuids", "passthroughResumeUuid"]
+}
+
+/// A scalar entry value as a SQL value (`value as SqlValue`).
+priv fn bk_scalar(v: Json) -> bsqlite.OwnedVal {
+    match v {
+        .Str(s) => bk_text(s)
+        .Num(n) => bk_int(n.to_i64())
+        .Bool(b) => bk_int(if b { 1 } else { 0 })
+        _ => .Null
+    }
+}
+
+priv fn bk_num_param(entry: JsMap<Json>, k: str) -> bsqlite.OwnedVal {
+    bk_int((obj_num(entry, k) ?? 0.0).to_i64())
+}
+
+priv fn bk_mapping_write_sql(update: bool) -> str {
+    let columns: Vec<str> = ["claude_session_id", "created_at", "last_used_at", "message_count"]
+    for c in bk_optional_columns() {
+        columns.push(c.1.clone())
+    }
+    columns.push("generation_token")
+    columns.push("legacy_denial")
+    columns.push("object_index")
+    let assignments: Vec<str> = []
+    for c in columns {
+        assignments.push("$c=excluded.$c")
+    }
+    let marks: Vec<str> = []
+    for _ in 0..17 {
+        marks.push("?")
+    }
+    let conflict = if update { "ON CONFLICT(key) DO UPDATE SET ${std.text.join(assignments, ",")}" } else { "" }
+    "INSERT INTO mappings(key,${std.text.join(columns, ",")},insertion_order)\n    VALUES(${std.text.join(marks, ",")},(SELECT coalesce(max(insertion_order),0)+1 FROM mappings)) $conflict"
+}
+
+/// `writeMappingRow(tx, key, entry, update)`.
+pub fn bk_write_mapping_row(mut db: bsqlite.Database, key: str, entry: JsMap<Json>, update: bool) needs { std.sys.Fs } fails { BkFailure } {
+    bk_validate_entry(entry)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bk_text(key),
+        bk_text(obj_str(entry, "claudeSessionId") ?? ""),
+        bk_num_param(entry, "createdAt"),
+        bk_num_param(entry, "lastUsedAt"),
+        bk_num_param(entry, "messageCount"),
+    ]
+    for c in bk_optional_columns() {
+        if entry.get_view(c.0) is .Some(v) {
+            params.push(if c.2 { bk_text(stringify(v.to_owned())) } else { bk_scalar(v.to_owned()) })
+        } else {
+            params.push(.Null)
+        }
+    }
+    params.push(bk_text(stored_session_generation(entry, key)))
+    params.push(bk_int(bk_legacy_user_denial(entry)))
+    params.push(bk_int(bk_mapping_object_index(key)))
+    let _ = bk_run(mut db, bk_mapping_write_sql(update), params)?
+    // Mutation invalidates imported bytes even if a later projection returns
+    // to its old shape.
+    let _ = bk_run(mut db, "DELETE FROM legacy_exports WHERE kind='mapping' AND key=?", [bk_text(key)])?
+    let legacy = !entry.has("generationId")
+    let history: JsMap<Json> = if legacy {
+        entry.clone()
+    } else {
+        let h: JsMap<Json> = JsMap.new()
+        for f in bk_history_fields() {
+            if entry.get_view(f) is .Some(v) {
+                h.set(f, v.to_owned())
+            }
+        }
+        h
+    }
+    let _ = bk_run(mut db, "INSERT INTO mapping_history VALUES(?,?,?) ON CONFLICT(mapping_key)\n      DO UPDATE SET encoding=excluded.encoding,history_json=excluded.history_json", [bk_text(key), bk_text(if legacy { "legacy-entry" } else { "history" }), bk_text(stringify(.Obj(history)))])?
+    for slot in [("current", "currentTranscript"), ("previous", "previousTranscript")] {
+        if bk_entry_locator(entry, slot.1) is .Some(l) {
+            let _ = bk_run(mut db, "INSERT INTO mapping_pins VALUES(?,?,?,?) ON CONFLICT(mapping_key,slot)\n          DO UPDATE SET resource_key=excluded.resource_key,generation=excluded.generation", [bk_text(key), bk_text(slot.0), bk_text(transcript_resource_key(l)), bk_opt_text(l.lifecycle_generation)])?
+        } else {
+            let _ = bk_run(mut db, "DELETE FROM mapping_pins WHERE mapping_key=? AND slot=?", [bk_text(key), bk_text(slot.0)])?
+        }
+    }
+}
+
+priv fn bk_parse_object(text: str, what: str) -> JsMap<Json> fails { BkFailure } {
+    let j = parse_json(text) catch {
+        JsonBad { .. } => fail bk_fail(.Corrupt, "invalid $what JSON")
+    }
+    let .Obj(o) = j else {
+        fail bk_fail(.Corrupt, "invalid $what JSON")
+    }
+    o
+}
+
+priv fn bk_cell_json(v: bsqlite.OwnedVal, json: bool) -> Json fails { BkFailure } {
+    match v {
+        .Int(n) => .Num(n.to_f64())
+        .Real(x) => .Num(x)
+        .Text(b) => {
+            let s = std.text.from_utf8_lossy(b)
+            if json {
+                return parse_json(s) catch {
+                    JsonBad { .. } => fail bk_fail(.Corrupt, "invalid mapping column JSON")
+                }
+            }
+            .Str(s)
+        }
+        _ => .Null
+    }
+}
+
+/// `readMapping(reader, key)`: the stored entry, if any.
+pub fn bk_read_mapping(mut db: bsqlite.Database, key: str) -> Option<JsMap<Json>> needs { std.sys.Fs } fails { BkFailure } {
+    let .Some(row) = bk_get(mut db, "SELECT * FROM mappings WHERE key=?", [bk_text(key)])? else {
+        return .None
+    }
+    let .Some(history) = bk_get(mut db, "SELECT encoding,history_json FROM mapping_history WHERE mapping_key=?", [bk_text(key)])? else {
+        fail bk_fail(.Failed, "mapping history missing")
+    }
+    let encoding = history.text("encoding") ?? ""
+    let payload = bk_parse_object(history.text("history_json") ?? "", "mapping history")?
+    if encoding == "legacy-entry" {
+        bk_validate_entry(payload)?
+        if payload.has("generationId") || !row.is_null("generation_id") {
+            fail bk_fail(.Failed, "legacy mapping encoding/generation mismatch")
+        }
+        return .Some(payload)
+    }
+    if encoding != "history" || row.is_null("generation_id") {
+        fail bk_fail(.Failed, "mapping encoding/generation mismatch")
+    }
+    let entry: JsMap<Json> = JsMap.new()
+    entry.set("claudeSessionId", .Str(row.text("claude_session_id") ?? ""))
+    entry.set("createdAt", .Num((row.int("created_at") ?? 0).to_f64()))
+    entry.set("lastUsedAt", .Num((row.int("last_used_at") ?? 0).to_f64()))
+    entry.set("messageCount", .Num((row.int("message_count") ?? 0).to_f64()))
+    for c in bk_optional_columns() {
+        let v = row.val(c.1)
+        if !(v is .Null) {
+            entry.set(c.0, bk_cell_json(v, c.2)?)
+        }
+    }
+    let allowed = bk_history_fields()
+    for i in 0..payload.len() {
+        if !allowed.contains(payload.key_at(i).to_owned()) {
+            fail bk_fail(.Failed, "unexpected mapping history field")
+        }
+    }
+    for i in 0..payload.len() {
+        entry.set(payload.key_at(i).to_owned(), payload.value_at(i).to_owned())
+    }
+    bk_validate_entry(entry)?
+    .Some(entry)
+}
+
+/// The absence generation of `key`: `a:<digest>:<store slot counter>`.
+pub fn bk_absence_generation(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { BkFailure } {
+    let digest = key_digest(key)
+    let slot = bk_get(mut db, "SELECT counter FROM fence_slots WHERE namespace='store' AND slot=?", [bk_text(key_slot(key))])?
+    let counter: i64 = if slot is .Some(s) { s.int("counter") ?? 0 } else { 0 }
+    "a:$digest:$counter"
+}
+
+/// `readMappingGeneration(reader, key)`.
+pub fn bk_read_mapping_generation(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { BkFailure } {
+    if bk_get(mut db, "SELECT generation_token FROM mappings WHERE key=?", [bk_text(key)])? is .Some(row) {
+        return row.text("generation_token") ?? ""
+    }
+    bk_absence_generation(mut db, key)?
+}
+
+/// `LOOKUP_CLAUDE_SQL`.
+pub fn bk_lookup_claude_sql() -> str {
+    "SELECT key FROM mappings WHERE claude_session_id=? AND legacy_denial=0\n   ORDER BY last_used_at DESC,$BK_MAPPING_ORDER LIMIT 1"
+}
+
+/// `readSessionTranscriptPins(reader)`: locator metadata only.
+pub fn bk_read_transcript_pins(mut db: bsqlite.Database) -> Vec<TranscriptLocator> needs { std.sys.Fs } fails { BkFailure } {
+    let out: Vec<TranscriptLocator> = []
+    let rows = bk_all(mut db, "SELECT current_locator_json,previous_locator_json FROM mappings\n    WHERE current_locator_json IS NOT NULL OR previous_locator_json IS NOT NULL", [])?
+    for row in rows {
+        for c in ["current_locator_json", "previous_locator_json"] {
+            if row.text(c) is .Some(t) {
+                let j = parse_json(t) catch {
+                    JsonBad { .. } => fail bk_fail(.Corrupt, "invalid locator JSON")
+                }
+                if TranscriptLocator.from_json(j) is .Some(l) {
+                    out.push(l)
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- Startup projection audit (captureMappingPinsValidation) ---
+
+/// Paths the startup audit rechecks after its read transaction commits.
+pub struct BkAudit {
+    /// Persisted locators that must still be canonical.
+    pub locators: Vec<TranscriptLocator>
+    /// Imported legacy locators and their persisted canonical projection.
+    pub legacy: Vec<(TranscriptLocator, str)>
+}
+
+priv fn bk_cell_equals(expected: Option<Json>, actual: bsqlite.OwnedVal) -> bool {
+    match expected {
+        .None => actual is .Null
+        .Some(Json.Str(s)) => actual is .Text(b) && std.text.from_utf8_lossy(b) == s
+        .Some(Json.Num(n)) => actual is .Int(i) && i.to_f64() == n
+        .Some(_) => false
+    }
+}
+
+priv fn bk_corrupt(why: str) -> BkFailure {
+    bk_fail(.Corrupt, why)
+}
+
+/// `captureMappingPinsValidation(reader)`: every mapping's metadata,
+/// legacy projection and pins agree with its payload.
+pub fn bk_validate_mapping_pins(mut db: bsqlite.Database, mut audit: BkAudit) needs { std.sys.Fs } fails { BkFailure } {
+    let after: Option<str> = .None
+    loop {
+        let sql = "SELECT m.*,h.encoding,\n      CASE WHEN h.encoding='legacy-entry' THEN h.history_json ELSE NULL END AS history_json\n      FROM mappings m LEFT JOIN mapping_history h ON h.mapping_key=m.key\n      ${if after.is_some() { "WHERE m.key>?" } else { "" }} ORDER BY m.key LIMIT 128"
+        let params: Vec<bsqlite.OwnedVal> = if after is .Some(a) { [bk_text(a)] } else { [] }
+        let rows = bk_all(mut db, sql, params)?
+        if rows.is_empty() {
+            break
+        }
+        for row in rows {
+            bk_validate_mapping_row(mut db, row, mut audit)?
+        }
+        after = rows[rows.len() - 1].text("key")
+    }
+    if bk_get(mut db, "SELECT p.mapping_key FROM mapping_pins p LEFT JOIN mappings m ON m.key=p.mapping_key\n    WHERE m.key IS NULL LIMIT 1", [])?.is_some() {
+        fail bk_corrupt("orphan bookkeeping pin")
+    }
+}
+
+priv fn bk_validate_mapping_row(mut db: bsqlite.Database, row: BkRow, mut audit: BkAudit) needs { std.sys.Fs } fails { BkFailure } {
+    let key = row.text("key") ?? ""
+    let encoding = row.text("encoding") ?? ""
+    let want_encoding = if row.is_null("generation_id") { "legacy-entry" } else { "history" }
+    if encoding != want_encoding {
+        fail bk_corrupt("mapping history/encoding mismatch")
+    }
+    let legacy = encoding == "legacy-entry"
+    let entry: JsMap<Json> = if legacy {
+        bk_parse_object(row.text("history_json") ?? "", "legacy mapping")?
+    } else {
+        let .Some(e) = bk_read_mapping(mut db, key)? else {
+            fail bk_corrupt("mapping vanished during validation")
+        }
+        e
+    }
+    if row.text("generation_token") != .Some(stored_session_generation(entry, key))
+        || row.int("legacy_denial") != .Some(bk_legacy_user_denial(entry))
+        || row.int("object_index") != .Some(bk_mapping_object_index(key)) {
+        let shown: str = ""
+        push_js_string(mut shown, key)
+        fail bk_corrupt("mapping lookup metadata/payload mismatch: $shown")
+    }
+    if legacy {
+        bk_validate_entry(entry)?
+        let columns: Vec<(str, str, bool)> = [
+            ("claudeSessionId", "claude_session_id", false),
+            ("createdAt", "created_at", false),
+            ("lastUsedAt", "last_used_at", false),
+            ("messageCount", "message_count", false),
+        ]
+        for c in bk_optional_columns() {
+            columns.push(c.clone())
+        }
+        for c in columns {
+            let value: Option<Json> = if entry.get_view(c.0) is .Some(v) { .Some(v.to_owned()) } else { .None }
+            let cell = row.val(c.1)
+            if (c.0 == "currentTranscript" || c.0 == "previousTranscript") && value.is_some() && !(cell is .Null) {
+                let raw = TranscriptLocator.from_json(value ?? Json.Null) ?? TranscriptLocator { session_id: "", config_dir: "" }
+                let projected_text = row.text(c.1) ?? ""
+                let projected = TranscriptLocator.from_json(parse_json(projected_text) ?? Json.Null) ?? TranscriptLocator { session_id: "", config_dir: "" }
+                if raw.session_id != projected.session_id || raw.lifecycle_generation != projected.lifecycle_generation
+                    || raw.project_dir.is_none() != projected.project_dir.is_none() {
+                    fail bk_corrupt("legacy locator identity/payload mismatch")
+                }
+                audit.legacy.push((raw, projected_text))
+                continue
+            }
+            let expected: Option<Json> = match value {
+                .None => .None
+                .Some(v) => if c.2 { .Some(Json.Str(stringify(v))) } else { .Some(v) }
+            }
+            if !bk_cell_equals(expected, cell) {
+                fail bk_corrupt("legacy mapping metadata/payload mismatch: $key/${c.1}")
+            }
+        }
+    }
+    let expected: Map<str, str> = Map.new()
+    for slot in [("current", "current_locator_json"), ("previous", "previous_locator_json")] {
+        let .Some(text) = row.text(slot.1) else {
+            continue
+        }
+        let .Some(l) = TranscriptLocator.from_json(parse_json(text) ?? Json.Null) else {
+            fail bk_corrupt("invalid locator JSON")
+        }
+        audit.locators.push(l.clone())
+        expected.insert(slot.0.clone(), "${transcript_resource_key(l)}\u{0}${l.lifecycle_generation ?? "\u{1}"}")
+    }
+    for pin in bk_all(mut db, "SELECT * FROM mapping_pins WHERE mapping_key=?", [bk_text(key)])? {
+        let slot = pin.text("slot") ?? ""
+        let actual = "${pin.text("resource_key") ?? ""}\u{0}${pin.text("generation") ?? "\u{1}"}"
+        if expected.lookup(slot) != .Some(actual) {
+            fail bk_corrupt("bookkeeping pin projection mismatch")
+        }
+        let _ = expected.remove(slot)
+    }
+    if expected.len() != 0 {
+        fail bk_corrupt("bookkeeping pin projection missing")
+    }
+}
+
+/// The realpath half of the startup audit, run after COMMIT.
+pub fn bk_run_audit(audit: BkAudit) needs { std.sys.Fs } fails { BkFailure } {
+    for pair in audit.legacy {
+        if stringify(bk_canonical_locator(pair.0).to_json()) != pair.1 {
+            fail bk_fail(.Maintenance, "legacy locator realpath changed; run offline recanonicalize")
+        }
+    }
+    for l in audit.locators {
+        let c = bk_canonical_locator(l)
+        if c.config_dir != l.config_dir || c.project_dir != l.project_dir {
+            fail bk_fail(.Maintenance, "transcript realpath changed; run offline recanonicalize")
+        }
+    }
+}

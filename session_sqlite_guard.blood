@@ -1,0 +1,247 @@
+namespace blood_meridian.session
+
+// The maintenance guard (bookkeeping/guard.ts): a tiny DELETE-journal SQLite
+// file whose open read transaction is the runtime's shared lease and whose
+// `BEGIN EXCLUSIVE` is maintenance's exclusive lease. SQLite's own POSIX
+// byte-range locks arbitrate between processes, so a Blood runtime and an
+// upstream runtime or maintenance command exclude each other exactly as two
+// upstream processes do.
+
+/// Which lease a guard connection holds.
+@derive(Copy, Eq, Show)
+pub enum BkGuardMode {
+    Shared
+    Exclusive
+}
+
+/// A held guard lease: the connection keeps its transaction open.
+pub linear struct BkGuard {
+    priv db: bsqlite.Database
+    pub path: str
+    pub mode: BkGuardMode
+    pub epoch: i64
+}
+
+/// `guard.ts pragmas(db)`.
+priv fn bk_guard_pragmas(mut db: bsqlite.Database) needs { std.sys.Fs } fails { BkFailure } {
+    let _ = bk_pragma(mut db, "busy_timeout=0")?
+    let _ = bk_pragma(mut db, "synchronous=FULL")?
+    if !bk_val_is_int(bk_pragma(mut db, "busy_timeout")?, 0) || !bk_val_is_int(bk_pragma(mut db, "synchronous")?, 2) {
+        fail bk_fail(.Corrupt, "maintenance guard pragmas refused")
+    }
+    if !bk_val_is_text(bk_pragma(mut db, "journal_mode")?, "delete") {
+        fail bk_fail(.Corrupt, "maintenance guard must use DELETE journal, never WAL")
+    }
+}
+
+/// `guard.ts validate(db)`: the guard's format and epoch.
+priv fn bk_guard_validate(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { BkFailure } {
+    let mismatch = bk_fail(.Corrupt, "maintenance guard format/version mismatch")
+    let schema = bk_all(mut db, "SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'", [])?
+    let rows = bk_all(mut db, "SELECT singleton,format,version,epoch FROM maintenance_guard", [])?
+    if !bk_val_is_int(bk_pragma(mut db, "application_id")?, BK_GUARD_APPLICATION_ID)
+        || !bk_val_is_int(bk_pragma(mut db, "user_version")?, 1)
+        || schema.len() != 1
+        || schema[0].text("name") != .Some("maintenance_guard")
+        || schema[0].text("sql") != .Some(BK_GUARD_SCHEMA)
+        || rows.len() != 1
+        || rows[0].int("singleton") != .Some(1)
+        || rows[0].text("format") != .Some("meridian-bookkeeping-guard")
+        || rows[0].int("version") != .Some(1) {
+        fail mismatch
+    }
+    let .Some(epoch) = rows[0].int("epoch") else {
+        fail mismatch
+    }
+    if epoch < 0 {
+        fail mismatch
+    }
+    epoch
+}
+
+/// `createBootstrapPath(path)`: the owner record is durable before the
+/// temporary SQLite inode exists.
+pub fn bk_create_bootstrap_path(path: str, host: HostIdentity) -> str needs { SessionEnv, std.sys.Fs } fails { BkFailure } {
+    let .Some(owner) = host.current else {
+        fail bk_fail(.Failed, "cannot capture bootstrap process incarnation")
+    }
+    let temporary = "$path.tmp-${host.pid}-${SessionEnv.uuid()}"
+    if !bk_write_new("$temporary.owner.json", stringify(owner.to_json())) {
+        fail bk_fail(.Failed, "cannot write bootstrap owner")
+    }
+    bk_sync_dir(std.path.parent(path) ?? ".")?
+    temporary
+}
+
+/// `finishBootstrap(temporary)`: removes the temporary name and its owner
+/// record. Upstream retires each through a durable intent; this process
+/// created both and they never hold SQLite locks here, so a plain unlink
+/// leaves the same directory.
+pub fn bk_finish_bootstrap(temporary: str) needs { std.sys.Fs } {
+    for p in [temporary.clone(), "$temporary.owner.json", "$temporary-journal", "$temporary-wal", "$temporary-shm"] {
+        if bk_exists(p) {
+            let _ = try std.sys.Fs.remove(p)
+        }
+    }
+    let _ = try bk_sync_dir(std.path.parent(temporary) ?? ".")
+}
+
+/// `link(temporary, path)`, tolerating a winner that published first.
+/// `true` when this call published the inode.
+pub fn bk_link_publication(temporary: str, path: str) -> bool needs { std.os.Libc } fails { BkFailure } {
+    std.os.link(temporary, path) catch {
+        std.os.Errno { code, .. } => {
+            if code == std.os.EEXIST {
+                return false
+            }
+            fail bk_fail(.Failed, "cannot publish $path")
+        }
+    }
+    true
+}
+
+/// `guard.ts bootstrap(path)`: create and publish a fresh guard when none
+/// exists.
+priv fn bk_guard_bootstrap(path: str, host: HostIdentity) needs { SessionEnv, std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    if bk_exists(path) {
+        return
+    }
+    let temporary = bk_create_bootstrap_path(path, host)?
+    let made = try bk_guard_bootstrap_into(temporary, path)
+    bk_finish_bootstrap(temporary)
+    made?
+}
+
+priv fn bk_guard_bootstrap_into(temporary: str, path: str) needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    if !bk_write_new(temporary, "") {
+        fail bk_fail(.Failed, "cannot create guard bootstrap file")
+    }
+    let db = bsqlite.Database.open_rw(temporary) catch {
+        e => fail bk_sql_failure(e)
+    }
+    let r = try {
+        let _ = bk_pragma(mut db, "journal_mode=DELETE")?
+        bk_guard_pragmas(mut db)?
+        bk_exec(mut db, "BEGIN EXCLUSIVE")?
+        bk_exec(mut db, BK_GUARD_SCHEMA)?
+        let _ = bk_pragma(mut db, "application_id=$BK_GUARD_APPLICATION_ID")?
+        let _ = bk_pragma(mut db, "user_version=1")?
+        bk_exec(mut db, "INSERT INTO maintenance_guard VALUES(1,'meridian-bookkeeping-guard',1,0)")?
+        bk_exec(mut db, "COMMIT")?
+    }
+    bk_close(move db)
+    r?
+    bk_fsync_path(temporary)?
+    let _ = bk_link_publication(temporary, path)?
+}
+
+/// `fsyncSync(ownedFd(path))`.
+pub fn bk_fsync_path(path: str) needs { std.sys.Fs } fails { BkFailure } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => fail bk_fail(.Failed, "cannot open $path")
+    }
+    let r = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close_quiet(move fd)
+    if r.is_err() {
+        fail bk_fail(.Failed, "cannot fsync $path")
+    }
+}
+
+/// `assertNoGuardRetirement(directory)`.
+pub fn bk_assert_no_guard_retirement(directory: str) needs { std.sys.Fs } fails { BkFailure } {
+    let entries = std.sys.Fs.list(directory) catch {
+        std.sys.IoError { .. } => fail bk_fail(.Failed, "cannot list $directory")
+    }
+    for e in entries {
+        if e.name.starts_with("$BK_GUARD_FILENAME.deletion-intent.releasing-") || e.name.starts_with("$BK_GUARD_FILENAME.releasing-") {
+            fail bk_fail(.Maintenance, "unsafe legacy maintenance-guard retirement; keep writers stopped and recover the original guard identity")
+        }
+    }
+}
+
+/// `openGuard(directory, mode)`: bootstrap the guard if needed, then take
+/// the shared (`BEGIN` plus a read) or exclusive (`BEGIN EXCLUSIVE` plus an
+/// epoch bump) lease. `canonical` is the realpath of the session directory.
+pub fn bk_open_guard(canonical: str, mode: BkGuardMode, host: HostIdentity) -> BkGuard needs { SessionEnv, std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    bk_assert_no_guard_retirement(canonical)?
+    bk_check_owned(canonical, true, false, false) catch {
+        std.sys.IoError { path, .. } => fail bk_fail(.Failed, "not an owned regular path: $path")
+        BkFailure { kind, why } => fail BkFailure { kind, why }
+    }
+    let path = std.path.join(canonical, BK_GUARD_FILENAME)
+    if !bk_exists(path) {
+        for name in [BK_FILENAME, BK_JOURNAL_NAME, BK_EXPORT_JOURNAL_NAME, "session-bookkeeping-cycle.json"] {
+            if bk_exists(std.path.join(canonical, name)) {
+                fail bk_fail(.Maintenance, "published maintenance guard missing for existing authority; refuse replacement; recover original identity")
+            }
+        }
+    }
+    let st = std.sys.Fs.lstat(path) ?? std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+    if bk_exists(path) && st.nlink == 2 {
+        fail bk_fail(.Busy, "bootstrap alias requires explicit exclusive recovery")
+    }
+    bk_guard_bootstrap(path, host)?
+    let _ = bk_check_owned(path, false, false, false) catch {
+        std.sys.IoError { path: p, .. } => fail bk_fail(.Failed, "not an owned regular path: $p")
+        BkFailure { kind, why } => fail BkFailure { kind, why }
+    }
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let _ = bk_check_owned_if_present("$path$suffix", false, false, false)?
+    }
+    let db = bsqlite.Database.open_rw(path) catch {
+        e => fail bk_guard_busy(move bk_sql_failure(e))
+    }
+    let r = try bk_guard_begin(mut db, mode)
+    match r {
+        .Ok(epoch) => BkGuard { db, path, mode, epoch }
+        .Err(e) => {
+            bk_close(move db)
+            fail bk_guard_busy(move e)
+        }
+    }
+}
+
+priv fn bk_guard_busy(move e: BkFailure) -> BkFailure {
+    if e.kind == BkKind.Busy {
+        return bk_fail(.Busy, "maintenance guard is held; stop all proxies before maintenance")
+    }
+    e
+}
+
+priv fn bk_guard_begin(mut db: bsqlite.Database, mode: BkGuardMode) -> i64 needs { std.sys.Fs } fails { BkFailure } {
+    bk_guard_pragmas(mut db)?
+    bk_exec(mut db, if mode == BkGuardMode.Shared { "BEGIN" } else { "BEGIN EXCLUSIVE" })?
+    // The SELECT takes a real shared read lock, not merely a deferred BEGIN.
+    let epoch = bk_guard_validate(mut db)?
+    if mode == BkGuardMode.Shared {
+        return epoch
+    }
+    bk_exec(mut db, "UPDATE maintenance_guard SET epoch=epoch+1 WHERE singleton=1")?
+    bk_guard_validate(mut db)?
+}
+
+/// `lease.toShared(verify)`: commit the exclusive epoch, then hold a
+/// shared lease, refusing when another maintenance operation won between.
+pub fn BkGuard.to_shared(mut g: BkGuard) needs { std.sys.Fs } fails { BkFailure } {
+    if g.mode != BkGuardMode.Exclusive {
+        fail bk_fail(.Failed, "only an exclusive guard can become shared")
+    }
+    bk_exec(mut g.db, "COMMIT")?
+    bk_exec(mut g.db, "BEGIN")?
+    let observed = bk_guard_validate(mut g.db)?
+    if observed != g.epoch {
+        fail bk_fail(.Busy, "another maintenance operation won the handoff; recheck backend before opening runtime")
+    }
+    g.mode = BkGuardMode.Shared
+}
+
+/// Whether the lease's transaction is still open (`assertGuardHeld`).
+pub fn BkGuard.is_held(g: BkGuard) -> bool {
+    g.db.is_in_transaction()
+}
+
+/// `lease.close()`: roll back the lease transaction and close.
+pub fn BkGuard.close(move g: BkGuard) needs { std.sys.Fs } {
+    let BkGuard { db, .. } = move g
+    bk_close(move db)
+}

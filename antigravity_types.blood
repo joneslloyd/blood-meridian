@@ -1,0 +1,229 @@
+namespace blood_meridian.antigravity
+
+// The Antigravity request model of upstream/src/proxy/backends/
+// antigravityProtocol.ts. A request is the object zod produced, so its
+// members keep zod's order; its messages are held apart so that blocks can
+// carry the two identity marks upstream keeps in WeakSets: synthetic
+// `[system]` steering and text rendered in place of an attachment. A mark
+// belongs to one block object: every place upstream copies a block with a
+// spread drops it, and the port drops it at the same places.
+
+/// `AntigravityError` (antigravityProtocol.ts:3): the HTTP status, the
+/// Anthropic error type and the `retry-after` seconds a failure answers with.
+@derive(Eq, Show)
+pub struct AntigravityError {
+    pub message: str
+    pub status: u64 = 400
+    pub kind: str = "invalid_request_error"
+    pub retry_after: Option<u64> = .None
+}
+
+/// `new AntigravityError(message)`: 400 `invalid_request_error`.
+pub fn ag_error(message: str) -> AntigravityError {
+    AntigravityError { message: message.clone() }
+}
+
+/// `new AntigravityError(message, status, type)`: the retry delay defaults to
+/// 60 seconds for 429 and 5 for 503.
+pub fn ag_error_with(message: str, status: u64, kind: str) -> AntigravityError {
+    let retry: Option<u64> = if status == 429 { .Some(60) } else if status == 503 { .Some(5) } else { .None }
+    AntigravityError { message: message.clone(), status, kind: kind.clone(), retry_after: retry }
+}
+
+/// `new AntigravityError(message, status)`.
+pub fn ag_error_status(message: str, status: u64) -> AntigravityError {
+    ag_error_with(message, status, "invalid_request_error")
+}
+
+/// A plain `Error` upstream throws for operator configuration, such as an
+/// out-of-range `MERIDIAN_AGY_*` variable.
+@derive(Eq, Show)
+pub struct AgConfigError {
+    pub message: str
+}
+
+/// One content block: the parsed block object, plus its identity marks.
+@derive(Eq, Show)
+pub struct AgBlock {
+    pub v: std.json.Value
+    /// A synthetic `[system]` block converted from a client `role: "system"` message.
+    pub steering: bool = false
+    /// Text Meridian rendered in place of a client attachment.
+    pub attachment: bool = false
+}
+
+/// A message's `content`: a string, or a block list.
+@derive(Eq, Show)
+pub enum AgContent {
+    Text(str)
+    Blocks(Vec<AgBlock>)
+}
+
+/// One message, `{ role, content }` after zod.
+@derive(Eq, Show)
+pub struct AgMessage {
+    pub role: str
+    pub content: AgContent
+}
+
+/// A parsed request. `fields` is the request object in zod's member order,
+/// with a `messages` member whose value is a placeholder; `messages` holds
+/// the real list.
+@derive(Eq, Show)
+pub struct AgRequest {
+    pub fields: std.json.Value
+    pub messages: Vec<AgMessage>
+}
+
+/// A block holding `v` with no marks.
+pub fn plain_block(move v: std.json.Value) -> AgBlock {
+    AgBlock { v }
+}
+
+/// `{ type: "text", text }`.
+pub fn text_block_value(text: view str) -> std.json.Value {
+    object_of([("type", jtext("text")), ("text", jtext(text))])
+}
+
+/// The block's `type`, or `""`.
+pub fn AgBlock.kind(b: AgBlock) -> str {
+    text_of(prop(b.v, "type")) ?? ""
+}
+
+/// A text block's text, or `""`.
+pub fn AgBlock.text(b: AgBlock) -> str {
+    text_of(prop(b.v, "text")) ?? ""
+}
+
+/// `blocks(message)` (antigravityProtocol.ts:463): a string becomes one
+/// new, unmarked text block.
+pub fn AgMessage.blocks(m: AgMessage) -> Vec<AgBlock> {
+    match m.content {
+        .Text(s) => [plain_block(text_block_value(s))],
+        .Blocks(bs) => bs.clone(),
+    }
+}
+
+/// The message as JSON: `{"role":…,"content":…}`.
+pub fn AgMessage.to_json(m: AgMessage) -> std.json.Value {
+    let content = match m.content {
+        .Text(s) => jtext(s),
+        .Blocks(bs) => {
+            let items: Vec<std.json.Value> = []
+            for b in bs { items.push(b.v.clone()) }
+            blood_meridian.openai.list(move items)
+        }
+    }
+    object_of([("role", jtext(m.role)), ("content", content)])
+}
+
+/// `JSON.stringify(messages)`.
+pub fn messages_json(ms: Vec<AgMessage>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for m in ms { items.push(m.to_json()) }
+    blood_meridian.openai.list(move items)
+}
+
+/// A message from a parsed `{ role, content }` object; marks start clear.
+pub fn message_from_json(v: std.json.Value) -> AgMessage {
+    let role = text_of(prop(v, "role")) ?? ""
+    let content = if prop(v, "content") is .Some(c) {
+        match c {
+            .Str(s) => AgContent.Text(s.clone()),
+            .List { items } => {
+                let bs: Vec<AgBlock> = []
+                for i in 0..items.len() { bs.push(plain_block(items[i].clone())) }
+                AgContent.Blocks(bs)
+            }
+            _ => AgContent.Text(""),
+        }
+    } else { AgContent.Text("") }
+    AgMessage { role, content }
+}
+
+/// The whole request as JSON, messages in place.
+pub fn AgRequest.to_json(r: AgRequest) -> std.json.Value {
+    let out = r.fields.clone()
+    obj_set(mut out, "messages", messages_json(r.messages))
+    out
+}
+
+/// `request[key]`.
+pub fn AgRequest.get(r: AgRequest, key: str) -> Option<view std.json.Value> from { r } {
+    prop(r.fields, key)
+}
+
+/// `request[key] = value`.
+pub fn AgRequest.set(mut r: AgRequest, key: str, move value: std.json.Value) {
+    obj_set(mut r.fields, key, move value)
+}
+
+/// `delete request[key]`.
+pub fn AgRequest.remove(mut r: AgRequest, key: str) {
+    obj_delete(mut r.fields, key)
+}
+
+/// `request.model`.
+pub fn AgRequest.model(r: AgRequest) -> str {
+    text_of(r.get("model")) ?? ""
+}
+
+/// `request.tools`, each a parsed `{ name, description?, input_schema }`.
+pub fn AgRequest.tools(r: AgRequest) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if r.get("tools") is .Some(t) {
+        if t is .List { items } {
+            for i in 0..items.len() { out.push(items[i].clone()) }
+        }
+    }
+    out
+}
+
+/// `request.tool_choice?.type`.
+pub fn AgRequest.choice_type(r: AgRequest) -> Option<str> {
+    text_of(prop_opt(r.get("tool_choice"), "type"))
+}
+
+/// `request.tool_choice?.name`.
+pub fn AgRequest.choice_name(r: AgRequest) -> Option<str> {
+    text_of(prop_opt(r.get("tool_choice"), "name"))
+}
+
+/// `{ ...request, messages }`.
+pub fn AgRequest.with_messages(r: AgRequest, move messages: Vec<AgMessage>) -> AgRequest {
+    AgRequest { fields: r.fields.clone(), messages }
+}
+
+/// A tool's `name`.
+pub fn tool_name(t: std.json.Value) -> str {
+    text_of(prop(t, "name")) ?? ""
+}
+
+/// A request rebuilt from its JSON, as zod left it, with no marks.
+pub fn request_from_json(v: std.json.Value) -> AgRequest {
+    let messages: Vec<AgMessage> = []
+    if prop(v, "messages") is .Some(ms) {
+        if ms is .List { items } {
+            for i in 0..items.len() { messages.push(message_from_json(items[i])) }
+        }
+    }
+    let fields = v.clone()
+    obj_set(mut fields, "messages", .Null)
+    AgRequest { fields, messages }
+}
+
+/// Sets a mark on block `block` of message `message`.
+pub fn AgRequest.mark(mut r: AgRequest, message: u64, block: u64, steering: bool) {
+    if message >= r.messages.len() { return }
+    let c = std.mem.replace(mut r.messages[message].content, .Text(""))
+    match move c {
+        .Blocks(bs) => {
+            let marked = bs
+            if block < marked.len() {
+                if steering { marked[block].steering = true } else { marked[block].attachment = true }
+            }
+            r.messages[message].content = .Blocks(marked)
+        }
+        other => { r.messages[message].content = other }
+    }
+}

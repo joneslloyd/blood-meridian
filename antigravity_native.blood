@@ -1,0 +1,325 @@
+namespace blood_meridian.antigravity
+
+// Small pure helpers of the backend: native tool gating
+// (antigravityNative.ts), the hook command line (antigravityProcess.ts), the
+// public-address test for URL images (antigravityUrl.ts), video frame
+// timestamps (antigravityMedia.ts), and the schema sent upstream
+// (antigravitySchema.ts).
+
+const BROWSER_TOOLS: str = "browser_click_element browser_drag_pixel_to_pixel browser_get_dom browser_get_network_request browser_input browser_list_network_requests browser_mouse_down browser_mouse_up browser_move_mouse browser_press_key browser_refresh_page browser_resize_window browser_scroll browser_scroll_dom browser_select_option browser_subagent capture_browser_console_logs capture_browser_screenshot click_browser_pixel execute_browser_javascript list_browser_pages open_browser_url read_browser_page invoke_subagent"
+
+const DEVTOOLS_TOOLS: str = "list_pages new_page navigate_page select_page close_page resize_page take_snapshot take_screenshot click fill fill_form press_key hover drag evaluate_script wait_for handle_dialog list_console_messages get_console_message list_network_requests get_network_request"
+
+/// `agNativeTools(options)`: the operator-enabled native tool names, deduplicated in order.
+pub fn ag_native_tools(allow_browser: bool, allow_subagents: bool) -> Vec<str> {
+    let all: Vec<str> = []
+    if allow_browser {
+        for t in BROWSER_TOOLS.split(" ") { all.push(t.clone()) }
+        for t in DEVTOOLS_TOOLS.split(" ") { all.push("mcp_chrome_devtools_$t") }
+    }
+    if allow_subagents || allow_browser {
+        for t in ["invoke_subagent", "manage_subagents", "manage_inbox", "send_message", "wait"] { all.push(t.clone()) }
+    }
+    let out: Vec<str> = []
+    for t in all { if !out.contains(t) { out.push(t.clone()) } }
+    out
+}
+
+priv fn path_like_key(k: str) -> bool {
+    let l = blood_meridian.openai.ascii_lower(k)
+    l == "filepath" || l == "file_path" || l == "path" || l == "savepath" || l == "downloadpath"
+}
+
+/// `agNativeAllowed(name, args, allowed, browser, subagents)`.
+pub fn ag_native_allowed(name: Option<view std.json.Value>, args: Option<view std.json.Value>, allowed: Vec<str>, browser: bool, subagents: bool) -> bool {
+    if !blood_meridian.openai.is_str(name, "invoke_subagent") {
+        let .Some(n) = text_of(name) else { return false }
+        if !allowed.contains(n) { return false }
+        if blood_meridian.openai.truthy(args) && blood_meridian.openai.is_object_like(args) {
+            if args is .Some(a) {
+                // Native browser actions cannot become arbitrary file reads or writes.
+                for k in own_keys(a) { if path_like_key(k) { return false } }
+                for key in ["url", "Url", "URL"] {
+                    if prop(a, key) is .Some(v) {
+                        let .Str(s) = v else { return false }
+                        if !(s.starts_with("http://") || s.starts_with("https://")) { return false }
+                    }
+                }
+            }
+        }
+        return true
+    }
+    let .Some(a) = args else { return false }
+    if !(a is .Object { .. }) { return false }
+    let .Some(list_v) = prop(a, "Subagents") else { return false }
+    let .List { items } = list_v else { return false }
+    if items.len() < 1 || items.len() > 4 { return false }
+    for i in 0..items.len() {
+        let agent = items[i]
+        if !(agent is .Object { .. }) { return false }
+        if prop(agent, "TypeName").is_none() { return false }
+        if prop(agent, "Workspace") is .Some(w) {
+            if !(w is .Str(_)) || !prop_is(agent, "Workspace", "inherit") { return false }
+        }
+        for k in own_keys(agent) {
+            if !(k == "TypeName" || k == "Workspace" || k == "Model" || k == "Prompt" || k == "Role") { return false }
+        }
+        let ok = if prop_is(agent, "TypeName", "browser") { browser } else { subagents && (prop_is(agent, "TypeName", "self") || prop_is(agent, "TypeName", "research")) }
+        if !ok { return false }
+    }
+    true
+}
+
+/// `agHookCommand(executable, script, platform)`: a shell-quoted command line.
+pub fn ag_hook_command(executable: str, script: str, windows: bool) -> str fails { AgConfigError } {
+    if windows {
+        for v in [executable.clone(), script.clone()] {
+            if v.contains("\"") || v.contains("%") || v.contains("\r") || v.contains("\n") {
+                fail AgConfigError { message: "Windows hook paths cannot contain quotes, percent signs or newlines" }
+            }
+        }
+        return "\"$executable\" \"$script\""
+    }
+    "${shell_quote(executable)} ${shell_quote(script)}"
+}
+
+priv fn shell_quote(v: str) -> str {
+    "'${v.replace("'", "'\\''")}'"
+}
+
+// ---------------------------------------------------------------------------
+// Public addresses (antigravityUrl.ts)
+// ---------------------------------------------------------------------------
+
+/// `net.isIP` for IPv4: four decimal octets without leading zeros.
+pub fn parse_ipv4(s: str) -> Option<[u8; 4]> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let out: [u8; 4] = [0, 0, 0, 0]
+    for i in 0..4 {
+        let p = parts[i]
+        if p.len() == 0 || p.len() > 3 { return .None }
+        if p.len() > 1 && p.byte(0) == '0' { return .None }
+        let n: u64 = 0
+        for k in 0..p.len() {
+            let c = p.byte(k)
+            if c < '0' || c > '9' { return .None }
+            n = n * 10 + (c - '0').to_u64()
+        }
+        if n > 255 { return .None }
+        out[i] = n.to_u8()
+    }
+    .Some(out)
+}
+
+priv fn hex_value(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u64() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u64() + 10) }
+    .None
+}
+
+/// `net.isIP` for IPv6, as 16 bytes: hex groups, at most one `::`, and an
+/// optional dotted IPv4 tail. Zone identifiers are not accepted.
+pub fn parse_ipv6(s: str) -> Option<Vec<u8>> {
+    let gap: Option<u64> = .None
+    let at = s.find("::") catch { NotFound => std.u64.MAX }
+    if at != std.u64.MAX {
+        let again = s.find_from("::", at + 1) catch { NotFound => std.u64.MAX }
+        if again != std.u64.MAX { return .None }
+        gap = .Some(at)
+    }
+    let head_text: str = if gap is .Some(g) { s[0..g].clone() } else { s.clone() }
+    let tail_text: str = if gap is .Some(g) { s[g + 2..].clone() } else { "" }
+    let .Some(head) = ipv6_groups(head_text, gap.is_none()) else { return .None }
+    let .Some(tail) = ipv6_groups(tail_text, true) else { return .None }
+    let groups = head.len() + tail.len()
+    if gap.is_some() { if groups > 7 { return .None } } else { if groups != 8 { return .None } }
+    let all: Vec<u64> = []
+    for g in head { all.push(g) }
+    if gap.is_some() { for _ in 0..(8 - groups) { all.push(0) } }
+    for g in tail { all.push(g) }
+    let out: Vec<u8> = []
+    for g in all {
+        out.push((g >> 8).to_u8())
+        out.push((g & 255).to_u8())
+    }
+    .Some(out)
+}
+
+/// The 16-bit groups of one side of `::`; `v4_last` lets the last group be a
+/// dotted IPv4 address.
+priv fn ipv6_groups(text: str, v4_last: bool) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if text.len() == 0 { return .Some(out) }
+    let parts = text.split(":")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.len() == 0 { return .None }
+        if v4_last && i + 1 == parts.len() && p.contains(".") {
+            let .Some(v4) = parse_ipv4(p) else { return .None }
+            out.push((v4[0].to_u64() << 8) | v4[1].to_u64())
+            out.push((v4[2].to_u64() << 8) | v4[3].to_u64())
+            continue
+        }
+        if p.len() > 4 { return .None }
+        let v: u64 = 0
+        for k in 0..p.len() {
+            let .Some(h) = hex_value(p.byte(k)) else { return .None }
+            v = v * 16 + h
+        }
+        out.push(v)
+    }
+    .Some(out)
+}
+
+priv fn in_prefix(bytes: [u8], net: [u8], bits: u64) -> bool {
+    for i in 0..bits {
+        let byte = i / 8
+        let mask: u8 = 0x80 >> (i % 8).to_u8()
+        if (bytes[byte] & mask) != (net[byte] & mask) { return false }
+    }
+    true
+}
+
+/// `publicAgAddress(address)`: a routable public IPv4 address, or a global
+/// unicast IPv6 address outside the documentation and transition ranges.
+pub fn public_ag_address(address: str) -> bool {
+    if parse_ipv4(address) is .Some(v4) {
+        let denied: Vec<([u8; 4], u64)> = [
+            ([0, 0, 0, 0], 8), ([10, 0, 0, 0], 8), ([100, 64, 0, 0], 10), ([127, 0, 0, 0], 8),
+            ([169, 254, 0, 0], 16), ([172, 16, 0, 0], 12), ([192, 0, 0, 0], 24), ([192, 0, 2, 0], 24),
+            ([192, 168, 0, 0], 16), ([198, 18, 0, 0], 15), ([198, 51, 100, 0], 24), ([203, 0, 113, 0], 24),
+            ([224, 0, 0, 0], 4), ([240, 0, 0, 0], 4),
+        ]
+        for d in denied { if in_prefix(v4, d.0, d.1) { return false } }
+        return true
+    }
+    let .Some(v6) = parse_ipv6(address) else { return false }
+    let global: Vec<u8> = [0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if !in_prefix(v6, global, 3) { return false }
+    let denied6: Vec<(Vec<u8>, u64)> = [
+        ([0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 23),
+        ([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 32),
+        ([0x20, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 16),
+        ([0x3f, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 20),
+    ]
+    for d in denied6 { if in_prefix(v6, d.0, d.1) { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Video frame times (antigravityMedia.ts)
+// ---------------------------------------------------------------------------
+
+priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c }
+
+priv fn digits_at(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    i
+}
+
+/// `agFrameTimes(log, count)`: ffmpeg's `showinfo` `pts_time` values.
+pub fn ag_frame_times(log: str, count: u64) -> Vec<f64> fails { AntigravityError } {
+    let times: Vec<f64> = []
+    let from: u64 = 0
+    loop {
+        let at = log.find_from("n:", from) catch { NotFound => break }
+        from = at + 1
+        // `\b` before `n`.
+        if at > 0 {
+            let p = log.byte(at - 1)
+            if (p >= 'a' && p <= 'z') || (p >= 'A' && p <= 'Z') || (p >= '0' && p <= '9') || p == '_' { continue }
+        }
+        let i = at + 2
+        while i < log.len() && is_ws(log.byte(i)) { i += 1 }
+        let j = digits_at(log, i)
+        if j == i { continue }
+        let k = j
+        while k < log.len() && is_ws(log.byte(k)) { k += 1 }
+        if k == j || !log[k..].starts_with("pts:") { continue }
+        let m = k + 4
+        while m < log.len() && is_ws(log.byte(m)) { m += 1 }
+        if m < log.len() && log.byte(m) == '-' { m += 1 }
+        let e = digits_at(log, m)
+        if e == m { continue }
+        let w = e
+        while w < log.len() && is_ws(log.byte(w)) { w += 1 }
+        if w == e || !log[w..].starts_with("pts_time:") { continue }
+        let v = w + 9
+        let end = v
+        while end < log.len() {
+            let c = log.byte(end)
+            if !((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') { break }
+            end += 1
+        }
+        if end == v { continue }
+        times.push(blood_meridian.config.js_number(log[v..end]) ?? std.f64.NAN)
+        from = end
+    }
+    if times.len() < count {
+        fail ag_error("Video preprocessing could not identify source frame timestamps")
+    }
+    let out: Vec<f64> = []
+    for i in 0..count {
+        let t = times[i]
+        if t.is_nan() || t.is_infinite() || t < 0.0 { fail ag_error("Video preprocessing could not identify source frame timestamps") }
+        out.push(t)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// agUpstreamSchema (antigravitySchema.ts)
+// ---------------------------------------------------------------------------
+
+priv fn upstream_map_keyword(k: str) -> bool {
+    k == "properties" || k == "patternProperties" || k == "$$defs" || k == "definitions" || k == "dependentSchemas"
+}
+
+priv fn upstream_child_keyword(k: str) -> bool {
+    k == "items" || k == "additionalItems" || k == "additionalProperties" || k == "unevaluatedProperties" || k == "unevaluatedItems" || k == "contains" || k == "propertyNames" || k == "not" || k == "if" || k == "then" || k == "else" || k == "allOf" || k == "anyOf" || k == "oneOf" || k == "prefixItems"
+}
+
+/// `agUpstreamSchema(schema)`: the CLI transport accepts only string enums,
+/// so other enums are dropped from the copy sent upstream.
+pub fn ag_upstream_schema(schema: std.json.Value) -> std.json.Value {
+    upstream_visit(schema)
+}
+
+priv fn upstream_visit(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(upstream_visit(items[i])) }
+            blood_meridian.openai.list(move out)
+        }
+        .Object { .. } => {
+            let out = empty_object()
+            for k in own_keys(v) {
+                let .Some(child) = v.get_view(k) else { continue }
+                if k == "enum" {
+                    if child is .List { items } {
+                        let all_strings = true
+                        for i in 0..items.len() { if !(items[i] is .Str(_)) { all_strings = false } }
+                        if !all_strings { continue }
+                    }
+                }
+                if upstream_map_keyword(k) && child is .Object { .. } {
+                    let m = empty_object()
+                    for name in own_keys(child) {
+                        if child.get_view(name) is .Some(n) { obj_set(mut m, name, upstream_visit(n)) }
+                    }
+                    obj_set(mut out, k, m)
+                } else if upstream_child_keyword(k) {
+                    obj_set(mut out, k, upstream_visit(child))
+                } else {
+                    obj_set(mut out, k, child.to_owned())
+                }
+            }
+            out
+        }
+        other => other.clone(),
+    }
+}

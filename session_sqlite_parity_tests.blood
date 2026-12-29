@@ -1,0 +1,678 @@
+namespace blood_meridian.session
+
+// Parity of the SQLite bookkeeping with upstream's own code (task P1b).
+//
+// Needs `bun` and `sqlite3` on PATH and upstream/node_modules, and runs from
+// the package root (or with `BLOOD_MERIDIAN_ROOT` naming it). Upstream runs
+// under a temporary HOME; nothing touches live Meridian state.
+
+/// Steers [[SessionEnv.Stepped]].
+pub service BkStepControl {
+    fn set_step(n: u64);
+}
+
+priv fn bk_step_get(s: view std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex(s) { n => n }
+}
+
+priv fn bk_step_set(s: view std.sync.Shared<std.sync.Mutex<u64>>, v: u64) {
+    std.sync.Shared.with_mutex(s) { n => n = v }
+}
+
+/// The entropy of upstream's store differential test: every `randomUUID()`
+/// and `Date.now()` of one step answers the same value.
+pub layer SessionEnv.Stepped: SessionEnv, BkStepControl {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn now_ms() -> f64 {
+        (1900000000000 + bk_step_get(state)).to_f64()
+    }
+    fn uuid() -> str {
+        test_uuid(bk_step_get(state))
+    }
+    fn set_step(n: u64) {
+        bk_step_set(state, n)
+    }
+}
+
+priv fn bk_sh(script: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "sh")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.Process.run(cmd)?.stdout
+}
+
+/// The repository: `$BLOOD_MERIDIAN_ROOT`, else the working directory.
+priv fn bk_repo_root() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let root = std.path.resolve(std.sys.Env.var("BLOOD_MERIDIAN_ROOT") ?? ".")?
+    assert std.sys.Fs.exists(std.path.join(root, "upstream/src/proxy/session/bookkeeping/schema.ts"))?
+    root
+}
+
+priv fn bk_dump(db: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    bk_sh("exec sqlite3 \"$1\" .dump", [db.clone()])?
+}
+
+// --- JSON.stringify of each step result ---
+
+priv fn bk_js(s: str) -> str {
+    let out = ""
+    push_js_string(mut out, s)
+    out
+}
+
+priv fn bk_fmt_opt_str(v: Option<str>) -> str {
+    if v is .Some(s) { bk_js(s) } else { "false" }
+}
+
+priv fn bk_fmt_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn bk_fmt_assignment(a: Option<PriorityAssignment>) -> str {
+    let .Some(x) = a else {
+        return "null"
+    }
+    let out = ""
+    push_priority_assignment(mut out, x)
+    out
+}
+
+priv fn bk_fmt_entry(e: Option<JsMap<Json>>) -> str {
+    if e is .Some(m) { stringify(.Obj(m.clone())) } else { "null" }
+}
+
+priv fn bk_fmt_publish(r: Option<PriorityStoreResult>) -> str {
+    let .Some(x) = r else {
+        return "false"
+    }
+    "{\"mappingGeneration\":${bk_js(x.mapping_generation)},\"assignmentGeneration\":${bk_js(x.assignment_generation)},\"previousMapping\":${bk_fmt_entry(x.previous_mapping)},\"previousAssignment\":${bk_fmt_assignment(x.previous_assignment)}}"
+}
+
+priv fn bk_fmt_rollback(r: Option<PriorityRollbackResult>) -> str {
+    let .Some(x) = r else {
+        return "false"
+    }
+    "{\"mappingGeneration\":${bk_js(x.mapping_generation)},\"assignmentGeneration\":${bk_js(x.assignment_generation)},\"restoredMapping\":${bk_fmt_entry(x.restored_mapping)},\"restoredAssignment\":${bk_fmt_assignment(x.restored_assignment)}}"
+}
+
+priv fn bk_fmt_priority(l: PriorityLookup) -> str {
+    let out = ""
+    if l.assignment is .Some(a) {
+        out.push("{\"status\":\"found\",\"assignment\":")
+        push_priority_assignment(mut out, a)
+        out.push(",\"generation\":${bk_js(l.generation)}")
+    } else {
+        out.push("{\"status\":\"missing\",\"generation\":${bk_js(l.generation)}")
+    }
+    if l.attempt is .Some(t) {
+        out.push(",\"attempt\":")
+        push_priority_attempt(mut out, t)
+    }
+    out.push("}")
+    out
+}
+
+priv fn bk_fmt_lookup(l: SessionLookup) -> str {
+    match l {
+        .Found { session, generation } => "{\"status\":\"found\",\"session\":${stringify(.Obj(session.clone()))},\"generation\":${bk_js(generation)}}"
+        .Missing { existing, generation } => {
+            let out = "{\"status\":\"missing\""
+            if existing is .Some(e) {
+                out.push(",\"existing\":${stringify(.Obj(e.clone()))}")
+            }
+            if generation is .Some(g) {
+                out.push(",\"generation\":${bk_js(g)}")
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+priv fn bk_fmt_recovery(r: SessionRecoveryInfo, with_key: bool) -> str {
+    let out = "{"
+    if with_key {
+        out.push("\"key\":${bk_js(r.key)},")
+    }
+    out.push("\"claudeSessionId\":${bk_js(r.claude_session_id)}")
+    if r.previous_claude_session_id is .Some(p) {
+        out.push(",\"previousClaudeSessionId\":${bk_js(p)}")
+    }
+    out.push(",\"createdAt\":")
+    push_js_number(mut out, r.created_at)
+    out.push(",\"lastUsedAt\":")
+    push_js_number(mut out, r.last_used_at)
+    out.push(",\"messageCount\":")
+    push_js_number(mut out, r.message_count)
+    out.push("}")
+    out
+}
+
+priv fn bk_fmt_pins(pins: Vec<TranscriptLocator>) -> str {
+    let items: Vec<Json> = []
+    for p in pins {
+        items.push(p.to_json())
+    }
+    stringify(.Arr(items))
+}
+
+priv fn bk_fmt_generations(g: JsMap<str>) -> str {
+    let o: JsMap<Json> = JsMap.new()
+    for i in 0..g.len() {
+        o.set(g.key_at(i).to_owned(), .Str(g.value_at(i).to_owned()))
+    }
+    stringify(.Obj(o))
+}
+
+priv fn bk_fmt_snapshot(d: StoreDocument) -> str {
+    let o: JsMap<Json> = JsMap.new()
+    for i in 0..d.sessions.len() {
+        o.set(d.sessions.key_at(i).to_owned(), .Obj(d.sessions.value_at(i).to_owned()))
+    }
+    stringify(.Obj(o))
+}
+
+// --- The ledger (bookkeeping-store-differential.test.ts) ---
+
+priv struct BkLedger {
+    lines: Vec<str>
+    step: u64
+    mid_dump: str
+}
+
+priv fn BkLedger.record(mut l: BkLedger, name: str, result: Option<str>) {
+    if result is .Some(r) {
+        l.lines.push("{\"name\":${bk_js(name)},\"result\":$r}")
+    } else {
+        l.lines.push("{\"name\":${bk_js(name)}}")
+    }
+}
+
+priv fn bk_mapping_gen(mut c: BkConn, key: str) -> str needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    match c.lookup_shared_session(key)? {
+        .Found { generation, .. } => generation
+        .Missing { generation, .. } => generation ?? ""
+    }
+}
+
+priv fn bk_priority_gen(mut c: BkConn, route: str) -> str needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    c.lookup_priority_assignment(route)?.generation
+}
+
+priv fn bk_publish(mut c: BkConn, key: str, route: str) -> Option<PriorityStoreResult> needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let a = PriorityStoreArgs {
+        key: key.clone()
+        claude_session_id: "sdk-$key"
+        message_count: 2.0
+        lineage_hash: "lineage"
+        message_hashes: ["a", "b"]
+        message_block_hashes: [["a"], ["b"]]
+        expected_mapping_generation: bk_mapping_gen(mut c, key)?
+        priority: PriorityPublication {
+            route_key: route.clone()
+            profile_id: "p"
+            last_human_turn_digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            last_human_turn_issued_at: 1
+            expected_assignment_generation: bk_priority_gen(mut c, route)?
+        }
+    }
+    c.store_shared_session_and_priority_assignment(a)?
+}
+
+priv fn bk_next(mut l: BkLedger) needs { BkStepControl } {
+    l.step += 1
+    BkStepControl.set_step(l.step)
+}
+
+priv fn bk_run_ledger(mut c: BkConn, directory: str, db: str, mut l: BkLedger) needs { SessionEnv, BkStepControl, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process } fails { BkFailure } {
+    c.config.limits = StoreLimits { max_sessions: 20, max_priority_assignments: 20, max_priority_attempts: 20 }
+    let stranger = "11111111-1111-4111-8111-111111111111"
+    let a43 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b43 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    bk_next(mut l)
+    l.record("store", .Some(bk_fmt_opt_str(c.store_shared_session(StoreSessionArgs { key: "key", claude_session_id: "sdk-key" })?)))
+    bk_next(mut l)
+    l.record("CAS conflict", .Some(bk_fmt_opt_str(c.store_shared_session(StoreSessionArgs { key: "key", claude_session_id: "wrong", expected_generation: .Clear })?)))
+    bk_next(mut l)
+    let g = bk_mapping_gen(mut c, "key")?
+    l.record("CAS exact", .Some(bk_fmt_opt_str(c.store_shared_session(StoreSessionArgs { key: "key", claude_session_id: "sdk-key", message_count: .Some(2.0), message_hashes: .Some(["history"]), expected_generation: .Set(g) })?)))
+    bk_next(mut l)
+    let claim = c.claim_priority_attempt("route", bk_priority_gen(mut c, "route")?, .Some(PriorityAttemptTurn { turn_id: a43, issued_at: 1 }))?
+    l.record("claim", .Some(if claim is .Some(t) { "{\"ownerToken\":${bk_js(t)}}" } else { "false" }))
+    let owner = claim ?? ""
+    bk_next(mut l)
+    l.record("block foreign", .Some(bk_fmt_bool(c.settle_priority_attempt("route", stranger, true)?)))
+    bk_next(mut l)
+    l.record("release foreign", .Some(bk_fmt_bool(c.settle_priority_attempt("route", stranger, false)?)))
+    bk_next(mut l)
+    l.record("block own", .Some(bk_fmt_bool(c.settle_priority_attempt("route", owner, true)?)))
+    bk_next(mut l)
+    l.record("release settled", .Some(bk_fmt_bool(c.settle_priority_attempt("route", owner, false)?)))
+    bk_next(mut l)
+    let second = c.claim_priority_attempt("route", bk_priority_gen(mut c, "route")?, .Some(PriorityAttemptTurn { turn_id: b43, issued_at: 2 }))?
+    l.record("newer claim", .Some(if second is .Some(t) { "{\"ownerToken\":${bk_js(t)}}" } else { "false" }))
+    bk_next(mut l)
+    l.record("release own", .Some(bk_fmt_bool(c.settle_priority_attempt("route", second ?? "", false)?)))
+    bk_next(mut l)
+    c.clear_shared_sessions()?
+    l.record("clear blocker", .None)
+    bk_next(mut l)
+    l.record("seed fallback", .Some(bk_fmt_publish(bk_publish(mut c, "fallback", "route")?)))
+    bk_next(mut l)
+    let promoted = bk_publish(mut c, "promoted", "route")?
+    l.record("publish", .Some(bk_fmt_publish(promoted)))
+    let .Some(p) = promoted else {
+        fail bk_fail(.Failed, "publication fixture")
+    }
+    bk_next(mut l)
+    l.record("evict rollback", .Some(bk_fmt_bool(c.evict_shared_session("fallback", .Some(bk_mapping_gen(mut c, "fallback")?))?)))
+    bk_next(mut l)
+    l.record("rollback stale", .Some(bk_fmt_rollback(c.rollback_shared_session_and_priority_assignment(PriorityRollbackArgs { key: "promoted", route_key: "route", expected_mapping_generation: "stale", expected_assignment_generation: p.assignment_generation.clone(), previous_mapping: p.previous_mapping.clone(), previous_assignment: p.previous_assignment.clone() }, .Plain)?)))
+    bk_next(mut l)
+    l.record("rollback", .Some(bk_fmt_rollback(c.rollback_shared_session_and_priority_assignment(PriorityRollbackArgs { key: "promoted", route_key: "route", expected_mapping_generation: p.mapping_generation.clone(), expected_assignment_generation: p.assignment_generation.clone(), previous_mapping: p.previous_mapping.clone(), previous_assignment: p.previous_assignment.clone() }, .Plain)?)))
+    bk_next(mut l)
+    let republished = bk_publish(mut c, "promoted", "route")?
+    l.record("republish", .Some(bk_fmt_publish(republished)))
+    let .Some(f) = republished else {
+        fail bk_fail(.Failed, "final publication fixture")
+    }
+    bk_next(mut l)
+    l.record("finalize stale", .Some(bk_fmt_bool(c.finalize_shared_session_and_priority_assignment(PriorityFinalizeArgs { key: "promoted", route_key: "route", expected_mapping_generation: "stale", expected_assignment_generation: f.assignment_generation.clone(), rollback_mapping_key: .Some("fallback") })?)))
+    bk_next(mut l)
+    l.record("finalize", .Some(bk_fmt_bool(c.finalize_shared_session_and_priority_assignment(PriorityFinalizeArgs { key: "promoted", route_key: "route", expected_mapping_generation: f.mapping_generation.clone(), expected_assignment_generation: f.assignment_generation.clone(), rollback_mapping_key: .Some("fallback") })?)))
+    bk_next(mut l)
+    let pg = bk_mapping_gen(mut c, "promoted")?
+    l.record("attach", .Some(bk_fmt_opt_str(c.attach_shared_transcript_locator("promoted", "sdk-promoted", TranscriptLocator { session_id: "sdk-promoted", config_dir: std.path.join(std.path.parent(directory) ?? "", "config") }, .Some(pg))?)))
+    bk_next(mut l)
+    l.record("pins before eviction", .Some(bk_fmt_pins(c.transcript_pins()?)))
+    bk_next(mut l)
+    l.record("evict live assignment", .Some(bk_fmt_bool(c.evict_shared_session("promoted", .Some(bk_mapping_gen(mut c, "promoted")?))?)))
+    bk_next(mut l)
+    l.record("assignment survives", .Some(bk_fmt_priority(c.lookup_priority_assignment("route")?)))
+    bk_next(mut l)
+    c.clear_shared_sessions()?
+    l.record("clear", .None)
+    c.config.limits.max_sessions = 1
+    bk_next(mut l)
+    l.record("mapping cap first", .Some(bk_fmt_opt_str(c.store_shared_session(StoreSessionArgs { key: "old", claude_session_id: "old" })?)))
+    bk_next(mut l)
+    l.record("mapping cap second", .Some(bk_fmt_opt_str(c.store_shared_session(StoreSessionArgs { key: "new", claude_session_id: "new" })?)))
+    bk_next(mut l)
+    l.record("pruned mapping", .Some(bk_fmt_lookup(c.lookup_shared_session("old")?)))
+    c.config.limits.max_sessions = 20
+    c.config.limits.max_priority_assignments = 1
+    bk_next(mut l)
+    l.record("route cap first", .Some(bk_fmt_publish(bk_publish(mut c, "one", "one")?)))
+    bk_next(mut l)
+    l.record("route cap second", .Some(bk_fmt_publish(bk_publish(mut c, "two", "two")?)))
+    bk_next(mut l)
+    l.record("pruned route", .Some(bk_fmt_priority(c.lookup_priority_assignment("one")?)))
+    c.config.limits.max_priority_attempts = 1
+    bk_next(mut l)
+    let one = c.claim_priority_attempt("one", bk_priority_gen(mut c, "one")?, .None)?
+    l.record("attempt cap first", .Some(if one is .Some(t) { "{\"ownerToken\":${bk_js(t)}}" } else { "false" }))
+    bk_next(mut l)
+    let two = c.claim_priority_attempt("two", bk_priority_gen(mut c, "two")?, .None)?
+    l.record("attempt cap reject", .Some(if two is .Some(t) { "{\"ownerToken\":${bk_js(t)}}" } else { "false" }))
+    bk_next(mut l)
+    let recovery = c.lookup_session_recovery("two")?
+    l.record("recovery", if recovery is .Some(r) { .Some(bk_fmt_recovery(r, false)) } else { .None })
+    bk_next(mut l)
+    let items: Vec<str> = []
+    for r in c.list_stored_sessions()? {
+        items.push(bk_fmt_recovery(r, true))
+    }
+    l.record("list", .Some("[${std.text.join(items, ",")}]"))
+    bk_next(mut l)
+    l.record("snapshot", .Some(bk_fmt_snapshot(c.snapshot()?)))
+    bk_next(mut l)
+    l.record("generations", .Some(bk_fmt_generations(c.generation_snapshot("two", ["p", "default"])?)))
+    bk_next(mut l)
+    l.record("pins", .Some(bk_fmt_pins(c.transcript_pins()?)))
+    l.mid_dump = bk_dump(db) ?? "<dump failed>"
+    bk_next(mut l)
+    c.clear_shared_sessions()?
+    l.record("final clear", .None)
+    bk_next(mut l)
+    l.record("empty snapshot", .Some(bk_fmt_snapshot(c.snapshot()?)))
+    bk_next(mut l)
+    l.record("empty generations", .Some(bk_fmt_generations(c.generation_snapshot("two", ["p"])?)))
+    bk_next(mut l)
+    l.record("empty pins", .Some(bk_fmt_pins(c.transcript_pins()?)))
+}
+
+test "bookkeeping-store-differential.test.ts: Blood runs upstream's ledger with exact step results and byte-identical dumps" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Stepped } {
+        let root = bk_repo_root()?
+        let t = std.r#test.TempDir.with_prefix("bm-bk-ledger")?
+        let raw = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let out = std.path.resolve(raw)?
+        let _ = bk_sh("cd \"$1\" && BK_OUT=\"$2\" HOME=\"$2\" exec bun test ./docs/session-reference/sqlite/ledger.test.ts >/dev/null 2>&1", [root, out.clone()])?
+        let expected = std.sys.Fs.read_text(std.path.join(out, "results.jsonl"))?.lines()
+        let directory = std.path.join(out, "blood")
+        let db = std.path.join(directory, BK_FILENAME)
+        let c = BkConn.open(BkConfig { dir: directory.clone() })?
+        let l = BkLedger { lines: [], step: 0, mid_dump: "" }
+        let r = try bk_run_ledger(mut c, directory, db, mut l)
+        let final_dump = bk_dump(db) ?? "<dump failed>"
+        c.close()
+        r?
+        assert l.lines.len() == 41 && expected.len() == 41
+        assert l.mid_dump.contains("INSERT INTO mappings VALUES('two','sdk-two'")
+        for i in 0..l.lines.len() {
+            assert l.lines[i] == expected[i]
+        }
+        assert l.mid_dump == std.sys.Fs.read_text(std.path.join(out, "up-mid.dump"))?
+        assert final_dump == std.sys.Fs.read_text(std.path.join(out, "up-final.dump"))?
+    }
+}
+
+// --- Files across implementations ---
+
+priv fn bk_upstream(root: str, home: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let all: Vec<str> = [root.clone(), home.clone()]
+    for a in args {
+        all.push(a.clone())
+    }
+    bk_sh("cd \"$1\" && HOME=\"$2\" && export HOME && shift 2 && exec bun docs/session-reference/sqlite/upstream.ts \"$@\"", all)?
+}
+
+priv fn bk_generation_of(l: SessionLookup) -> str {
+    match l {
+        .Found { generation, .. } => generation.clone()
+        .Missing { generation, .. } => generation.clone() ?? ""
+    }
+}
+
+priv fn bk_blood_writes(mut c: BkConn, dir: str) -> Vec<str> needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    let out: Vec<str> = []
+    let usage: JsMap<Json> = JsMap.new()
+    usage.set("input_tokens", .Num(5.0))
+    let g = c.store_shared_session(StoreSessionArgs {
+        key: "bl-a"
+        claude_session_id: "sdk-bl-a"
+        message_count: .Some(3.0)
+        lineage_hash: .Some("lin")
+        message_hashes: .Some(["h1", "h2", "h3"])
+        sdk_message_uuids: .Some([.None, .Some("u1"), .None])
+        context_usage: .Some(.Obj(usage))
+        message_block_hashes: .Some([["b1"], ["b2"], ["b3"]])
+        current_transcript: .Some(TranscriptLocator { session_id: "sdk-bl-a", config_dir: dir.clone() })
+    })?
+    out.push(g ?? "")
+    let p = c.store_shared_session_and_priority_assignment(PriorityStoreArgs {
+        key: "bl-b"
+        claude_session_id: "sdk-bl-b"
+        message_count: 2.0
+        lineage_hash: "lineage"
+        message_hashes: ["a", "b"]
+        message_block_hashes: [["a"], ["b"]]
+        expected_mapping_generation: bk_generation_of(c.lookup_shared_session("bl-b")?)
+        priority: PriorityPublication {
+            route_key: "bl-route"
+            profile_id: "p"
+            last_human_turn_digest: "ccccccccccccccccccccccccccccccccccccccccccc"
+            last_human_turn_issued_at: 7
+            expected_assignment_generation: c.lookup_priority_assignment("bl-route")?.generation
+        }
+    })?
+    assert p.is_some()
+    let claim = c.claim_priority_attempt("bl-route", c.lookup_priority_assignment("bl-route")?.generation, .Some(PriorityAttemptTurn { turn_id: "ddddddddddddddddddddddddddddddddddddddddddd", issued_at: 8 }))?
+    assert claim.is_some()
+    let _ = c.checkpoint()?
+    out
+}
+
+priv fn bk_lookup_line(mut c: BkConn, key: str) -> str needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    let l = c.lookup_shared_session(key)?
+    match l {
+        .Found { session, generation } => {
+            let cur = if session.get_view("currentTranscript") is .Some(j) { stringify(j.to_owned()) } else { "null" }
+            let count = if session.get_view("messageCount") is .Some(j) { stringify(j.to_owned()) } else { "null" }
+            "{\"key\":${bk_js(key)},\"status\":\"found\",\"generation\":${bk_js(generation)},\"claudeSessionId\":${bk_js(obj_str(session, "claudeSessionId") ?? "")},\"messageCount\":$count,\"currentTranscript\":$cur}"
+        }
+        .Missing { generation, .. } => "{\"key\":${bk_js(key)},\"status\":\"missing\",\"generation\":${bk_js(generation ?? "")},\"claudeSessionId\":null,\"messageCount\":null,\"currentTranscript\":null}"
+    }
+}
+
+priv fn bk_route_line(mut c: BkConn, route: str) -> str needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    let l = c.lookup_priority_assignment(route)?
+    let status = if l.assignment.is_some() { "found" } else { "missing" }
+    let mapping = if l.assignment is .Some(a) { bk_js(a.mapping_key) } else { "" }
+    let blocked = if l.attempt is .Some(t) { bk_fmt_bool(t.blocked) } else { "null" }
+    let out = "{\"route\":${bk_js(route)},\"status\":\"$status\",\"generation\":${bk_js(l.generation)}"
+    if !mapping.is_empty() {
+        out.push(",\"mappingKey\":$mapping")
+    }
+    out.push(",\"blocked\":$blocked}")
+    out
+}
+
+priv fn bk_blood_lines(mut c: BkConn, keys: Vec<str>) -> str needs { std.sys.Fs, std.os.Libc } fails { BkFailure } {
+    let out = ""
+    for k in keys {
+        if k.starts_with("route:") {
+            let route: str = k["route:".len()..]
+            out.push(bk_route_line(mut c, route.clone())?)
+        } else {
+            out.push(bk_lookup_line(mut c, k)?)
+        }
+        out.push("\n")
+    }
+    out
+}
+
+test "parity: upstream's strict open accepts a directory Blood created and wrote, and Blood reads upstream's writes to it" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let root = bk_repo_root()?
+        let t = std.r#test.TempDir.with_prefix("bm-bk-up")?
+        let raw = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.path.resolve(raw)?
+        let dir = std.path.join(home, "sessions")
+        let c = BkConn.open(BkConfig { dir: dir.clone() })?
+        let r = try bk_blood_writes(mut c, dir)
+        c.close()
+        r?
+        let keys: Vec<str> = ["bl-a", "bl-b", "route:bl-route", "nope"]
+        // Upstream opens Blood's file strictly and agrees on every lookup.
+        let up = bk_upstream(root, home, ["verify", dir.clone(), "bl-a", "bl-b", "route:bl-route", "nope"])?
+        let c2 = BkConn.open(BkConfig { dir: dir.clone() })?
+        let mine = try bk_blood_lines(mut c2, keys)
+        c2.close()
+        assert up == mine?
+        // Upstream writes into the Blood-created file; Blood reads them back.
+        let _ = bk_upstream(root, home, ["write", dir.clone(), "up"])?
+        let after = bk_upstream(root, home, ["verify", dir.clone(), "bl-a", "up-a", "up-b", "route:up-route", "route:bl-route"])?
+        let c3 = BkConn.open(BkConfig { dir: dir.clone() })?
+        let mine_after = try bk_blood_lines(mut c3, ["bl-a", "up-a", "up-b", "route:up-route", "route:bl-route"])
+        c3.close()
+        assert after == mine_after?
+        assert after.contains("\"key\":\"up-a\",\"status\":\"found\"")
+        assert bk_sh("exec sqlite3 \"$1\" 'PRAGMA integrity_check'", [std.path.join(dir, BK_FILENAME)])?.trim() == "ok"
+    }
+}
+
+priv fn bk_gen_bookkeeping(root: str, out: str, extra_env: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = bk_sh("cd \"$1/spikes/bsqlite/fixtures\" && HOME=\"$2\" env $3 bun gen-bookkeeping.ts \"$2\" >/dev/null 2>&1; test -f \"$2/sessions/session-bookkeeping.sqlite\"", [root.clone(), out.clone(), extra_env.clone()])?
+}
+
+test "parity: Blood opens a directory upstream created and wrote, including a crash-left WAL" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let root = bk_repo_root()?
+        let t = std.r#test.TempDir.with_prefix("bm-bk-gen")?
+        let raw = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.path.resolve(raw)?
+        // KEEP_WAL=1 SIGKILLs upstream after its last write: ses_tail lives
+        // only in uncheckpointed WAL frames beside a live -shm.
+        bk_gen_bookkeeping(root, home, "KEEP_WAL=1")?
+        let dir = std.path.join(home, "sessions")
+        assert std.sys.Fs.stat(std.path.join(dir, "$BK_FILENAME-wal"))?.len > 0
+        let keys: Vec<str> = ["ses_0", "ses_1", "ses_4", "ses_tail", "nope"]
+        let c = BkConn.open(BkConfig { dir: dir.clone() })?
+        let mine = try bk_blood_lines(mut c, keys)
+        let pins = try c.transcript_pins()
+        c.close()
+        let up = bk_upstream(root, home, ["verify", dir.clone(), "ses_0", "ses_1", "ses_4", "ses_tail", "nope"])?
+        assert up == mine?
+        assert up.contains("\"key\":\"ses_tail\",\"status\":\"found\"")
+        assert pins?.len() == 7
+        assert bk_sh("exec sqlite3 \"$1\" 'PRAGMA integrity_check'", [std.path.join(dir, BK_FILENAME)])?.trim() == "ok"
+    }
+}
+
+priv fn bk_trace_param(j: Json) -> bsqlite.OwnedVal {
+    match j {
+        .Null => .Null
+        .Num(n) => if n == n.to_i64().to_f64() { bsqlite.OwnedVal.Int(n.to_i64()) } else { bsqlite.OwnedVal.Real(n) }
+        .Str(s) => bk_text(s)
+        .Bool(b) => bk_int(if b { 1 } else { 0 })
+        .Obj(o) => {
+            if obj_str(o, "bigint") is .Some(b) {
+                return bk_int(std.num.parse_i64(b) ?? 0)
+            }
+            let hex = obj_str(o, "blob") ?? ""
+            let bytes: Vec<u8> = []
+            let i: u64 = 0
+            while i + 1 < hex.len() {
+                bytes.push(((std.enc.hex_nibble(hex.byte(i)) ?? 0) << 4) | (std.enc.hex_nibble(hex.byte(i + 1)) ?? 0))
+                i += 2
+            }
+            bsqlite.OwnedVal.Blob(bytes)
+        }
+        _ => .Null
+    }
+}
+
+/// Re-runs every main-database statement upstream recorded after the
+/// snapshot marker, with upstream's exact parameters. `true` when every
+/// statement succeeded.
+priv fn bk_replay(mut db: bsqlite.Database, trace: str, main_suffix: str) -> u64 needs { std.sys.Fs } fails { BkFailure } {
+    let started = false
+    let n: u64 = 0
+    for line in trace.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let .Obj(r) = parse_json(line) ?? Json.Null else {
+            fail bk_fail(.Failed, "bad trace line")
+        }
+        if obj_str(r, "marker") == .Some("snapshot") {
+            started = true
+            continue
+        }
+        if !started || !(obj_str(r, "file") ?? "").ends_with(main_suffix) {
+            continue
+        }
+        let sql = (obj_str(r, "sql") ?? "").trim()
+        let params: Vec<bsqlite.OwnedVal> = []
+        if r.get_view("params") is .Some(Json.Arr(items)) {
+            for p in items {
+                params.push(bk_trace_param(p))
+            }
+        }
+        let upper = sql.upper()
+        if upper.starts_with("SELECT") || upper.starts_with("PRAGMA") {
+            let _ = db.query_params(sql, params.view_of()) catch {
+                e => fail bk_fail(.Failed, "replay query failed: ${bsqlite.error_text(e)}: $sql")
+            }
+        } else {
+            let _ = db.exec_params(sql, params.view_of()) catch {
+                e => fail bk_fail(.Failed, "replay statement failed: ${bsqlite.error_text(e)}: $sql")
+            }
+        }
+        n += 1
+    }
+    n
+}
+
+test "parity: replaying upstream's recorded write sequence from Blood leaves a byte-identical .dump" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = bk_repo_root()?
+        let t = std.r#test.TempDir.with_prefix("bm-bk-replay")?
+        let raw = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.path.resolve(raw)?
+        let trace = std.path.join(home, "trace.jsonl")
+        let snap = std.path.join(home, "snap.sqlite")
+        let _ = bk_sh("cd \"$1/spikes/bsqlite/fixtures\" && HOME=\"$2\" SQL_TRACE=\"$3\" SNAPSHOT=\"$4\" bun --preload ./trace-preload.ts gen-bookkeeping.ts \"$2\" >/dev/null 2>&1", [root.clone(), home.clone(), trace.clone(), snap.clone()])?
+        let expected = bk_dump(std.path.join(home, "sessions/$BK_FILENAME"))?
+        let replay_dir = std.path.join(home, "replay")
+        std.sys.Fs.create_dir_mode(replay_dir, 0o700)?
+        let target = std.path.join(replay_dir, BK_FILENAME)
+        let _ = std.sys.Fs.copy_file(snap, target)?
+        let db = bsqlite.Database.open_rw(target) catch {
+            e => fail bk_sql_failure(e)
+        }
+        let replayed = try {
+            bk_main_pragmas(mut db, "WAL")?
+            bk_replay(mut db, std.sys.Fs.read_text(trace) ?? "", "/sessions/$BK_FILENAME")?
+        }
+        bk_close(move db)
+        assert replayed? > 10
+        assert bk_dump(target)? == expected
+        assert expected.contains("INSERT INTO mappings VALUES('ses_tail'")
+    }
+}
+
+test "interop: a Blood process and upstream share one WAL database, writing concurrently, losing nothing" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let root = bk_repo_root()?
+        let t = std.r#test.TempDir.with_prefix("bm-bk-live")?
+        let raw = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.path.resolve(raw)?
+        let dir = std.path.join(home, "sessions")
+        // Blood bootstraps the directory; upstream joins it as a second runtime.
+        let c = BkConn.open(BkConfig { dir: dir.clone(), lock_wait_ms: 20000 })?
+        let go = std.path.join(home, "go")
+        let done = std.path.join(home, "done")
+        let count: u64 = 150
+        let started: Option<str> = try bk_sh("cd \"$1\" && (HOME=\"$2\" bun docs/session-reference/sqlite/upstream.ts interop \"$3\" \"$4\" \"$5\" \"$6\" > \"$2/interop.log\" 2>&1 &) ; echo started", [root, home.clone(), dir.clone(), "$count", go.clone(), done.clone()])
+        let r = try bk_interop_writes(mut c, go, done, count)
+        let contended = c.busy_retries
+        c.close()
+        // The two writers really overlapped: Blood met upstream's lock.
+        assert contended > 0
+        assert started.is_some()
+        let written = r?
+        assert written == count
+        assert std.sys.Fs.read_text(done)?.contains("\"written\":$count")
+        let c2 = BkConn.open(BkConfig { dir: dir.clone() })?
+        let all = try c2.list_stored_sessions()
+        c2.close()
+        let rows = all?
+        assert rows.len() == count * 2
+        let db = std.path.join(dir, BK_FILENAME)
+        assert bk_sh("exec sqlite3 \"$1\" 'PRAGMA integrity_check'", [db.clone()])?.trim() == "ok"
+        assert bk_sh("exec sqlite3 \"$1\" \"SELECT value FROM bookkeeping_counts WHERE kind='mappings'\"", [db])?.trim() == "${count * 2}"
+    }
+}
+
+/// Waits for upstream's runtime to hold the shared guard, releases it, then
+/// writes `count` mappings while upstream writes its own; waits for upstream
+/// to finish. Answers how many Blood writes committed.
+priv fn bk_interop_writes(mut c: BkConn, go: str, done: str, count: u64) -> u64 needs { SessionEnv, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { BkFailure } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 1_500_000_000 })
+    let _ = try std.sys.write_text(go, "go")
+    let written: u64 = 0
+    for i in 0..count {
+        let g = c.store_shared_session(StoreSessionArgs { key: "blood-$i", claude_session_id: "sdk-blood-$i", message_count: .Some((i + 1).to_f64()), lineage_hash: .Some("lin-$i") })?
+        if g.is_some() {
+            written += 1
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    let waited: u64 = 0
+    while !bk_exists(done) && waited < 60000 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        waited += 20
+    }
+    written
+}

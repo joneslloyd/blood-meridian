@@ -1,0 +1,351 @@
+namespace blood_meridian.antigravity
+
+// Completed-answer replay, the local Responses store, background job events
+// and native-session keys: the pure parts of upstream/src/proxy/backends/
+// antigravityReplay.ts, antigravityResponses.ts, antigravityJobs.ts and
+// antigravitySessions.ts. The durable `AgState` (SQLite) behind them, the
+// waiting and draining promises, and the job runner belong to the I/O half;
+// time is a parameter.
+
+/// `agRequestId(request, headers)`: the `idempotency-key` header or the
+/// body's `meridian_request_id`, which must agree.
+pub fn ag_request_id(header: Option<str>, body: Option<view std.json.Value>) -> Option<str> fails { AntigravityError } {
+    if header is .Some(h) {
+        if body is .Some(b) {
+            let same = if b is .Str(s) { s == h } else { false }
+            if !same { fail ag_error("Conflicting request IDs") }
+        }
+    }
+    let value: Option<std.json.Value> = if header is .Some(h) { .Some(jtext(h)) } else { owned_opt(body) }
+    let .Some(v) = value else { return .None }
+    let ok = if v is .Str(s) { s.len() >= 1 && s.len() <= 128 && request_id_chars(s) } else { false }
+    if !ok { fail ag_error("Request ID must contain 1\u{2013}128 ASCII letters, digits, dots, underscores, colons or hyphens") }
+    text_of(.Some(v))
+}
+
+priv fn request_id_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn choice_or_null(r: AgRequest) -> std.json.Value {
+    owned_opt(r.get("tool_choice")) ?? .Null
+}
+
+/// The history identity: `historyKey`, or `exactHistoryKey` for records
+/// written before assistant text was trimmed.
+pub fn history_identity(r: AgRequest, exact: bool) -> str {
+    if exact { exact_history_key(r.messages) } else { history_key(r.messages) }
+}
+
+/// `AgCompletedAnswers.fingerprint(request, history)`.
+pub fn completed_fingerprint(r: AgRequest, exact: bool) -> str {
+    let parts = blood_meridian.openai.list([jtext(contract_key(r)), jtext(history_identity(r, exact)), choice_or_null(r)])
+    sha256_hex(stable(parts))
+}
+
+/// `AgCompletedAnswers.key(request, scope, requestId, history)`.
+pub fn completed_key(r: AgRequest, scope: str, request_id: Option<str>, exact: bool) -> str {
+    let parts = if request_id is .Some(id) {
+        blood_meridian.openai.list([jtext(scope), jtext("request"), jtext(id)])
+    } else {
+        blood_meridian.openai.list([jtext(scope), jtext(contract_key(r)), jtext(history_identity(r, exact)), choice_or_null(r)])
+    }
+    sha256_hex(stable(parts))
+}
+
+/// `AgCompletedAnswers.eligible(request)`: the last message carries a tool result.
+pub fn completed_eligible(r: AgRequest) -> bool {
+    let n = r.messages.len()
+    if n == 0 { return false }
+    for b in r.messages[n - 1].blocks() { if b.kind() == "tool_result" { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// AgResponseStore (antigravityResponses.ts)
+// ---------------------------------------------------------------------------
+
+/// The store's budgets.
+@derive(Copy, Eq, Show)
+pub struct StoreLimits {
+    pub entries: u64 = 256
+    pub bytes: u64 = 67108864
+    pub entry_bytes: u64 = 16777216
+    pub ttl_ms: u64 = 1800000
+}
+
+priv struct StoreEntry {
+    id: str
+    scope: str
+    json: str
+    bytes: u64
+    expires: u64
+}
+
+/// A saved response: the input items, the response, and its stream events.
+pub struct StoredResponse {
+    pub input: Vec<std.json.Value>
+    pub response: std.json.Value
+    pub events: Option<Vec<std.json.Value>>
+}
+
+/// `AgResponseStore` held in memory: one oldest-first ledger with a total
+/// byte budget. The durable copy in `AgState` is the I/O half's.
+pub struct AgResponseStore {
+    limits: StoreLimits
+    entries: Vec<StoreEntry>
+    bytes: u64 = 0
+}
+
+/// An empty store.
+pub fn AgResponseStore.new(limits: StoreLimits) -> AgResponseStore {
+    AgResponseStore { limits, entries: [] }
+}
+
+priv fn AgResponseStore.remove_at(mut s: AgResponseStore, i: u64) {
+    s.bytes -= s.entries[i].bytes
+    let rest: Vec<StoreEntry> = []
+    for k in 0..s.entries.len() { if k != i { rest.push(s.entries[k].clone()) } }
+    s.entries = rest
+}
+
+priv fn AgResponseStore.remove(mut s: AgResponseStore, id: str) {
+    for i in 0..s.entries.len() {
+        if s.entries[i].id == id {
+            s.remove_at(i)
+            return
+        }
+    }
+}
+
+priv fn AgResponseStore.prune(mut s: AgResponseStore, now: u64) {
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if s.entries[i].expires <= now { s.remove_at(i) } else { i += 1 }
+    }
+}
+
+/// `JSON.stringify({ input, response, events })`.
+pub fn stored_json(input: Vec<std.json.Value>, response: std.json.Value, events: Option<Vec<std.json.Value>>) -> str {
+    let o = object_of([("input", blood_meridian.openai.list(input.clone())), ("response", response.clone())])
+    if events is .Some(es) { obj_set(mut o, "events", blood_meridian.openai.list(es.clone())) }
+    js_json(o)
+}
+
+/// `put(id, scope, input, response, events)`.
+pub fn AgResponseStore.put(mut s: AgResponseStore, id: str, scope: str, json: str, now: u64) fails { AntigravityError } {
+    let bytes = json.len()
+    if bytes > s.limits.entry_bytes || bytes > s.limits.bytes {
+        fail ag_error_status("Stored response exceeds the local storage budget; retry with store: false and full history", 413)
+    }
+    s.prune(now)
+    s.remove(id)
+    while s.entries.len() > 0 && (s.entries.len() >= s.limits.entries || s.bytes + bytes > s.limits.bytes) { s.remove_at(0) }
+    s.entries.push(StoreEntry { id: id.clone(), scope: scope.clone(), json: json.clone(), bytes, expires: now + s.limits.ttl_ms })
+    s.bytes += bytes
+}
+
+/// `get(id, scope)`: a miss, a foreign scope and an expired entry are all 404.
+pub fn AgResponseStore.get(mut s: AgResponseStore, id: str, scope: str, now: u64) -> StoredResponse fails { AntigravityError } {
+    s.prune(now)
+    for e in s.entries {
+        if e.id == id && e.scope == scope {
+            let v = blood_meridian.openai.parse(e.json) catch { std.json.Bad { .. } => .Null }
+            let input: Vec<std.json.Value> = []
+            if prop(v, "input") is .Some(i) {
+                if i is .List { items } { for k in 0..items.len() { input.push(items[k].clone()) } }
+            }
+            let events: Option<Vec<std.json.Value>> = .None
+            if prop(v, "events") is .Some(ev) {
+                if ev is .List { items } {
+                    let es: Vec<std.json.Value> = []
+                    for k in 0..items.len() { es.push(items[k].clone()) }
+                    events = .Some(es)
+                }
+            }
+            return StoredResponse { input, response: owned_opt(prop(v, "response")) ?? .Null, events }
+        }
+    }
+    fail ag_error_with("Response not found: it may be unstored, deleted, expired, evicted or outside this storage/credential scope", 404, "not_found_error")
+}
+
+/// `delete(id, scope)`.
+pub fn AgResponseStore.delete(mut s: AgResponseStore, id: str, scope: str, now: u64) -> std.json.Value fails { AntigravityError } {
+    let _ = s.get(id, scope, now)?
+    s.remove(id)
+    object_of([("id", jtext(id)), ("object", jtext("response")), ("deleted", .Bool(true))])
+}
+
+/// The ids held, oldest first.
+pub fn AgResponseStore.ids(s: AgResponseStore) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.entries { out.push(e.id.clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Replay of a completed answer (antigravityReplay.ts:136)
+// ---------------------------------------------------------------------------
+
+/// The replayed answer's headers: the response's own (lowercase names), plus
+/// the replay marks.
+pub fn replay_ag_headers(headers: Vec<(str, str)>, stream: bool) -> Vec<(str, str)> {
+    let out = headers.clone()
+    set_header(mut out, "x-meridian-response-replayed", "true")
+    set_header(mut out, "cache-control", "no-store")
+    if stream {
+        set_header(mut out, "content-type", "text/event-stream")
+        set_header(mut out, "x-accel-buffering", "no")
+    } else {
+        // `Response.json` adds its type only when none was given.
+        let typed = false
+        for e in out { if e.0 == "content-type" { typed = true } }
+        if !typed { out.push(("content-type", "application/json;charset=utf-8")) }
+    }
+    out
+}
+
+priv fn set_header(mut h: Vec<(str, str)>, key: str, value: str) {
+    for e in mut h {
+        if e.0 == key {
+            e.1 = value.clone()
+            return
+        }
+    }
+    h.push((key.clone(), value.clone()))
+}
+
+/// The SSE frames that replay a completed answer, in order: text and tool
+/// input in 4096-unit deltas.
+pub fn replay_ag_frames(answer: std.json.Value) -> Vec<str> {
+    let frames: Vec<std.json.Value> = []
+    let start = answer.clone()
+    obj_set(mut start, "content", blood_meridian.openai.empty_list())
+    obj_set(mut start, "stop_reason", .Null)
+    obj_set(mut start, "stop_sequence", .Null)
+    let usage = obj_merge(prop(answer, "usage"), .None)
+    obj_set(mut usage, "output_tokens", jnum(0))
+    obj_set(mut start, "usage", usage)
+    frames.push(object_of([("type", jtext("message_start")), ("message", start)]))
+    let blocks: Vec<std.json.Value> = []
+    if prop(answer, "content") is .Some(c) {
+        if c is .List { items } { for i in 0..items.len() { blocks.push(items[i].clone()) } }
+    }
+    for index in 0..blocks.len() {
+        let block = blocks[index]
+        let is_text = prop_is(block, "type", "text")
+        let opening = if is_text { text_block_value("") } else {
+            let copy = block.clone()
+            obj_set(mut copy, "input", empty_object())
+            copy
+        }
+        frames.push(object_of([("type", jtext("content_block_start")), ("index", jnum(index)), ("content_block", opening)]))
+        let text = if is_text { text_of(prop(block, "text")) ?? "" } else { blood_meridian.openai.stringify_opt(prop(block, "input")) ?? "" }
+        let len = utf16_len(text)
+        let offset: u64 = 0
+        while offset < len {
+            let piece = slice16(text, offset, std.num.min(offset + 4096, len))
+            let delta = if is_text {
+                object_of([("type", jtext("text_delta")), ("text", jtext(piece))])
+            } else {
+                object_of([("type", jtext("input_json_delta")), ("partial_json", jtext(piece))])
+            }
+            frames.push(object_of([("type", jtext("content_block_delta")), ("index", jnum(index)), ("delta", delta)]))
+            offset += 4096
+        }
+        frames.push(object_of([("type", jtext("content_block_stop")), ("index", jnum(index))]))
+    }
+    let delta = object_of([("stop_reason", owned_opt(prop(answer, "stop_reason")) ?? .Null), ("stop_sequence", owned_opt(prop(answer, "stop_sequence")) ?? .Null)])
+    let tail = object_of([("type", jtext("message_delta")), ("delta", delta)])
+    if prop(answer, "usage") is .Some(u) { obj_set(mut tail, "usage", u.to_owned()) }
+    frames.push(tail)
+    frames.push(object_of([("type", jtext("message_stop"))]))
+    let out: Vec<str> = []
+    for f in frames { out.push("event: ${text_of(prop(f, "type")) ?? ""}\ndata: ${js_json(f)}\n\n") }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Background job events (antigravityJobs.ts)
+// ---------------------------------------------------------------------------
+
+/// `responseEvents(response)`: the synthetic event log of a stored response
+/// that has none of its own.
+pub fn response_events(response: std.json.Value) -> Vec<std.json.Value> fails { AntigravityError } {
+    let events: Vec<std.json.Value> = []
+    let created = response.clone()
+    obj_set(mut created, "status", jtext("in_progress"))
+    obj_set(mut created, "output", blood_meridian.openai.empty_list())
+    obj_set(mut created, "usage", .Null)
+    events.push(object_of([("type", jtext("response.created")), ("response", created), ("sequence_number", jnum(0))]))
+    let .Some(output) = prop(response, "output") else { fail ag_error_with("Stored response output is not an array", 500, "api_error") }
+    let .List { items } = output else { fail ag_error_with("Stored response output is not an array", 500, "api_error") }
+    for index in 0..items.len() {
+        if !(items[index] is .Object { .. }) { fail ag_error_with("Stored response output item is not an object", 500, "api_error") }
+        for kind in ["response.output_item.added", "response.output_item.done"] {
+            let n = events.len()
+            events.push(object_of([("type", jtext(kind)), ("output_index", jnum(index)), ("item", items[index].clone()), ("sequence_number", jnum(n))]))
+        }
+    }
+    let n = events.len()
+    let status = blood_meridian.openai.to_js_string(prop(response, "status"))
+    events.push(object_of([("type", jtext("response.$status")), ("response", response.clone()), ("sequence_number", jnum(n))]))
+    events
+}
+
+/// `agEventStream(events, startingAfter)`: the SSE text of the events after
+/// a cursor.
+pub fn ag_event_stream(events: Vec<std.json.Value>, starting_after: i64) -> str {
+    let out: str = ""
+    for e in events {
+        let seq = blood_meridian.openai.number_opt(prop(e, "sequence_number")) ?? -1.0
+        if seq > starting_after.to_f64() {
+            out.push("event: ${blood_meridian.openai.to_js_string(prop(e, "type"))}\ndata: ${js_json(e)}\n\n")
+        }
+    }
+    out
+}
+
+/// The queued response `AgResponseJobs.start` returns and stores first.
+pub fn queued_response(id: str, created_at: u64, model: str) -> std.json.Value {
+    object_of([
+        ("id", jtext(id)), ("object", jtext("response")), ("created_at", jnum(created_at)), ("model", jtext(model)),
+        ("status", jtext("queued")), ("output", blood_meridian.openai.empty_list()), ("background", .Bool(true)), ("store", .Bool(true)),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Native sessions (antigravitySessions.ts)
+// ---------------------------------------------------------------------------
+
+/// `AgNativeSessions.eligible(request)` under the operator options.
+pub fn native_session_eligible(r: AgRequest, reuse_conversations: bool, allow_browser: bool, allow_subagents: bool) -> bool {
+    if !reuse_conversations || allow_browser || allow_subagents { return false }
+    if prop_opt(r.get("output_config"), "format").is_some() && blood_meridian.openai.truthy(prop_opt(r.get("output_config"), "format")) { return false }
+    if r.get("stop_sequences") is .Some(s) {
+        if s is .List { items } { if items.len() > 0 { return false } }
+    }
+    !has_ag_images(r.messages)
+}
+
+/// The resumable prefix of `claim(request)`: the messages up to the last
+/// assistant turn, when only user messages follow it.
+pub fn native_session_prefix(r: AgRequest) -> Option<u64> {
+    let count: u64 = 0
+    for i in 0..r.messages.len() { if r.messages[i].role == "assistant" { count = i + 1 } }
+    if count == 0 || count == r.messages.len() { return .None }
+    for i in count..r.messages.len() { if r.messages[i].role != "user" { return .None } }
+    .Some(count)
+}
+
+/// `AgNativeSessions.key(request, messages, history)`.
+pub fn native_session_key(r: AgRequest, messages: Vec<AgMessage>, exact: bool) -> str {
+    let text = contract_key(r)
+    text.push(if exact { exact_history_key(messages) } else { history_key(messages) })
+    sha256_hex(text)
+}

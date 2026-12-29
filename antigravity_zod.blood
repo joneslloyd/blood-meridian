@@ -1,0 +1,859 @@
+namespace blood_meridian.antigravity
+
+// The slice of zod 4.4.3 (upstream/node_modules/zod/v4) that upstream's
+// Antigravity request schemas use, as an interpreter over schema values.
+// Upstream turns zod's issues into its error text with
+// `path.join(".") + " " + message`, so the issue order, paths and English
+// messages (zod/v4/locales/en.js) are reproduced exactly. Parsing also rebuilds
+// the value the way zod does: object members in shape order, unknown members
+// stripped, kept after the shape (passthrough) or refused (strict), and
+// defaults filled in.
+
+/// One step of an issue's path.
+@derive(Eq, Show)
+pub enum PathSeg {
+    Key(str)
+    Index(u64)
+}
+
+/// An issue's `continue` flag: `true`, absent, or `false`. Absent and `false`
+/// both abort later checks; only `false` also stops checks that carry a
+/// `when` guard (the length checks).
+@derive(Copy, Eq, Show)
+pub enum Cont {
+    Yes
+    Unset
+    No
+}
+
+/// A finalised zod issue.
+@derive(Eq, Show)
+pub struct Issue {
+    /// Innermost segment first: zod's `prefixIssues` unshifts.
+    pub rpath: Vec<PathSeg>
+    pub message: str
+    pub cont: Cont
+}
+
+/// `issue.path.join(".")`.
+pub fn Issue.path_text(i: Issue) -> str {
+    let out: str = ""
+    let n = i.rpath.len()
+    for k in 0..n {
+        if k > 0 { out.push(".") }
+        match i.rpath[n - 1 - k] {
+            .Key(s) => out.push(s),
+            .Index(x) => std.text.push_u64(mut out, x),
+        }
+    }
+    out
+}
+
+/// A regular expression upstream's schemas test, by name.
+@derive(Copy, Eq, Show)
+pub enum Pat {
+    /// `/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/`
+    ModelSlug
+    /// `/^[a-zA-Z0-9_-]{1,64}$/`
+    ToolName
+    /// `/^[A-Za-z0-9+/]*={0,2}$/`
+    Base64
+}
+
+/// A `.refine(fn, message)` predicate, by name.
+@derive(Copy, Eq, Show)
+pub enum RefineKind {
+    /// `data.length % 4 === 0`
+    Base64Length
+    /// `json.safeParse(JSON.parse(value)).success`
+    JsonObjectText
+    /// `value.startsWith('data:image/') || value.startsWith('https://')`
+    ImageUrl
+    /// `Object.keys(value).length <= 16`
+    AtMost16Keys
+}
+
+/// A check on a string, in the order the schema chains them.
+@derive(Eq, Show)
+pub enum StrCheck {
+    Min(u64)
+    Max(u64)
+    Match(Pat)
+    StartsWith(str)
+    /// `z.url()`'s own format check.
+    Url
+}
+
+/// A check on a number.
+@derive(Copy, Eq, Show)
+pub enum NumCheck {
+    /// `.int()`: a safe integer.
+    Int
+    /// `.positive()` and other exclusive minimums.
+    Gt(f64)
+    /// `.max(n)`.
+    Lte(f64)
+}
+
+/// How an object treats members its shape does not name.
+@derive(Copy, Eq, Show)
+pub enum ObjMode {
+    Strip
+    Strict
+    Passthrough
+}
+
+/// A zod schema.
+@derive(Eq, Show)
+pub enum Z {
+    Str(Vec<StrCheck>)
+    Num(Vec<NumCheck>)
+    Bool
+    Unknown
+    /// `z.literal(v)`.
+    Lit(std.json.Value)
+    /// `z.enum([...])` over strings.
+    Enum(Vec<str>)
+    Arr { elem: Vec<Z>, min: Option<u64>, max: Option<u64> }
+    Obj { keys: Vec<str>, vals: Vec<Z>, mode: ObjMode }
+    /// `z.record(z.string(), value)`.
+    Record(Vec<Z>)
+    Union(Vec<Z>)
+    /// `z.discriminatedUnion(key, options)`.
+    Disc { key: str, opts: Vec<Z> }
+    Opt(Vec<Z>)
+    Nullable(Vec<Z>)
+    Default { inner: Vec<Z>, value: std.json.Value }
+    /// `inner.refine(kind, message)`.
+    Refined { inner: Vec<Z>, kind: RefineKind, message: str }
+    /// `EFFORT_INPUT.transform(clampAgEffort)`: a pipe into a transform.
+    ClampEffort(Vec<Z>)
+}
+
+// ---------------------------------------------------------------------------
+// Builders
+// ---------------------------------------------------------------------------
+
+/// `z.string()` with checks.
+pub fn zstr(move checks: Vec<StrCheck>) -> Z { .Str(checks) }
+
+/// `z.array(elem)`.
+pub fn zarr(move elem: Z) -> Z { .Arr { elem: [elem], min: .None, max: .None } }
+
+/// `z.object(shape)` from parallel key and schema lists.
+pub fn zobj(move keys: Vec<str>, move vals: Vec<Z>, mode: ObjMode) -> Z {
+    .Obj { keys, vals, mode }
+}
+
+/// `schema.optional()`.
+pub fn zopt(move z: Z) -> Z { .Opt([z]) }
+
+/// `z.literal(text)`.
+pub fn zlit(text: str) -> Z { .Lit(.Str(text.clone())) }
+
+/// `z.record(z.string(), z.unknown())`.
+pub fn zjson_record() -> Z { .Record([.Unknown]) }
+
+/// `z.enum` over a fixed list.
+pub fn zenum(move values: Vec<str>) -> Z { .Enum(values) }
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+/// The result of running a schema: zod's payload.
+pub struct ZResult {
+    /// `undefined` is `.None`.
+    pub value: Option<std.json.Value>
+    pub issues: Vec<Issue>
+    /// zod's `payload.aborted`, set by a failed pipe.
+    pub aborted: bool = false
+}
+
+/// `schema.safeParse(value)`: the parsed value, or every issue.
+pub fn zparse(z: Z, input: Option<view std.json.Value>) -> ZResult {
+    zrun(z, input)
+}
+
+/// zod's `util.aborted(x, start)`.
+priv fn aborted_from(r: ZResult, start: u64) -> bool {
+    if r.aborted { return true }
+    for i in start..r.issues.len() {
+        if r.issues[i].cont != .Yes { return true }
+    }
+    false
+}
+
+priv fn explicitly_aborted(r: ZResult) -> bool {
+    if r.aborted { return true }
+    for i in r.issues {
+        if i.cont == .No { return true }
+    }
+    false
+}
+
+priv fn issue(message: str, cont: Cont) -> Issue {
+    Issue { rpath: [], message: message.clone(), cont }
+}
+
+priv fn ok(move v: Option<std.json.Value>) -> ZResult {
+    ZResult { value: v, issues: [] }
+}
+
+priv fn fail_with(move v: Option<std.json.Value>, move i: Issue) -> ZResult {
+    ZResult { value: v, issues: [i] }
+}
+
+priv fn owned(v: Option<view std.json.Value>) -> Option<std.json.Value> {
+    if v is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+/// zod's `util.parsedType` for the locale's "received" word.
+pub fn parsed_type(v: Option<view std.json.Value>) -> str {
+    let .Some(x) = v else { return "undefined" }
+    match x {
+        .Null => "null",
+        .Bool(_) => "boolean",
+        .Number(n) => {
+            let f = std.num.parse_f64(n.text) ?? 0.0
+            if f.is_nan() { "NaN" } else { "number" }
+        }
+        .Str(_) => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+priv fn invalid_type(expected: str, input: Option<view std.json.Value>) -> Issue {
+    issue("Invalid input: expected $expected, received ${parsed_type(input)}", .Unset)
+}
+
+/// zod's `stringifyPrimitive`: strings in plain double quotes, no escaping.
+priv fn primitive_text(v: std.json.Value) -> str {
+    match v {
+        .Str(s) => "\"$s\"",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Number(n) => blood_meridian.openai.number_string(std.num.parse_f64(n.text) ?? 0.0),
+        _ => "[object Object]",
+    }
+}
+
+priv fn num_text(x: f64) -> str { blood_meridian.openai.number_string(x) }
+
+priv fn json_number(v: Option<view std.json.Value>) -> Option<f64> {
+    let .Some(x) = v else { return .None }
+    if x is .Number(n) { (try std.num.parse_f64(n.text)).ok() } else { .None }
+}
+
+/// `value.length` for the length checks' `when` guard: strings count UTF-16
+/// units, arrays count items, objects answer their `length` member.
+priv fn js_length(v: Option<view std.json.Value>) -> Option<(f64, str)> {
+    let .Some(x) = v else { return .None }
+    match x {
+        .Str(s) => .Some((utf16_len(s).to_f64(), "string")),
+        .List { items } => .Some((items.len().to_f64(), "array")),
+        .Object { .. } => {
+            let .Some(l) = x.get_view("length") else { return .None }
+            .Some((js_to_number(l), "unknown"))
+        }
+        _ => .None,
+    }
+}
+
+/// JavaScript's `ToNumber` on a parsed JSON value, for comparisons.
+priv fn js_to_number(v: std.json.Value) -> f64 {
+    match v {
+        .Null => 0.0,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Number(n) => std.num.parse_f64(n.text) ?? 0.0,
+        .Str(s) => {
+            let t = blood_meridian.openai.js_trim(s)
+            if t.len() == 0 { 0.0 } else { std.num.parse_f64(t) ?? std.f64.NAN }
+        }
+        .List { items } => if items.len() == 0 { 0.0 } else { std.f64.NAN },
+        .Object { .. } => std.f64.NAN,
+    }
+}
+
+priv fn size_unit(origin: str) -> Option<str> {
+    if origin == "string" { .Some("characters") } else if origin == "array" { .Some("items") } else { .None }
+}
+
+priv fn too_small(origin: str, minimum: f64, inclusive: bool) -> Issue {
+    let adj = if inclusive { ">=" } else { ">" }
+    let m = if size_unit(origin) is .Some(unit) {
+        "Too small: expected $origin to have $adj${num_text(minimum)} $unit"
+    } else {
+        "Too small: expected $origin to be $adj${num_text(minimum)}"
+    }
+    issue(m, .Yes)
+}
+
+priv fn too_big(origin: str, maximum: f64, inclusive: bool) -> Issue {
+    let adj = if inclusive { "<=" } else { "<" }
+    let m = if size_unit(origin) is .Some(unit) {
+        "Too big: expected $origin to have $adj${num_text(maximum)} $unit"
+    } else {
+        "Too big: expected $origin to be $adj${num_text(maximum)}"
+    }
+    issue(m, .Yes)
+}
+
+priv fn prefix(mut issues: Vec<Issue>, move seg: PathSeg) {
+    for i in mut issues { i.rpath.push(seg.clone()) }
+}
+
+priv fn zrun(z: Z, input: Option<view std.json.Value>) -> ZResult {
+    match z {
+        .Str(checks) => run_string(checks, input),
+        .Num(checks) => run_number(checks, input),
+        .Bool => {
+            if input is .Some(x) {
+                if x is .Bool(_) { return ok(owned(input)) }
+            }
+            fail_with(owned(input), invalid_type("boolean", input))
+        }
+        .Unknown => ok(owned(input)),
+        .Lit(want) => {
+            if input is .Some(x) {
+                if same_value(x, want) { return ok(owned(input)) }
+            }
+            fail_with(owned(input), issue("Invalid input: expected ${primitive_text(want)}", .Unset))
+        }
+        .Enum(values) => {
+            if input is .Some(x) {
+                if x is .Str(s) {
+                    if values.contains(s) { return ok(owned(input)) }
+                }
+            }
+            let m = if values.len() == 1 {
+                "Invalid input: expected \"${values[0]}\""
+            } else {
+                let parts: Vec<str> = []
+                for v in values { parts.push("\"$v\"") }
+                "Invalid option: expected one of ${std.text.join(parts, "|")}"
+            }
+            fail_with(owned(input), issue(m, .Unset))
+        }
+        .Arr { elem, min, max } => run_array(elem[0], min, max, input),
+        .Obj { keys, vals, mode } => run_object(keys, vals, mode, input),
+        .Record(inner) => run_record(inner[0], input),
+        .Union(opts) => run_union(opts, input),
+        .Disc { key, opts } => run_disc(key, opts, input),
+        .Opt(inner) => {
+            if input.is_none() { return ok(.None) }
+            zrun(inner[0], input)
+        }
+        .Nullable(inner) => {
+            if input is .Some(x) {
+                if x is .Null { return ok(.Some(.Null)) }
+            }
+            zrun(inner[0], input)
+        }
+        .Default { inner, value } => {
+            if input.is_none() { return ok(.Some(value.clone())) }
+            let r = zrun(inner[0], input)
+            if r.value.is_none() { r.value = .Some(value.clone()) }
+            r
+        }
+        .Refined { inner, kind, message } => {
+            let r = zrun(inner[0], input)
+            if aborted_from(r, 0) { return r }
+            if !refine_holds(kind, r.value) {
+                r.issues.push(issue(message, .Yes))
+            }
+            r
+        }
+        .ClampEffort(inner) => {
+            let r = zrun(inner[0], input)
+            if r.issues.len() > 0 {
+                r.aborted = true
+                return r
+            }
+            let got = str_value(r.value)
+            if got == "minimal" { r.value = .Some(.Str("low")) }
+            if got == "max" { r.value = .Some(.Str("xhigh")) }
+            r
+        }
+    }
+}
+
+/// `Set#has`'s SameValueZero on two JSON values (literals are primitives).
+priv fn same_value(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Str(x) => if b is .Str(y) { x == y } else { false },
+        .Bool(x) => if b is .Bool(y) { x == y } else { false },
+        .Null => b is .Null,
+        .Number(x) => {
+            let .Number(y) = b else { return false }
+            (std.num.parse_f64(x.text) ?? 0.0) == (std.num.parse_f64(y.text) ?? 1.0)
+        }
+        _ => false,
+    }
+}
+
+priv fn run_string(checks: Vec<StrCheck>, input: Option<view std.json.Value>) -> ZResult {
+    let r = ok(owned(input))
+    let is_str = if input is .Some(x) { x is .Str(_) } else { false }
+    if !is_str { r.issues.push(invalid_type("string", input)) }
+    for c in checks {
+        let start = r.issues.len()
+        match c {
+            .Min(n) => {
+                if explicitly_aborted(r) { continue }
+                let cur: Option<view std.json.Value> = if r.value is .Some(v) { .Some(v) } else { .None }
+                if js_length(cur) is .Some(l) {
+                    if !(l.0 >= n.to_f64()) { r.issues.push(too_small(l.1, n.to_f64(), true)) }
+                }
+            }
+            .Max(n) => {
+                if explicitly_aborted(r) { continue }
+                let cur: Option<view std.json.Value> = if r.value is .Some(v) { .Some(v) } else { .None }
+                if js_length(cur) is .Some(l) {
+                    if !(l.0 <= n.to_f64()) { r.issues.push(too_big(l.1, n.to_f64(), true)) }
+                }
+            }
+            .Match(p) => {
+                if aborted_from(r, 0) { continue }
+                let s = str_value(r.value)
+                if !pattern_matches(p, s) {
+                    r.issues.push(issue("Invalid string: must match pattern ${pattern_source(p)}", .Yes))
+                }
+            }
+            .StartsWith(pre) => {
+                if aborted_from(r, 0) { continue }
+                let s = str_value(r.value)
+                if !s.starts_with(pre) {
+                    r.issues.push(issue("Invalid string: must start with \"$pre\"", .Yes))
+                }
+            }
+            .Url => {
+                if aborted_from(r, 0) { continue }
+                let trimmed = blood_meridian.openai.js_trim(str_value(r.value))
+                if whatwg_url_parses(trimmed) {
+                    r.value = .Some(.Str(trimmed))
+                } else {
+                    r.issues.push(issue("Invalid URL", .Yes))
+                }
+            }
+        }
+        let _ = start
+    }
+    r
+}
+
+priv fn str_value(v: Option<std.json.Value>) -> str {
+    if v is .Some(x) {
+        if x is .Str(s) { return s.clone() }
+    }
+    ""
+}
+
+priv fn run_number(checks: Vec<NumCheck>, input: Option<view std.json.Value>) -> ZResult {
+    let r = ok(owned(input))
+    let n = json_number(input)
+    let finite = if n is .Some(f) { !f.is_nan() && !f.is_infinite() } else { false }
+    if !finite { r.issues.push(invalid_type("number", input)) }
+    let x = n ?? 0.0
+    for c in checks {
+        if aborted_from(r, 0) { continue }
+        match c {
+            .Int => {
+                if std.f64.floor(x) != x {
+                    r.issues.push(issue("Invalid input: expected int, received number", .No))
+                } else if x > 9007199254740991.0 {
+                    r.issues.push(issue("Too big: expected int to be <=9007199254740991", .Yes))
+                } else if x < -9007199254740991.0 {
+                    r.issues.push(issue("Too small: expected int to be >=-9007199254740991", .Yes))
+                }
+            }
+            .Gt(m) => {
+                if !(x > m) { r.issues.push(too_small("number", m, false)) }
+            }
+            .Lte(m) => {
+                if !(x <= m) { r.issues.push(too_big("number", m, true)) }
+            }
+        }
+    }
+    r
+}
+
+priv fn run_array(elem: Z, min: Option<u64>, max: Option<u64>, input: Option<view std.json.Value>) -> ZResult {
+    let r = ok(owned(input))
+    let is_list = if input is .Some(x) { x is .List { .. } } else { false }
+    if !is_list {
+        r.issues.push(invalid_type("array", input))
+    } else if input is .Some(x) {
+        if x is .List { items } {
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() {
+                let e = zrun(elem, .Some(items[i]))
+                if e.issues.len() > 0 {
+                    prefix(mut e.issues, .Index(i))
+                    for iss in move e.issues { r.issues.push(move iss) }
+                }
+                // `Array(n)` holes stay `undefined`; JSON writes them as null.
+                out.push(e.value ?? .Null)
+            }
+            r.value = .Some(.List { items: out })
+        }
+    }
+    if min is .Some(n) {
+        if !explicitly_aborted(r) {
+            let cur: Option<view std.json.Value> = if r.value is .Some(v) { .Some(v) } else { .None }
+            if js_length(cur) is .Some(l) {
+                if !(l.0 >= n.to_f64()) { r.issues.push(too_small(l.1, n.to_f64(), true)) }
+            }
+        }
+    }
+    if max is .Some(n) {
+        if !explicitly_aborted(r) {
+            let cur: Option<view std.json.Value> = if r.value is .Some(v) { .Some(v) } else { .None }
+            if js_length(cur) is .Some(l) {
+                if !(l.0 <= n.to_f64()) { r.issues.push(too_big(l.1, n.to_f64(), true)) }
+            }
+        }
+    }
+    r
+}
+
+/// zod's `optin === "optional"`.
+priv fn opt_in(z: Z) -> bool {
+    match z {
+        .Opt(_) => true,
+        .Default { .. } => true,
+        .Nullable(inner) => opt_in(inner[0]),
+        .Refined { inner, .. } => opt_in(inner[0]),
+        .Union(opts) => {
+            for o in opts { if opt_in(o) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// zod's `optout === "optional"`.
+priv fn opt_out(z: Z) -> bool {
+    match z {
+        .Opt(_) => true,
+        .Nullable(inner) => opt_out(inner[0]),
+        .Refined { inner, .. } => opt_out(inner[0]),
+        .Union(opts) => {
+            for o in opts { if opt_out(o) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn run_object(keys: Vec<str>, vals: Vec<Z>, mode: ObjMode, input: Option<view std.json.Value>) -> ZResult {
+    let is_obj = if input is .Some(x) { x is .Object { .. } } else { false }
+    if !is_obj { return fail_with(owned(input), invalid_type("object", input)) }
+    let .Some(x) = input else { return ok(.None) }
+    let r = ok(.None)
+    let ok_keys: buf<str> = std.buf.new()
+    let ok_vals: buf<std.json.Value> = std.buf.new()
+    for k in 0..keys.len() {
+        let key = keys[k]
+        let el = vals[k]
+        let child = x.get_view(key)
+        let present = child.is_some()
+        let e = zrun(el, child)
+        let oin = opt_in(el)
+        let oout = opt_out(el)
+        if e.issues.len() > 0 {
+            if !(oin && oout && !present) {
+                prefix(mut e.issues, .Key(key.clone()))
+                for iss in move e.issues { r.issues.push(move iss) }
+            }
+        } else if !present && !oin {
+            let i = issue("Invalid input: expected nonoptional, received undefined", .Unset)
+            i.rpath.push(.Key(key.clone()))
+            r.issues.push(i)
+        }
+        if !present && !oin { continue }
+        if e.value is .Some(v) {
+            ok_keys.push(key.clone())
+            ok_vals.push(v.clone())
+        }
+    }
+    if mode != .Strip {
+        let unknown: Vec<str> = []
+        for key in own_keys(x) {
+            if keys.contains(key) { continue }
+            if key == "__proto__" { continue }
+            if mode == .Strict {
+                unknown.push(key.clone())
+            } else if x.get_view(key) is .Some(v) {
+                ok_keys.push(key.clone())
+                ok_vals.push(v.to_owned())
+            }
+        }
+        if unknown.len() > 0 {
+            let parts: Vec<str> = []
+            for u in unknown { parts.push("\"$u\"") }
+            let s = if parts.len() > 1 { "s" } else { "" }
+            r.issues.push(issue("Unrecognized key$s: ${std.text.join(parts, ", ")}", .Unset))
+        }
+    }
+    r.value = .Some(.Object { keys: ok_keys, values: ok_vals })
+    r
+}
+
+priv fn run_record(value: Z, input: Option<view std.json.Value>) -> ZResult {
+    let is_obj = if input is .Some(x) { x is .Object { .. } } else { false }
+    if !is_obj { return fail_with(owned(input), invalid_type("record", input)) }
+    let .Some(x) = input else { return ok(.None) }
+    let r = ok(.None)
+    let ks: buf<str> = std.buf.new()
+    let vs: buf<std.json.Value> = std.buf.new()
+    for key in own_keys(x) {
+        if key == "__proto__" { continue }
+        let e = zrun(value, x.get_view(key))
+        if e.issues.len() > 0 {
+            prefix(mut e.issues, .Key(key.clone()))
+            for iss in move e.issues { r.issues.push(move iss) }
+        }
+        if e.value is .Some(v) {
+            ks.push(key.clone())
+            vs.push(v.clone())
+        }
+    }
+    r.value = .Some(.Object { keys: ks, values: vs })
+    r
+}
+
+priv fn run_union(opts: Vec<Z>, input: Option<view std.json.Value>) -> ZResult {
+    if opts.len() == 1 { return zrun(opts[0], input) }
+    let results: Vec<ZResult> = []
+    for o in opts {
+        let r = zrun(o, input)
+        if r.issues.len() == 0 { return r }
+        results.push(r)
+    }
+    let live: Vec<u64> = []
+    for i in 0..results.len() {
+        if !aborted_from(results[i], 0) { live.push(i) }
+    }
+    if live.len() == 1 {
+        let picked = std.mem.replace(mut results[live[0]], ok(.None))
+        return picked
+    }
+    fail_with(owned(input), issue("Invalid input", .Unset))
+}
+
+/// The discriminator values an option accepts, in declaration order.
+priv fn disc_values(opt: Z, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if opt is .Obj { keys, vals, .. } {
+        for i in 0..keys.len() {
+            if keys[i] != key { continue }
+            match vals[i] {
+                .Lit(v) => { if v is .Str(s) { out.push(s.clone()) } }
+                .Enum(vs) => { for s in vs { out.push(s.clone()) } }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn run_disc(key: str, opts: Vec<Z>, input: Option<view std.json.Value>) -> ZResult {
+    let is_obj = if input is .Some(x) { x is .Object { .. } } else { false }
+    if !is_obj { return fail_with(owned(input), invalid_type("object", input)) }
+    let .Some(x) = input else { return ok(.None) }
+    let tag: Option<str> = if x.get_view(key) is .Some(t) {
+        if t is .Str(s) { .Some(s.clone()) } else { .None }
+    } else { .None }
+    let names: Vec<str> = []
+    for o in opts {
+        let vs = disc_values(o, key)
+        if tag is .Some(t) {
+            if vs.contains(t) { return zrun(o, input) }
+        }
+        for v in vs { names.push("'$v'") }
+    }
+    let i = issue("Invalid discriminator value. Expected ${std.text.join(names, " | ")}", .Unset)
+    i.rpath.push(.Key(key.clone()))
+    fail_with(owned(input), i)
+}
+
+priv fn refine_holds(kind: RefineKind, v: Option<std.json.Value>) -> bool {
+    let .Some(x) = v else { return false }
+    match kind {
+        .Base64Length => if x is .Str(s) { utf16_len(s) % 4 == 0 } else { false },
+        .JsonObjectText => {
+            let .Str(s) = x else { return false }
+            let parsed = blood_meridian.openai.parse(s) catch { std.json.Bad { .. } => return false }
+            parsed is .Object { .. }
+        }
+        .ImageUrl => if x is .Str(s) { s.starts_with("data:image/") || s.starts_with("https://") } else { false },
+        .AtMost16Keys => own_keys(x).len() <= 16,
+    }
+}
+
+/// The `RegExp#toString` of a named pattern.
+pub fn pattern_source(p: Pat) -> str {
+    match p {
+        .ModelSlug => "/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/",
+        .ToolName => "/^[a-zA-Z0-9_-]{1,64}$/",
+        .Base64 => "/^[A-Za-z0-9+/]*={0,2}$/",
+    }
+}
+
+priv fn is_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+/// Whether `s` matches a named pattern. A non-ASCII byte never matches.
+pub fn pattern_matches(p: Pat, s: str) -> bool {
+    match p {
+        .ModelSlug => {
+            if s.len() == 0 || !is_alnum(s.byte(0)) { return false }
+            for i in 1..s.len() {
+                let c = s.byte(i)
+                if !(is_alnum(c) || c == '.' || c == '_' || c == '-') { return false }
+            }
+            true
+        }
+        .ToolName => valid_tool_name(s),
+        .Base64 => {
+            let end = s.len()
+            let pad: u64 = 0
+            while pad < 2 && end > 0 && s.byte(end - 1) == '=' {
+                end -= 1
+                pad += 1
+            }
+            for i in 0..end {
+                let c = s.byte(i)
+                if !(is_alnum(c) || c == '+' || c == '/') { return false }
+            }
+            true
+        }
+    }
+}
+
+/// `/^[a-zA-Z0-9_-]{1,64}$/`.
+pub fn valid_tool_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(is_alnum(c) || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+/// Whether `new URL(text)` accepts `text`, for the forms a client can send: a
+/// scheme, and for the special schemes a nonempty host with a valid port.
+/// This follows the WHATWG URL parser's failure cases for those schemes; it is
+/// not a full URL parser.
+pub fn whatwg_url_parses(text: str) -> bool {
+    let s = strip_url_controls(text)
+    if s.len() == 0 { return false }
+    let c0 = s.byte(0)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) { return false }
+    let colon: u64 = 0
+    let found = false
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if c == ':' {
+            colon = i
+            found = true
+            break
+        }
+        if !(is_alnum(c) || c == '+' || c == '-' || c == '.') { return false }
+    }
+    if !found { return false }
+    let scheme = blood_meridian.openai.ascii_lower(s[0..colon])
+    let special = scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp"
+    if scheme == "file" { return true }
+    if !special { return true }
+    // Special schemes skip any run of slashes and backslashes before the authority.
+    let at = colon + 1
+    while at < s.len() && (s.byte(at) == '/' || s.byte(at) == '\\') { at += 1 }
+    let end = at
+    while end < s.len() {
+        let c = s.byte(end)
+        if c == '/' || c == '\\' || c == '?' || c == '#' { break }
+        end += 1
+    }
+    let authority: view str = s[at..end]
+    // The host follows the last `@`.
+    let host_from: u64 = 0
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' { host_from = i + 1 }
+    }
+    let hostport: view str = authority[host_from..]
+    if hostport.len() == 0 { return false }
+    let host_end = hostport.len()
+    if hostport.byte(0) == '[' {
+        let close: u64 = 0
+        let closed = false
+        for i in 0..hostport.len() {
+            if hostport.byte(i) == ']' {
+                close = i
+                closed = true
+                break
+            }
+        }
+        if !closed { return false }
+        if !valid_ipv6_text(hostport[1..close]) { return false }
+        host_end = close + 1
+        if host_end < hostport.len() && hostport.byte(host_end) != ':' { return false }
+    } else {
+        for i in 0..hostport.len() {
+            if hostport.byte(i) == ':' {
+                host_end = i
+                break
+            }
+        }
+    }
+    let host: view str = hostport[0..host_end]
+    if host.len() == 0 { return false }
+    if hostport.byte(0) != '[' {
+        for i in 0..host.len() {
+            let c = host.byte(i)
+            if c <= 0x20 || c == '#' || c == '%' || c == '/' || c == ':' || c == '<' || c == '>' || c == '?' || c == '@' || c == '[' || c == '\\' || c == ']' || c == '^' || c == '|' || c == 0x7f {
+                return false
+            }
+        }
+    }
+    if host_end < hostport.len() {
+        let port: view str = hostport[host_end + 1..]
+        let n: u64 = 0
+        for i in 0..port.len() {
+            let c = port.byte(i)
+            if c < '0' || c > '9' { return false }
+            n = n * 10 + (c - '0').to_u64()
+            if n > 65535 { return false }
+        }
+    }
+    true
+}
+
+/// The URL parser first strips leading and trailing C0 controls and spaces,
+/// and removes every tab and newline.
+priv fn strip_url_controls(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && text.byte(start) <= 0x20 { start += 1 }
+    while end > start && text.byte(end - 1) <= 0x20 { end -= 1 }
+    let out = std.bytes.Bytes.new()
+    for i in start..end {
+        let c = text.byte(i)
+        if c == '\t' || c == '\n' || c == '\r' { continue }
+        out.push_byte(c)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn valid_ipv6_text(s: view str) -> bool {
+    if s.len() < 2 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !(hex || c == ':' || c == '.') { return false }
+    }
+    s.contains(":")
+}
