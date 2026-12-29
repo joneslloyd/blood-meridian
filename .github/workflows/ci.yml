@@ -1,0 +1,227 @@
+# Continuous integration for every push and pull request to main:
+#   blood:   blood check, lint, test and build, on macOS arm64 and Linux x86_64.
+#   harness: the differential harness self-check (Meridian against itself),
+#            macOS only because its sandbox is sandbox-exec.
+#   tracker: the track-upstream tool's unit tests.
+# Nothing here pushes, publishes or opens issues, so every job reads only.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: 0.0.26
+  BUN_VERSION: 1.4.2
+
+jobs:
+  blood:
+    name: Blood (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    env:
+      # Never let `blood` fetch a different compiler than the one installed.
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      # telemetry_parity_tests.blood finds upstream/ and spikes/ through this.
+      BLOOD_MERIDIAN_ROOT: ${{ github.workspace }}
+      # Lint findings that do not fail the build. unwired_export flags code
+      # that is ported and tested but not yet reachable from main, which is
+      # expected while the port is in progress. sleep_in_test flags the
+      # telemetry parity tests, which sleep on purpose to exercise SQLite's
+      # busy timeout against a second process. Space-separated rule names.
+      LINT_ALLOW: unwired_export sleep_in_test
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      # transport_process_tests.blood runs test-fixtures/transport/fake-claude
+      # (`#!/usr/bin/env bun`) with PATH fixed to
+      # /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin, and setup-bun installs
+      # to ~/.bun/bin, which is not on it.
+      - name: Put Bun on the transport tests' fixed PATH
+        run: |
+          sudo mkdir -p /usr/local/bin
+          sudo ln -sf "$(command -v bun)" /usr/local/bin/bun
+          /usr/local/bin/bun --version
+
+      - name: Check host tools
+        run: |
+          if ! command -v sqlite3 >/dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q sqlite3
+          fi
+          sqlite3 --version
+          clang --version | head -n 1
+          jq --version
+
+      - name: Restore the Blood toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.blood
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Restore Blood packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+
+      # The official installer, as users run it (curl ... | sh), saved to a
+      # file so the version can be pinned. It verifies the release archive
+      # against SHA256SUMS.txt before extracting, and on a cache hit only
+      # re-links ~/.blood/bin.
+      - name: Install Blood
+        run: |
+          curl -fsSL --proto '=https' --tlsv1.2 https://blood-lang.org/install.sh -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      # Upstream's own Bun dependencies, which telemetry_parity_tests.blood
+      # drives. --no-build: the Blood tests need node_modules, not dist/.
+      # setup.ts installs with scripts disabled and tombstones the real
+      # Claude binaries the platform packages ship.
+      - name: Prepare upstream and the SQLite fixtures
+        run: |
+          bun harness/setup.ts --no-build
+          bun install --frozen-lockfile --cwd spikes/bsqlite/fixtures
+
+      - name: blood check
+        id: check
+        run: |
+          blood --version
+          blood --frozen check
+
+      # blood lint exits 0 when clean or advice-only, 1 on any warning (or a
+      # check failure), and 2 on bad config, usage, or store/I/O faults. Exit 1
+      # cannot tell an allowed warning from a real one, so read the JSON.
+      - name: blood lint
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: |
+          report="$RUNNER_TEMP/lint.json"
+          rc=0
+          blood --frozen lint --json > "$report" || rc=$?
+          if [ "$rc" -gt 1 ] || ! jq -e '.findings | type == "array"' "$report" > /dev/null; then
+            echo "::error::blood lint failed to run (exit $rc)"
+            exit 1
+          fi
+          allow=$(jq -cn --arg rules "$LINT_ALLOW" '$rules | split(" ") | map(select(. != ""))')
+          echo "Findings by rule and severity:"
+          jq -r '.findings | group_by(.rule + " " + .severity)[] | "  \(length)\t\(.[0].rule) (\(.[0].severity))"' "$report"
+          blocking=$(jq --argjson allow "$allow" '[.findings[] | select(.severity != "advice" and (.rule | IN($allow[]) | not))]' "$report")
+          count=$(printf '%s' "$blocking" | jq length)
+          printf '%s' "$blocking" | jq -r '.[] | "::error file=\(.span.file),line=\(.span.line),col=\(.span.col),title=blood lint \(.rule)::\(.message)"'
+          if [ "$count" -gt 0 ]; then
+            echo "$count blocking lint finding(s). Allowed rules: $LINT_ALLOW."
+            exit 1
+          fi
+          allowed=$(jq '[.findings[] | select(.severity != "advice")] | length' "$report")
+          if [ "$rc" -eq 1 ] && [ "$allowed" -eq 0 ]; then
+            echo "::error::blood lint exited 1 with no warnings in its report"
+            exit 1
+          fi
+          echo "No blocking lint findings ($allowed allowed)."
+
+      - name: blood test
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: blood --frozen test
+
+      - name: blood build
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: |
+          blood --frozen build
+          ls -l blood_meridian
+
+  harness:
+    name: Harness self-check
+    # lib/sandbox.ts runs every implementation under sandbox-exec.
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      # Meridian runs in production as `node dist/cli.js`; upstream needs 22+.
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Install harness dependencies
+        working-directory: harness
+        run: bun install --frozen-lockfile
+
+      - name: Prepare upstream
+        working-directory: harness
+        run: bun setup.ts
+
+      - name: Self-check (Meridian against Meridian, then a mutated run)
+        working-directory: harness
+        run: bun run.ts --self-check
+
+      # Enable once Blood Meridian serves model requests (plan item P4). It
+      # also needs the Install Blood step from the blood job, and `blood`
+      # on PATH.
+      # - name: Compare Meridian with Blood Meridian
+      #   run: |
+      #     blood --frozen build -o blood-meridian
+      #     cd harness && bun run.ts --impl-b ./blood-meridian --impl-b-cwd ..
+
+      - name: Upload harness output
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: harness-out
+          path: harness/.out/
+          retention-days: 14
+
+  tracker:
+    name: Track-upstream tool tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Test
+        run: bun test tools/track-upstream
