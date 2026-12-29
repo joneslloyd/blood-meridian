@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/blood-meridian-dark.svg">
+    <img src="docs/brand/blood-meridian-light.svg" alt="Blood Meridian" width="1280">
+  </picture>
+</p>
+
 # Blood Meridian
 
 Blood Meridian is a port of [Meridian](https://github.com/rynfar/meridian) to
