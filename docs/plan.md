@@ -61,8 +61,10 @@ These items wait for phase 2:
 | ID | Task | Depends on | Status |
 | --- | --- | --- | --- |
 | L1a | Antigravity backend, pure logic: protocol, translation, history, replay, trimming, tokens. | C1, T2. | done |
-| L1 | Antigravity backend: the `agy` CLI process, probes, and wiring. | P8, L1a. | todo |
+| L1 | Antigravity backend's I/O half as modules: the `agy` process and runtime, `AgState` on SQLite, jobs, attachments, grammar and schema, plugins. | L1a. | running |
+| L1w | Wire the Antigravity backend into the server. | P4, L1. | todo |
 | L2a | ChatGPT backend, pure logic: translation, catalogue, credentials, refresh decisions, seats and usage. | C1, T2. | done |
-| L2 | ChatGPT backend: the I/O half (HTTP, streaming reads, login, lease staging, store writes, seat CLI, migration), the unported logic (`parity.ts`, `profiles.ts`, `profileSurface.ts`, `external.ts`, `importPool.ts`, `seatOps.ts`, `recovery.ts`, `codex/service.ts`, provider cards), and wiring. | P8, L2a. | todo |
+| L2 | ChatGPT backend: the I/O half (HTTP, streaming reads, login, lease staging, store writes, seat CLI, migration), the unported logic (`parity.ts`, `profiles.ts`, `profileSurface.ts`, `external.ts`, `importPool.ts`, `seatOps.ts`, `recovery.ts`, `codex/service.ts`, provider cards), as modules. | L2a. | running |
+| L2w | Wire the ChatGPT backend into the server. | P4, L2. | todo |
 | L3 | A sidecar process (Bun or Node) that hosts arbitrary JavaScript plugins with no native rewrite, started only when `plugins.json` lists one. | PL1. | done |
 | L4 | Scheduled upstream tracking: diff new Meridian releases, re-extract fixtures, list port work. | H1. | done |
