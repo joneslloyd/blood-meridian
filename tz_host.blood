@@ -1,0 +1,52 @@
+namespace blood_meridian.tz
+
+// The host side of time-zone resolution: read `TZ`, `TZDIR`, where
+// `/etc/localtime` points, and the zoneinfo files resolving can use. Every
+// decision is in `tz_resolve.blood`.
+
+/// Gathers what `tz_resolve` needs from this process's environment and file
+/// system. Unreadable files are left out, which resolves as Node does when
+/// they are missing.
+pub fn host_tz_facts() -> TzFacts needs { std.sys.Env, std.sys.Fs } {
+    let tz = std.sys.Env.var("TZ")
+    let dir = std.sys.Env.var_non_empty("TZDIR") ?? DEFAULT_ZONEINFO_DIR
+    let localtime_real = (try std.sys.Fs.resolve(LOCALTIME_PATH)).ok()
+    let files: Map<str, TzFile> = Map.new()
+    for path in tz_wanted_paths(tz, dir, localtime_real) {
+        if (try std.sys.Fs.read_regular_bounded(path, time.MAX_TZIF_BYTES)).ok() is .Some(b) {
+            let exact_case = path_has_exact_case(dir, path)
+            files.insert(path.clone(), TzFile { bytes: std.bytes.Bytes.into_vec(move b), exact_case })
+        }
+    }
+    TzFacts { tz, zoneinfo_dir: dir, localtime_real, files }
+}
+
+/// Whether each component of `path` below `dir` matches a directory entry
+/// byte for byte. Paths outside `dir` count as exact.
+priv fn path_has_exact_case(dir: str, path: str) -> bool needs { std.sys.Fs } {
+    let prefix = if dir.ends_with("/") { dir.clone() } else { "$dir/" }
+    if !path.starts_with(prefix) {
+        return true
+    }
+    let rel: str = path[prefix.len()..].clone()
+    let cur = dir.clone()
+    for seg in rel.split("/") {
+        let entries = (try std.sys.Fs.list(cur)).ok() ?? []
+        let found = false
+        for e in entries {
+            if e.name == seg {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+        cur = std.path.join(cur, seg)
+    }
+    true
+}
+
+/// The zone Node would use for local time in this process.
+pub fn host_tz_zone() -> TzZone needs { std.sys.Env, std.sys.Fs } {
+    tz_resolve(host_tz_facts())
+}

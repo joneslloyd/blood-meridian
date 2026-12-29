@@ -1,0 +1,102 @@
+namespace blood_meridian.tz
+
+// The process's local time zone as Node sees it, for the dashboard. Node
+// takes local time from ICU, which decides the zone from `TZ` and
+// `/etc/localtime` (`tz_resolve.blood`) and then reads its own copy of the
+// tz database. This port reads the same zone from the system's zoneinfo
+// files with the `time` package's TZif reader.
+
+/// A resolved local time zone. `id` is the zone name ICU settled on, or
+/// empty when it fell back to a fixed offset or the contents of
+/// `/etc/localtime`.
+pub struct TzZone {
+    pub id: str
+    pub zone: time.TimeZone
+}
+
+pub fn TzZone.utc() -> TzZone {
+    TzZone { id: "UTC", zone: time.TimeZone.utc() }
+}
+
+/// A zone that never changes offset, named as ICU names a fixed host zone:
+/// `GMT+05:30`, `GMT-03:30`, `GMT+00:00`.
+pub fn TzZone.fixed(id: str, offset_secs: i32) -> TzZone {
+    TzZone { id: id.clone(), zone: time.TimeZone.fixed(offset_secs, fixed_name(offset_secs)) }
+}
+
+/// Parses TZif bytes as the zone `id`.
+pub fn TzZone.parse(id: str, bytes: [u8]) -> TzZone fails { time.TzError } {
+    TzZone { id: id.clone(), zone: time.TimeZone.parse(bytes)? }
+}
+
+priv fn fixed_name(offset_secs: i32) -> str {
+    let s = offset_secs.to_i64()
+    let out: str = if s < 0 { "GMT-" } else { "GMT+" }
+    let a = if s < 0 { -s } else { s }
+    let h = a / 3600
+    let m = (a / 60) % 60
+    if h < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, h)
+    out.push(":")
+    if m < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, m)
+    out
+}
+
+/// The second an epoch-milliseconds instant falls in.
+priv fn epoch_secs(ms: f64) -> i64 {
+    if !ms.is_finite() {
+        return 0
+    }
+    (ms / 1000.0).floor().to_i64()
+}
+
+/// The offset, DST flag and abbreviation in force at `ms`.
+pub fn TzZone.info_at(z: TzZone, ms: f64) -> time.ZoneInfo {
+    z.zone.offset_at(epoch_secs(ms))
+}
+
+/// The offset from UTC in force at `ms`, in seconds east of UTC.
+pub fn TzZone.offset_secs_at(z: TzZone, ms: f64) -> i64 {
+    z.info_at(ms).offset_secs.to_i64()
+}
+
+/// The offset from UTC in force at `ms`, in whole minutes east of UTC,
+/// truncated toward zero as `-new Date(ms).getTimezoneOffset()` is.
+pub fn TzZone.offset_minutes_at(z: TzZone, ms: f64) -> i64 {
+    z.offset_secs_at(ms) / 60
+}
+
+/// `new Date(ms).getTimezoneOffset()`: minutes west of UTC.
+pub fn TzZone.js_timezone_offset(z: TzZone, ms: f64) -> i64 {
+    -z.offset_minutes_at(ms)
+}
+
+/// The zone's abbreviation at `ms` from the tz database (`CET`, `EDT`,
+/// `+0545`), as the C library's `%Z` prints it.
+pub fn TzZone.abbrev_at(z: TzZone, ms: f64) -> str {
+    z.info_at(ms).abbrev
+}
+
+/// A `LocalClock` that answers this zone's offset for each of `instants`,
+/// the times a page renders. `LocalClock` keeps whole minutes, so an
+/// instant in a zone's local-mean-time era (offsets with seconds, before
+/// about 1900) renders up to 59 seconds off; reset times never fall there.
+pub fn TzZone.local_clock(z: TzZone, locale: blood_meridian.ui.UiLocale, instants: [f64]) -> blood_meridian.ui.LocalClock {
+    let sorted: Vec<f64> = []
+    for ms in instants {
+        if ms.is_finite() {
+            sorted.push(ms)
+        }
+    }
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let offsets: Vec<(f64, i64)> = []
+    for ms in sorted {
+        offsets.push((ms, z.offset_minutes_at(ms)))
+    }
+    blood_meridian.ui.LocalClock { locale, offsets }
+}

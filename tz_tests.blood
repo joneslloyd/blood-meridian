@@ -1,0 +1,119 @@
+namespace blood_meridian.tz
+
+test "ICU accepts Olson-like names and the four POSIX-style US zones" {
+    assert icu_valid_olson_id("Europe/Budapest")
+    assert icu_valid_olson_id("Etc/GMT+5")
+    assert icu_valid_olson_id("Etc/GMT-14")
+    assert icu_valid_olson_id("UTC0")
+    assert icu_valid_olson_id("")
+    assert icu_valid_olson_id("/usr/share/zoneinfo/America/New_York")
+    assert icu_valid_olson_id("EST5EDT")
+    assert !icu_valid_olson_id("CET-1CEST")
+    assert !icu_valid_olson_id("EST5EDT4,M3.2.0,M11.1.0")
+    assert !icu_valid_olson_id("Etc/GMT+123")
+    assert !icu_valid_olson_id("XYZ-5:45")
+}
+
+test "posix and right prefixes are dropped" {
+    assert skip_zone_id_prefix("posix/Europe/London") == "Europe/London"
+    assert skip_zone_id_prefix("right/Europe/London") == "Europe/London"
+    assert skip_zone_id_prefix("Europe/London") == "Europe/London"
+}
+
+test "TZ names the zone when it looks like an Olson ID" {
+    assert host_zone_source(.Some(":Europe/London"), .None) == .Named("Europe/London")
+    assert host_zone_source(.Some("posix/Asia/Kolkata"), .None) == .Named("Asia/Kolkata")
+    assert host_zone_source(.Some(""), .None) == .Named("")
+    assert host_zone_source(.Some("/etc/localtime"), .Some("/usr/share/zoneinfo/Asia/Tokyo")) == .Named("/etc/localtime")
+}
+
+test "otherwise the zone comes from the localtime link" {
+    let real: Option<str> = .Some("/private/var/db/timezone/tz/2026f.1.0/zoneinfo/Europe/Budapest")
+    assert host_zone_source(.None, real) == .Named("Europe/Budapest")
+    assert host_zone_source(.Some("CET-1CEST"), real) == .Named("Europe/Budapest")
+    assert host_zone_source(.None, .Some("/usr/share/zoneinfo/posix/Asia/Tokyo")) == .Named("Asia/Tokyo")
+    assert host_zone_source(.None, .Some("/usr/share/zoneinfo/posixrules")) == .Localtime
+    assert host_zone_source(.None, .Some("/etc/localtime")) == .Localtime
+    assert host_zone_source(.None, .Some("/opt/zones/Asia/Tokyo")) == .Localtime
+    assert host_zone_source(.None, .None) == .Localtime
+}
+
+test "POSIX rules give their standard offset" {
+    assert posix_std_offset("EST5EDT,M3.2.0,M11.1.0") == .Some(-18000)
+    assert posix_std_offset("CET-1CEST,M3.5.0,M10.5.0/3") == .Some(3600)
+    assert posix_std_offset("NST3:30NDT,M3.2.0,M11.1.0") == .Some(-12600)
+    assert posix_std_offset("<+0545>-5:45") == .Some(20700)
+    assert posix_std_offset("<+1245>-12:45<+1345>,M9.5.0/2:45,M4.1.0/3:45") == .Some(45900)
+    assert posix_std_offset("<-05>5") == .Some(-18000)
+    assert posix_std_offset("UTC0") == .Some(0)
+    assert posix_std_offset("AAA4") == .Some(-14400)
+    assert posix_std_offset("LMT-1:16:20") == .Some(4580)
+    assert posix_std_offset("ABCD") == .None
+    assert posix_std_offset("AB5") == .None
+    assert posix_std_offset("") == .None
+    assert posix_std_offset("<>5") == .None
+}
+
+test "fixed zones are named as ICU names them" {
+    let z = TzZone.fixed("AAA4", -14400)
+    assert z.js_timezone_offset(0.0) == 240
+    assert z.abbrev_at(0.0) == "GMT-04:00"
+    assert TzZone.fixed("x", 20700).abbrev_at(0.0) == "GMT+05:45"
+    assert TzZone.fixed("x", 0).abbrev_at(0.0) == "GMT+00:00"
+    assert TzZone.fixed("x", -12600).abbrev_at(0.0) == "GMT-03:30"
+}
+
+test "offset minutes truncate toward zero" {
+    let east = TzZone.fixed("x", 4580)
+    assert east.offset_minutes_at(0.0) == 76
+    assert east.js_timezone_offset(0.0) == -76
+    let west = TzZone.fixed("x", -12652)
+    assert west.offset_minutes_at(0.0) == -210
+    assert west.js_timezone_offset(0.0) == 210
+}
+
+test "an empty or unknown TZ resolves to UTC" {
+    assert tz_resolve(TzFacts { tz: .Some("") }).js_timezone_offset(0.0) == 0
+    assert tz_resolve(TzFacts { tz: .Some("garbage") }).js_timezone_offset(0.0) == 0
+    assert tz_resolve(TzFacts { tz: .Some("Factory") }).id == "Etc/Unknown"
+    assert tz_resolve(TzFacts {}).js_timezone_offset(0.0) == 0
+}
+
+test "a POSIX TZ ICU cannot name is fixed at its standard offset" {
+    let z = tz_resolve(TzFacts { tz: .Some("AAA4") })
+    assert z.id == "AAA4"
+    assert z.js_timezone_offset(1783209599000.0) == 240
+    assert tz_resolve(TzFacts { tz: .Some("GMT+5") }).js_timezone_offset(0.0) == 300
+}
+
+test "wanted paths cover TZ, its zoneinfo name and the localtime zone" {
+    let paths = tz_wanted_paths(.Some(":posix/Europe/London"), "/zi", .Some("/zi/Asia/Tokyo"))
+    assert paths == ["/etc/localtime", "/zi/posix/Europe/London", "/zi/Europe/London"]
+    let none = tz_wanted_paths(.None, "/zi", .Some("/x/zoneinfo/Asia/Tokyo"))
+    assert none == ["/etc/localtime", "/zi/Asia/Tokyo"]
+    let abs = tz_wanted_paths(.Some("/zi/America/New_York"), "/zi", .None)
+    assert abs == ["/etc/localtime", "/zi/America/New_York"]
+    let bad = tz_wanted_paths(.Some("../../etc/passwd"), "/zi", .None)
+    assert bad == ["/etc/localtime"]
+}
+
+test "local clocks answer each instant's offset in order" {
+    let z = TzZone.fixed("x", 3600)
+    let c = z.local_clock(.EnGb, [1798545600000.0, 0.0, std.f64.NAN])
+    assert c.offsets == [(0.0, 60), (1798545600000.0, 60)]
+    assert blood_meridian.ui.js_date_locale(1798545600000.0, c) == "29/12/2026, 13:00:00"
+}
+
+test "exact-case checks compare directory entries byte for byte" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("tz")?
+        let root = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(std.path.join(root, "Europe"))?
+        std.sys.write_text(std.path.join(root, "Europe/London"), "x")?
+        assert path_has_exact_case(root, std.path.join(root, "Europe/London"))
+        assert !path_has_exact_case(root, std.path.join(root, "europe/london"))
+        assert !path_has_exact_case(root, std.path.join(root, "Europe/Paris"))
+        assert path_has_exact_case(root, "/etc/localtime")
+    }
+}

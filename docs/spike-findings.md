@@ -72,3 +72,14 @@ remain:
 
 Concurrent WAL access between libsql and Blood processes was clean in both
 directions over 200 writes.
+
+### Update: the bsqlite fix (B1)
+
+Branch `bsqlite-expression-index` on `github.com/joneslloyd/blood` (commits
+`f445b0d5` and `db41954c`) adds expression-index maintenance on every write
+path and `PRAGMA quick_check`. bsqlite's full suite passes (1,844 tests). From
+Blood, it opened Meridian's real bookkeeping schema for writing, replayed
+upstream's recorded writes, and produced a file whose `.dump` is byte-identical
+to upstream's; `sqlite3` checks and upstream's verifier accept it. Correlated
+`EXISTS` stays unsupported, so the port keeps its `IN (SELECT ... JOIN ...)`
+rewrite.

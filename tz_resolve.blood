@@ -1,0 +1,271 @@
+namespace blood_meridian.tz
+
+// How Node picks the local time zone, reproduced from ICU 78's
+// `uprv_tzname` (common/putil.cpp) and `TimeZone::detectHostTimeZone`
+// (i18n/timezone.cpp) on macOS and Linux:
+//
+// 1. `TZ`, when it looks like an Olson ID (`isValidOlsonID`), names the zone
+//    after a leading `:` and a `posix/` or `right/` prefix are dropped.
+// 2. Otherwise the zone is the part of `/etc/localtime`'s real path after
+//    `/zoneinfo/`. When `/etc/localtime` is not a link, ICU finds the
+//    zoneinfo file with the same bytes; this port reads `/etc/localtime`
+//    itself, which has the same offsets.
+// 3. A name ICU does not know (an absolute path, a POSIX rule such as
+//    `UTC0`, a name in the wrong case) becomes a fixed zone at the C
+//    library's standard offset for `TZ` (`uprv_timezone`). So does a three-
+//    or four-letter name whose standard offset disagrees with the C
+//    library's. An empty name is ICU's unknown zone, which is UTC.
+//
+// ICU reads its own tz database; this port reads the same zone's TZif file.
+// All decisions here are pure: `tz_host.blood` gathers the facts.
+
+pub const DEFAULT_ZONEINFO_DIR: str = "/usr/share/zoneinfo"
+pub const LOCALTIME_PATH: str = "/etc/localtime"
+
+/// A zoneinfo file the host could read.
+pub struct TzFile {
+    pub bytes: Vec<u8>
+    /// Whether the path's letter case matches the directory entries exactly.
+    /// ICU's zone names are case-sensitive; macOS file lookups are not.
+    pub exact_case: bool = true
+}
+
+/// What resolving the local zone reads from the host.
+pub struct TzFacts {
+    /// `TZ`, when set (an empty value is set).
+    pub tz: Option<str> = .None
+    /// `TZDIR`, or the system zoneinfo directory.
+    pub zoneinfo_dir: str = DEFAULT_ZONEINFO_DIR
+    /// `realpath("/etc/localtime")`, when it resolves.
+    pub localtime_real: Option<str> = .None
+    /// Readable files by path, among those `tz_wanted_paths` names.
+    pub files: Map<str, TzFile> = Map.new()
+}
+
+/// ICU's `isValidOlsonID`: a name with no digits before at most two trailing
+/// ones, or one of the four POSIX-style US zone names.
+pub fn icu_valid_olson_id(id: str) -> bool {
+    let n = id.len()
+    let i: u64 = 0
+    while i < n && !is_ascii_digit(id.byte(i)) && id.byte(i) != ',' {
+        i += 1
+    }
+    let max = i + 2
+    while i < n && is_ascii_digit(id.byte(i)) && i < max {
+        i += 1
+    }
+    i == n || id == "PST8PDT" || id == "MST7MDT" || id == "CST6CDT" || id == "EST5EDT"
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// ICU's `skipZoneIDPrefix`: drops a leading `posix/` or `right/`.
+pub fn skip_zone_id_prefix(id: str) -> str {
+    if id.starts_with("posix/") || id.starts_with("right/") {
+        return id[6..].clone()
+    }
+    id.clone()
+}
+
+priv fn strip_colon(s: str) -> str {
+    if s.starts_with(":") {
+        return s[1..].clone()
+    }
+    s.clone()
+}
+
+/// Where ICU takes the host zone from.
+@derive(Eq, Show)
+pub enum HostZoneSource {
+    /// A zone name (possibly empty, or one ICU does not know).
+    Named(str)
+    /// The bytes of `/etc/localtime`.
+    Localtime
+}
+
+/// ICU's `uprv_tzname(0)` for these facts.
+pub fn host_zone_source(tz: Option<str>, localtime_real: Option<str>) -> HostZoneSource {
+    if tz is .Some(t) && icu_valid_olson_id(t) {
+        return .Named(skip_zone_id_prefix(strip_colon(t)))
+    }
+    if localtime_real is .Some(r) && r != LOCALTIME_PATH {
+        if (try r.find("/zoneinfo/")).ok() is .Some(at) {
+            let tail = skip_zone_id_prefix(r[at + 10..].clone())
+            if tail != "posixrules" && icu_valid_olson_id(tail) {
+                return .Named(tail)
+            }
+        }
+    }
+    .Localtime
+}
+
+/// The files resolving can read, so the host layer can gather them first.
+pub fn tz_wanted_paths(tz: Option<str>, zoneinfo_dir: str, localtime_real: Option<str>) -> Vec<str> {
+    let out: Vec<str> = [LOCALTIME_PATH]
+    if tz is .Some(t) {
+        let s = strip_colon(t)
+        if s.starts_with("/") {
+            push_unique(mut out, s)
+        } else if !s.is_empty() && time.is_valid_zone_name(s) {
+            push_unique(mut out, std.path.join(zoneinfo_dir, s))
+            let named = skip_zone_id_prefix(s)
+            if time.is_valid_zone_name(named) {
+                push_unique(mut out, std.path.join(zoneinfo_dir, named))
+            }
+        }
+    }
+    if host_zone_source(tz, localtime_real) is .Named(id) && !id.starts_with("/") && time.is_valid_zone_name(id) {
+        push_unique(mut out, std.path.join(zoneinfo_dir, id))
+    }
+    out
+}
+
+priv fn push_unique(mut v: Vec<str>, s: str) {
+    if !v.contains(s) {
+        v.push(s.clone())
+    }
+}
+
+/// The standard (non-daylight) offset, in seconds east of UTC, of a POSIX
+/// `TZ` rule such as `EST5EDT,M3.2.0,M11.1.0` or `<+0545>-5:45`. `None`
+/// when the rule has no valid name and offset.
+pub fn posix_std_offset(rule: str) -> Option<i64> {
+    let n = rule.len()
+    let i: u64 = 0
+    if n > 0 && rule.byte(0) == '<' {
+        i = 1
+        while i < n && rule.byte(i) != '>' {
+            let b = rule.byte(i)
+            if !(is_ascii_alpha(b) || is_ascii_digit(b) || b == '+' || b == '-') {
+                return .None
+            }
+            i += 1
+        }
+        if i >= n || i < 4 {
+            return .None
+        }
+        i += 1
+    } else {
+        while i < n && is_ascii_alpha(rule.byte(i)) {
+            i += 1
+        }
+        if i < 3 {
+            return .None
+        }
+    }
+    let sign: i64 = 1
+    if i < n && (rule.byte(i) == '+' || rule.byte(i) == '-') {
+        if rule.byte(i) == '-' {
+            sign = -1
+        }
+        i += 1
+    }
+    let parts: Vec<i64> = []
+    loop {
+        let start = i
+        let v: i64 = 0
+        while i < n && is_ascii_digit(rule.byte(i)) {
+            v = v * 10 + (rule.byte(i) - '0').to_i64()
+            i += 1
+            if v > 167 * 3600 {
+                return .None
+            }
+        }
+        if i == start {
+            return .None
+        }
+        parts.push(v)
+        if parts.len() < 3 && i < n && rule.byte(i) == ':' {
+            i += 1
+            continue
+        }
+        break
+    }
+    let secs = parts[0] * 3600 + (if parts.len() > 1 { parts[1] * 60 } else { 0 }) + (if parts.len() > 2 { parts[2] } else { 0 })
+    // POSIX offsets count west of UTC.
+    .Some(-sign * secs)
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// The standard offset the C library reports (`timezone`) for a TZif file:
+/// the standard time of its footer rule, or of its latest time type.
+pub fn tzif_std_offset(bytes: [u8]) -> Option<i64> {
+    let .Some(zone) = (try time.TimeZone.parse(bytes)).ok() else { return .None }
+    if zone.footer() is .Some(f) && posix_std_offset(f) is .Some(off) {
+        return .Some(off)
+    }
+    let late = zone.offset_at(253402300799)
+    if late.is_dst {
+        return .Some(0)
+    }
+    .Some(late.offset_secs.to_i64())
+}
+
+/// The C library's standard offset for `TZ`, which ICU uses for a zone it
+/// cannot name: the zoneinfo file `TZ` names (an absolute path, or a name
+/// under the zoneinfo directory), else the POSIX rule `TZ` spells, else UTC.
+/// Unset `TZ` reads `/etc/localtime`.
+pub fn libc_std_offset(f: TzFacts) -> i64 {
+    let s = match f.tz {
+        .None => return file_std(f, LOCALTIME_PATH) ?? 0,
+        .Some(t) => strip_colon(t),
+    }
+    if s.is_empty() {
+        return 0
+    }
+    if s.starts_with("/") {
+        return file_std(f, s) ?? 0
+    }
+    if time.is_valid_zone_name(s) && file_std(f, std.path.join(f.zoneinfo_dir, s)) is .Some(off) {
+        return off
+    }
+    posix_std_offset(s) ?? 0
+}
+
+priv fn file_std(f: TzFacts, path: str) -> Option<i64> {
+    let .Some(file) = f.files.get_view(path) else { return .None }
+    tzif_std_offset(file.bytes)
+}
+
+/// Zone names in a zoneinfo directory that are not ICU zones.
+priv fn icu_skips(id: str) -> bool {
+    id == "posixrules" || id == "localtime" || id.starts_with("+") || id.ends_with(".tab") || id.ends_with(".zi")
+}
+
+/// The zone Node uses for these facts.
+pub fn tz_resolve(f: TzFacts) -> TzZone {
+    match host_zone_source(f.tz, f.localtime_real) {
+        .Localtime => {
+            if f.files.get_view(LOCALTIME_PATH) is .Some(file) {
+                if (try TzZone.parse("", file.bytes)).ok() is .Some(z) {
+                    return z
+                }
+            }
+            TzZone.fixed("", libc_std_offset(f).to_i32())
+        }
+        .Named(id) => {
+            if id.is_empty() || id == "Factory" {
+                // ICU's unknown zone.
+                return TzZone.fixed("Etc/Unknown", 0)
+            }
+            let raw = libc_std_offset(f)
+            if !id.starts_with("/") && time.is_valid_zone_name(id) && !icu_skips(id) {
+                let path = std.path.join(f.zoneinfo_dir, id)
+                if f.files.get_view(path) is .Some(file) && file.exact_case {
+                    if (try TzZone.parse(id, file.bytes)).ok() is .Some(z) {
+                        let short = id.len() >= 3 && id.len() <= 4
+                        if !short || tzif_std_offset(file.bytes) == .Some(raw) {
+                            return z
+                        }
+                    }
+                }
+            }
+            TzZone.fixed(id, raw.to_i32())
+        }
+    }
+}
