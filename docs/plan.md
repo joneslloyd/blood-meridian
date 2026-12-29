@@ -52,6 +52,7 @@ Each item is done when the harness shows no differences for it:
 | R1 | Put the benchmark results front and centre in the README, directly under the banner: Meridian against Blood Meridian on idle and peak memory, startup time and size on disk, measured with `tools/bench/` on the same workload, with the method linked. Only full, like-for-like numbers, never the partial pre-P4 ones; quote fresh and soak figures separately. | BM1, BM2, P4. | todo |
 | CI1 | GitHub Actions CI: Blood check, lint, test and build; the harness self-check; the tracker's tests. | H1. | done |
 | L3b | Wire the JavaScript plugin host into the server: fork `run_plugin_host` beside it, provide `PluginHost.Live`, load with `load_plugins_hosted`, and run hooks with the hosted runners (`messages_route_prepare.blood` has the TODO). | P4, L3. | todo |
+| CI2 | Make CI green: the five SQLite parity tests failing only on GitHub's macOS runner, remaining lint findings outside the ChatGPT files, and the transport tests' hard-coded PATH. | CI1. | running |
 | P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7, PL1. | todo |
 
 ## Phase 3: later
