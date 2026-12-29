@@ -1,0 +1,242 @@
+namespace blood_meridian.adapters
+
+// The pure parts of upstream src/proxy/sdkFeatures.ts (per-adapter SDK
+// feature defaults, merge and validation) and the two adapter-policy
+// resolutions server.ts makes with them (features at server.ts:4346 and
+// passthrough at server.ts:4734). Reading and writing sdk-features.json is
+// the caller's: pass the parsed file in.
+//
+// Upstream merges with object spread and never validates what it reads from
+// the file, so features are kept as a JSON object with JavaScript spread
+// semantics rather than a typed struct; typed getters read it as server.ts
+// does.
+
+/// `DEFAULT_FEATURES` (sdkFeatures.ts), in declaration order.
+pub fn default_features() -> std.json.Value {
+    obj([
+        ("codeSystemPrompt", .Bool(true)),
+        ("clientSystemPrompt", .Bool(true)),
+        ("claudeMd", jstr("off")),
+        ("memory", .Bool(false)),
+        ("dreaming", .Bool(false)),
+        ("thinking", jstr("disabled")),
+        ("thinkingPassthrough", .Bool(false)),
+        ("sharedMemory", .Bool(false)),
+        ("webFetchPreflight", .Bool(true)),
+        ("claudeAiConnectors", .Bool(false)),
+        ("maxBudgetUsd", std.json.Value.from_u64(0)),
+        ("fallbackModel", jstr("")),
+        ("sdkDebug", .Bool(false)),
+        ("additionalDirectories", jstr("")),
+        ("defaultEffort", jstr("")),
+    ])
+}
+
+/// `ADAPTER_DEFAULTS[adapterName] ?? {}` (sdkFeatures.ts).
+pub fn adapter_feature_defaults(name: str) -> std.json.Value {
+    let off = obj([("codeSystemPrompt", .Bool(false))])
+    if name == "passthrough" || name == "openai" || name == "jcode" || name == "letta" || name == "cherry" || name == "prime" || name == "codex" {
+        return off
+    }
+    if name == "zed" {
+        return obj([
+            ("codeSystemPrompt", .Bool(false)),
+            ("claudeMd", jstr("off")),
+            ("thinking", jstr("adaptive")),
+            ("thinkingPassthrough", .Bool(true)),
+            ("defaultEffort", jstr("high")),
+        ])
+    }
+    if name == "polytoken" {
+        return obj([
+            ("codeSystemPrompt", .Bool(false)),
+            ("clientSystemPrompt", .Bool(true)),
+            ("claudeMd", jstr("off")),
+            ("memory", .Bool(false)),
+            ("dreaming", .Bool(false)),
+            ("sharedMemory", .Bool(false)),
+        ])
+    }
+    obj([])
+}
+
+/// `{ ...a, ...b }`: `b`'s own enumerable properties over `a`. Spreading a
+/// string adds its characters by index; arrays their elements by index;
+/// other primitives and `null` add nothing.
+pub fn js_spread(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let out = if a is .Object { .. } { a.clone() } else { obj([]) }
+    match b {
+        .Object { .. } => {
+            for k in js_object_keys(b) {
+                out = with_prop(out, k, prop(b, k) ?? .Null)
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let k: str = ""
+                std.text.push_u64(mut k, i)
+                out = with_prop(out, k, items[i].clone())
+            }
+        },
+        .Str { value } => {
+            let at: u64 = 0
+            let i: u64 = 0
+            while at < value.len() {
+                let d = std.text.decode_char(value, at)
+                let k: str = ""
+                std.text.push_u64(mut k, i)
+                out = with_prop(out, k, .Str(value[at..at + d.len].clone()))
+                at += d.len
+                i += 1
+            }
+        },
+        _ => {},
+    }
+    // Spread keeps insertion order except that array-index keys enumerate
+    // first; rebuild in that order.
+    let ordered = std.json.object()
+    for k in js_object_keys(out) {
+        ordered.push(k, prop(out, k) ?? .Null)
+    }
+    ordered.finish()
+}
+
+/// The parsed `sdk-features.json` as upstream's `readConfig` yields it:
+/// `{}` when missing or invalid. `.None` is a file holding JSON `null`,
+/// which upstream caches and then throws on (`config[adapterName]`).
+pub fn parse_feature_config(text: Option<str>) -> Option<std.json.Value> {
+    let .Some(t) = text else { return .Some(obj([])) }
+    let .Some(v) = js_parse(t) else { return .Some(obj([])) }
+    if v is .Null {
+        return .None
+    }
+    .Some(v)
+}
+
+/// `getFeaturesForAdapter(adapterName)`: user config over adapter defaults
+/// over the global defaults.
+pub fn features_for_adapter(name: str, config: std.json.Value) -> std.json.Value {
+    let user: std.json.Value = if is_object_like(config) { prop(config, name) ?? std.json.Value.Null } else { std.json.Value.Null }
+    let user_or_empty: std.json.Value = if user is .Null { obj([]) } else { user }
+    js_spread(js_spread(default_features(), adapter_feature_defaults(name)), user_or_empty)
+}
+
+/// `getAllFeatureConfigs()`: every canonical adapter name, settings order.
+pub fn all_feature_configs(config: std.json.Value) -> std.json.Value {
+    let b = std.json.object()
+    for n in list_adapter_names() {
+        b.push(n, features_for_adapter(n, config))
+    }
+    b.finish()
+}
+
+priv fn is_thinking_value(s: str) -> bool {
+    s == "adaptive" || s == "enabled" || s == "disabled"
+}
+
+/// `getExplicitThinking(adapterName)`: only a valid, explicitly configured
+/// value; `.None` when the user set none.
+pub fn explicit_thinking(name: str, config: std.json.Value) -> Option<str> {
+    let .Some(user) = prop(config, name) else { return .None }
+    if str_prop(user, "thinking") is .Some(t) && is_thinking_value(t) {
+        return .Some(t)
+    }
+    .None
+}
+
+/// `VALID_EFFORTS` (src/proxy/effort.ts).
+pub const VALID_EFFORTS: [str; 5] = ["low", "medium", "high", "xhigh", "max"]
+
+/// `validateFeatureUpdate(raw)`: recognised keys with valid types only;
+/// `.Err` carries the message upstream throws.
+pub fn validate_feature_update(raw: std.json.Value) -> Result<std.json.Value, str> {
+    if !is_record(raw) {
+        return .Err("body must be a JSON object")
+    }
+    let defaults = default_features()
+    let out = std.json.object()
+    for key in js_object_keys(raw) {
+        let .Some(def) = prop(defaults, key) else { continue }
+        let v = prop(raw, key) ?? .Null
+        if key == "claudeMd" {
+            let ok = if v is .Str(s) { s == "off" || s == "project" || s == "full" } else { false }
+            if !ok {
+                return .Err("claudeMd must be one of: off, project, full")
+            }
+        } else if key == "thinking" {
+            let ok = if v is .Str(s) { is_thinking_value(s) } else { false }
+            if !ok {
+                return .Err("thinking must be one of: adaptive, enabled, disabled")
+            }
+        } else if key == "defaultEffort" {
+            let ok = if v is .Str(s) { s.is_empty() || str_vec(VALID_EFFORTS).contains(s) } else { false }
+            if !ok {
+                return .Err("defaultEffort must be one of: \"\", low, medium, high, xhigh, max")
+            }
+        } else if def is .Bool { .. } {
+            if !(v is .Bool { .. }) {
+                return .Err("$key must be a boolean")
+            }
+        } else if def is .Number { .. } {
+            let finite = if v is .Number { value } { !(std.num.parse_f64(value.text) ?? 0.0).is_infinite() } else { false }
+            if !finite {
+                return .Err("$key must be a finite number")
+            }
+        } else if !(v is .Str { .. }) {
+            return .Err("$key must be a string")
+        }
+        out.push(key, v)
+    }
+    .Ok(out.finish())
+}
+
+/// `updateAdapterFeatures(name, features)`: the new file contents.
+pub fn update_adapter_features(config: std.json.Value, name: str, features: std.json.Value) -> std.json.Value {
+    let current = prop(config, name) ?? obj([])
+    with_prop(config, name, js_spread(current, features))
+}
+
+/// `resetAdapterFeatures(name)`: the new file contents.
+pub fn reset_adapter_features(config: std.json.Value, name: str) -> std.json.Value {
+    without_prop(config, name)
+}
+
+/// The features one request runs with (server.ts:4346): base-resolved
+/// features, then the instance's overrides, then OpenCode's hidden-agent
+/// overrides for the `opencode` base.
+pub fn resolve_request_features(a: Adapter, config: std.json.Value, request_source: Option<str>) -> std.json.Value {
+    let base = a.behavior_name()
+    let adapter_features = js_spread(features_for_adapter(base, config), a.instance_features ?? obj([]))
+    if base != "opencode" {
+        return adapter_features
+    }
+    let include_client = prop(adapter_features, "clientSystemPrompt") != .Some(.Bool(false))
+    js_spread(adapter_features, opencode_source_feature_overrides(request_source, include_client))
+}
+
+/// Whether thinking is explicitly disabled for this request (server.ts:4438):
+/// the instance's `thinking`, else the explicitly configured one.
+pub fn thinking_explicitly_disabled(a: Adapter, config: std.json.Value) -> bool {
+    let inst: Option<std.json.Value> = if a.instance_features is .Some(f) { prop(f, "thinking") } else { .None }
+    if inst is .Some(t) && !(t is .Null) {
+        return t == jstr("disabled")
+    }
+    explicit_thinking(a.behavior_name(), config) == .Some("disabled")
+}
+
+/// The request's passthrough mode (server.ts:4734): Polytoken always; then
+/// an instance override; then the pipeline's value; then
+/// `envBool("PASSTHROUGH")`.
+pub fn resolve_passthrough_mode(a: Adapter, pipeline_passthrough: Option<bool>, env: AdapterEnv) -> bool {
+    if a.behavior_name() == "polytoken" {
+        return true
+    }
+    if a.instance_passthrough is .Some(p) {
+        return p
+    }
+    if pipeline_passthrough is .Some(p) {
+        return p
+    }
+    let v = env.passthrough ?? ""
+    v == "1" || v == "true" || v == "yes"
+}

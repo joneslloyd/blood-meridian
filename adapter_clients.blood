@@ -1,0 +1,607 @@
+namespace blood_meridian.adapters
+
+// Client-specific parsers for the remaining adapters: passthrough (LiteLLM),
+// openai, jcode, letta, zed, polytoken, droid, forgecode, pi and prime.
+// Each cites its upstream file under src/proxy/adapters/.
+
+// ---- passthrough.ts ----
+
+/// `extractCwdFromBody(body)` (passthrough.ts): `<env ... cwd="...">` or a
+/// bare `cwd="..."` in the prompt or the user messages' text.
+pub fn extract_passthrough_cwd(body: std.json.Value) -> Option<str> {
+    if !js_truthy(.Some(body.clone())) {
+        return .None
+    }
+    let text: str = ""
+    if str_prop(body, "prompt") is .Some(p) {
+        text = p
+    } else if array_prop(body, "messages") is .Some(ms) {
+        for m in ms {
+            if !prop_is(m, "role", "user") {
+                continue
+            }
+            let c = prop(m, "content") ?? .Null
+            if c is .Str(s) {
+                text.push(s)
+            } else {
+                for b in items_of(c) {
+                    if prop_is(b, "type", "text") && js_truthy(prop(b, "text")) {
+                        text.push(js_string_of(prop(b, "text")))
+                    }
+                }
+            }
+        }
+    }
+    // /<env[^>]*cwd=["']([^"']+)["']/s
+    let from: u64 = 0
+    loop {
+        let e = find_from(text, "<env", from)
+        if e >= text.len() {
+            break
+        }
+        let tag_end = find_from(text, ">", e + 4)
+        // `[^>]*` cannot pass a `>`, so `cwd=` must sit inside the tag; being
+        // greedy, it tries the last occurrence first.
+        let cands: Vec<u64> = []
+        let c_from = e + 4
+        loop {
+            let c = find_from(text, "cwd=", c_from)
+            if c >= tag_end || c >= text.len() {
+                break
+            }
+            cands.push(c)
+            c_from = c + 1
+        }
+        let k = cands.len()
+        while k > 0 {
+            k -= 1
+            if cwd_value_at(text, cands[k] + 4) is .Some(v) {
+                return .Some(v)
+            }
+        }
+        from = e + 1
+    }
+    // /cwd=["']([^"']+)["']/
+    let c_from: u64 = 0
+    loop {
+        let c = find_from(text, "cwd=", c_from)
+        if c >= text.len() {
+            return .None
+        }
+        if cwd_value_at(text, c + 4) is .Some(v) {
+            return .Some(v)
+        }
+        c_from = c + 1
+    }
+}
+
+/// `["']([^"']+)["']` at `at` (either quote may close either).
+priv fn cwd_value_at(s: str, at: u64) -> Option<str> {
+    if at >= s.len() || (s.byte(at) != '"' && s.byte(at) != '\'') {
+        return .None
+    }
+    let e = at + 1
+    while e < s.len() && s.byte(e) != '"' && s.byte(e) != '\'' {
+        e += 1
+    }
+    if e >= s.len() || e == at + 1 {
+        return .None
+    }
+    .Some(s[at + 1..e].clone())
+}
+
+// ---- openai.ts ----
+
+/// `SYNTHESIZED_SESSION_HEADER` (openai.ts).
+pub const SYNTHESIZED_SESSION_HEADER: str = "x-meridian-synthesized-session"
+
+/// `messageText(content)` (openai.ts, letta.ts): text parts joined by `\n`.
+pub fn openai_message_text(content: Option<std.json.Value>) -> str {
+    let .Some(c) = content else { return "" }
+    if c is .Str(s) {
+        return s.clone()
+    }
+    let parts: Vec<str> = []
+    for p in items_of(c) {
+        if is_record(p) && prop_is(p, "type", "text") && str_prop(p, "text") is .Some(t) {
+            parts.push(t)
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// `openAiAdapter.getSessionId(c)`: OpenCode's key, else a non-blank
+/// `x-session-id` (returned untrimmed).
+pub fn openai_session_id(h: Headers) -> Option<str> {
+    if opencode_session_id(h) is .Some(k) {
+        return .Some(k)
+    }
+    let .Some(s) = h.get("x-session-id") else { return .None }
+    if js_trim(s).is_empty() { .None } else { .Some(s) }
+}
+
+/// `deriveToolLoopSessionId(body)` (openai.ts).
+pub fn derive_tool_loop_session_id(body: std.json.Value) -> Option<str> {
+    if !is_record(body) {
+        return .None
+    }
+    let .Some(messages) = array_prop(body, "messages") else { return .None }
+    let anchor: Option<str> = .None
+    let seed: Option<str> = .None
+    for m in messages {
+        if !is_record(m) {
+            continue
+        }
+        if anchor.is_none() {
+            for call in array_prop(m, "tool_calls") ?? [] {
+                if is_record(call) && str_prop(call, "id") is .Some(id) && !id.is_empty() {
+                    anchor = .Some(id)
+                    break
+                }
+            }
+            if anchor.is_none() && prop_is(m, "role", "tool") && str_prop(m, "tool_call_id") is .Some(id) && !id.is_empty() {
+                anchor = .Some(id)
+            }
+        }
+        if seed.is_none() && prop_is(m, "role", "user") {
+            let t = openai_message_text(prop(m, "content"))
+            if !t.is_empty() {
+                seed = .Some(t)
+            }
+        }
+        if anchor.is_some() && seed.is_some() {
+            break
+        }
+    }
+    let .Some(a) = anchor else { return .None }
+    let s = js_slice16_prefix(seed ?? "", 2000)
+    .Some("tool-loop:${sha256_hex("$s\n$a")[0..16]}")
+}
+
+// ---- jcode.ts ----
+
+/// `/^[A-Za-z0-9._:-]{1,256}$/` after trimming: `normalizeJcodeSessionId`.
+pub fn normalize_jcode_session_id(value: Option<str>) -> Option<str> {
+    let .Some(v) = value else { return .None }
+    let t = js_trim(v)
+    if is_safe_id(t, 256) { .Some(t) } else { .None }
+}
+
+/// `extractJcodeWorkingDirectory(body)` (jcode.ts):
+/// `/(?:^|\n)Working directory:[^\S\n]*([^\n]+)/`.
+pub fn extract_jcode_working_directory(body: std.json.Value) -> Option<str> {
+    if !is_object_like(body) {
+        return .None
+    }
+    let text = typed_system_text(body)
+    let label = "Working directory:"
+    let from: u64 = 0
+    loop {
+        let i = find_from(text, label, from)
+        if i >= text.len() {
+            return .None
+        }
+        from = i + 1
+        if i > 0 && text.byte(i - 1) != '\n' {
+            continue
+        }
+        // `[^\S\n]*`: whitespace other than `\n`, then `[^\n]+`, with the
+        // same backtracking as `\s*`.
+        let starts: Vec<u64> = [i + label.len()]
+        let p = i + label.len()
+        loop {
+            let n = js_space_len_at(text, p)
+            if n == 0 || text.byte(p) == '\n' {
+                break
+            }
+            p += n
+            starts.push(p)
+        }
+        let k = starts.len()
+        while k > 0 {
+            k -= 1
+            let q = starts[k]
+            if q < text.len() && text.byte(q) != '\n' {
+                let e = find_from(text, "\n", q)
+                return trimmed_capture(text, .Some((q, e)))
+            }
+        }
+    }
+}
+
+/// The system text as jcode and zed read it: every text block whose `text`
+/// is a string (empty ones included), joined by `\n`.
+pub fn typed_system_text(body: std.json.Value) -> str {
+    let .Some(sys) = prop(body, "system") else { return "" }
+    if sys is .Str(s) {
+        return s.clone()
+    }
+    let parts: Vec<str> = []
+    for b in items_of(sys) {
+        if is_object_like(b) && prop_is(b, "type", "text") && str_prop(b, "text") is .Some(t) {
+            parts.push(t)
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+// ---- letta.ts ----
+
+/// `LETTA_CONVERSATION_HEADER` (letta.ts).
+pub const LETTA_CONVERSATION_HEADER: str = "x-letta-conversation"
+
+priv fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+/// Length of `conv-<uuid>` (case-insensitive) at `at`, or 0.
+priv fn conv_uuid_len_at(s: str, at: u64) -> u64 {
+    if !starts_with_ci_at(s, at, "conv-") {
+        return 0
+    }
+    let groups: [u64; 5] = [8, 4, 4, 4, 12]
+    let p = at + 5
+    for g in 0..5 {
+        if g > 0 {
+            if p >= s.len() || s.byte(p) != '-' {
+                return 0
+            }
+            p += 1
+        }
+        for _ in 0..groups[g] {
+            if p >= s.len() || !is_hex(s.byte(p)) {
+                return 0
+            }
+            p += 1
+        }
+    }
+    p - at
+}
+
+/// `normalizeLettaConversationId(value)` (letta.ts): lower-cased.
+pub fn normalize_letta_conversation_id(value: Option<str>) -> Option<str> {
+    let .Some(v) = value else { return .None }
+    let t = js_trim(v)
+    if t.is_empty() || conv_uuid_len_at(t, 0) != t.len() {
+        return .None
+    }
+    .Some(js_lower(t))
+}
+
+/// `CONVERSATION_MARKER` (letta.ts):
+/// `/\*\*Conversation ID[^*]*\*\*:\s*(conv-<uuid>)/i` in one reminder body.
+priv fn letta_marker(text: str) -> Option<str> {
+    let from: u64 = 0
+    loop {
+        let i = find_ci_from(text, "**conversation id", from)
+        if i >= text.len() {
+            return .None
+        }
+        from = i + 1
+        let p = i + 17
+        while p < text.len() && text.byte(p) != '*' {
+            p += 1
+        }
+        if p + 3 > text.len() || !lit_at(text, p, "**:") {
+            continue
+        }
+        let q = js_skip_space(text, p + 3)
+        let n = conv_uuid_len_at(text, q)
+        if n > 0 {
+            return .Some(js_lower(text[q..q + n]))
+        }
+    }
+}
+
+/// `extractLettaConversationId(body)` (letta.ts): newest user message first;
+/// within one message the last reminder carrying a marker wins.
+pub fn extract_letta_conversation_id(body: std.json.Value) -> Option<str> {
+    if !is_record(body) {
+        return .None
+    }
+    let .Some(messages) = array_prop(body, "messages") else { return .None }
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let m = messages[i]
+        if !is_record(m) || !prop_is(m, "role", "user") {
+            continue
+        }
+        let text = openai_message_text(prop(m, "content"))
+        let id: Option<str> = .None
+        // /<system-reminder>([\s\S]*?)<\/system-reminder>/gi
+        let from: u64 = 0
+        loop {
+            let o = find_ci_from(text, "<system-reminder>", from)
+            if o >= text.len() {
+                break
+            }
+            let c = find_ci_from(text, "</system-reminder>", o + 17)
+            if c >= text.len() {
+                break
+            }
+            if letta_marker(text[o + 17..c]) is .Some(found) {
+                id = .Some(found)
+            }
+            from = c + 18
+        }
+        if id.is_some() {
+            return id
+        }
+    }
+    .None
+}
+
+// ---- zed.ts ----
+
+/// `ZED_SESSION_HEADER` (zed.ts).
+pub const ZED_SESSION_HEADER: str = "x-zed-session"
+
+/// `isZedUserAgent(userAgent)` (zed.ts).
+pub fn is_zed_user_agent(ua: Option<str>) -> bool {
+    (ua ?? "").starts_with("Zed/")
+}
+
+/// `normalizeZedSessionId(value)` (zed.ts).
+pub fn normalize_zed_session_id(value: Option<str>) -> Option<str> {
+    normalize_jcode_session_id(value)
+}
+
+/// `extractZedSessionId(body)` (zed.ts): `prompt_cache_key`.
+pub fn extract_zed_session_id(body: std.json.Value) -> Option<str> {
+    if !is_object_like(body) {
+        return .None
+    }
+    normalize_zed_session_id(str_prop(body, "prompt_cache_key"))
+}
+
+/// `extractZedSystemText(body)` (zed.ts).
+pub fn extract_zed_system_text(body: std.json.Value) -> str {
+    if !is_object_like(body) {
+        return ""
+    }
+    typed_system_text(body)
+}
+
+/// `extractZedRootDirectory(body)` (zed.ts): `/root directories:[^`]*`([^`]+)`/`.
+pub fn extract_zed_root_directory(body: std.json.Value) -> Option<str> {
+    let text = extract_zed_system_text(body)
+    let i = find_from(text, "root directories:", 0)
+    if i >= text.len() {
+        return .None
+    }
+    let open = find_from(text, "`", i + 17)
+    if open >= text.len() {
+        return .None
+    }
+    let close = find_from(text, "`", open + 1)
+    if close >= text.len() || close == open + 1 {
+        // `([^`]+)` needs one character; with none, no later start can help
+        // because `[^`]*` cannot cross a backtick.
+        return .None
+    }
+    trimmed_capture(text, .Some((open + 1, close)))
+}
+
+// ---- polytoken.ts ----
+
+/// `normalizePolytokenSessionId(value)` (polytoken.ts).
+pub fn normalize_polytoken_session_id(value: Option<str>) -> Option<str> {
+    let t = js_trim(value ?? "")
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+priv const POLYTOKEN_TITLE_SYSTEM: str = "You summarize the conversation so far into a short session title. Respond ONLY by calling the provided tool with a single `title` string."
+
+priv fn is_native_title_request(body: std.json.Value) -> bool {
+    if !is_object_like(body) {
+        return false
+    }
+    let .Some(tools) = array_prop(body, "tools") else { return false }
+    if tools.len() != 1 || !is_object_like(tools[0]) || !prop_is(tools[0], "name", "_infer_title") {
+        return false
+    }
+    if str_prop(body, "system") is .Some(s) { s.starts_with(POLYTOKEN_TITLE_SYSTEM) } else { false }
+}
+
+/// `polytokenAdapter.getSessionId(c, body)` (polytoken.ts).
+pub fn polytoken_session_id(h: Headers, body: std.json.Value) -> Option<str> {
+    let s = normalize_polytoken_session_id(h.get("x-polytoken-conversation"))
+    let session: Option<str> = if s.is_some() { s } else { normalize_polytoken_session_id(h.get("x-polytoken-session")) }
+    let .Some(k) = session else { return .None }
+    if !is_native_title_request(body) {
+        return .Some(k)
+    }
+    .Some("polytoken-title:${sha256_hex(k)}")
+}
+
+// ---- droid.ts, forgecode.ts, pi.ts, prime.ts ----
+
+/// `extractDroidCwd(body)` (droid.ts).
+pub fn extract_droid_cwd(body: std.json.Value) -> Option<str> {
+    let .Some(messages) = array_prop(body, "messages") else { return .None }
+    for m in messages {
+        if !prop_is(m, "role", "user") {
+            continue
+        }
+        for b in array_prop(m, "content") ?? [] {
+            if !prop_is(b, "type", "text") || !js_truthy(prop(b, "text")) {
+                continue
+            }
+            let text = js_string_of(prop(b, "text"))
+            // /<system-reminder>[\s\S]*?<\/system-reminder>/i, else the text.
+            let reminder: str = text.clone()
+            let o = find_ci_from(text, "<system-reminder>", 0)
+            if o < text.len() {
+                let c = find_ci_from(text, "</system-reminder>", o + 17)
+                if c < text.len() {
+                    reminder = text[o..c + 18].clone()
+                }
+            }
+            // /Primary working directory:\s*([^\n<]+)/i
+            let from: u64 = 0
+            loop {
+                let q = find_ci_from(reminder, "primary working directory:", from)
+                if q >= reminder.len() {
+                    break
+                }
+                if ws_then_line(reminder, q + 26, true) is .Some(span) {
+                    return .Some(js_trim(reminder[span.0..span.1]))
+                }
+                from = q + 1
+            }
+            // /% pwd\n([^\n]+)/i
+            let p = find_ci_from(reminder, "% pwd\n", 0)
+            if p < reminder.len() {
+                let s = p + 6
+                let e = find_from(reminder, "\n", s)
+                if e > s {
+                    return .Some(js_trim(reminder[s..e]))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// `extractForgeCodeCwd(body)` (forgecode.ts):
+/// `/<current_working_directory>\s*([^<]+?)\s*<\/current_working_directory>/i`.
+pub fn extract_forgecode_cwd(body: std.json.Value) -> Option<str> {
+    let text = system_text_of(body)
+    if text.is_empty() {
+        return .None
+    }
+    let open = "<current_working_directory>"
+    let close = "</current_working_directory>"
+    let from: u64 = 0
+    loop {
+        let o = find_ci_from(text, open, from)
+        if o >= text.len() {
+            return .None
+        }
+        from = o + 1
+        // `[^<]+?` cannot cross `<`, so the closing tag must be the next `<`.
+        let lt = find_from(text, "<", o + open.len())
+        if lt >= text.len() || !starts_with_ci_at(text, lt, close) {
+            continue
+        }
+        if lt == o + open.len() {
+            continue
+        }
+        // A whitespace-only value still matches (one blank is captured), and
+        // `trim() || undefined` then yields nothing without trying later tags.
+        let inner = js_trim(text[o + open.len()..lt])
+        if inner.is_empty() {
+            return .None
+        }
+        return .Some(inner)
+    }
+}
+
+/// `extractPiCwd(body)` (pi.ts): `/Current working directory:\s*([^\n]+)/i`.
+pub fn extract_pi_cwd(body: std.json.Value) -> Option<str> {
+    let text = system_text_of(body)
+    if text.is_empty() {
+        return .None
+    }
+    let from: u64 = 0
+    loop {
+        let q = find_ci_from(text, "current working directory:", from)
+        if q >= text.len() {
+            return .None
+        }
+        if ws_then_line(text, q + 26, false) is .Some(span) {
+            return trimmed_capture(text, .Some(span))
+        }
+        from = q + 1
+    }
+}
+
+/// `/^<label>[ \t]*(.+)$/m`: the first line starting with `label` whose rest
+/// (after blanks given back as needed) is non-empty.
+priv fn line_label_value(text: str, label: str) -> Option<str> {
+    let from: u64 = 0
+    loop {
+        let i = find_from(text, label, from)
+        if i >= text.len() {
+            return .None
+        }
+        from = i + 1
+        if i > 0 {
+            let k = text.floor_char_boundary(i - 1)
+            let d = std.text.decode_char(text, k)
+            if !(d.c == 0x0A || d.c == 0x0D || d.c == 0x2028 || d.c == 0x2029) {
+                continue
+            }
+        }
+        let p = i + label.len()
+        let e = p
+        while e < text.len() {
+            let d = std.text.decode_char(text, e)
+            if d.c == 0x0A || d.c == 0x0D || d.c == 0x2028 || d.c == 0x2029 {
+                break
+            }
+            e += d.len
+        }
+        if e == p {
+            continue
+        }
+        let s = p
+        while s < e && (text.byte(s) == ' ' || text.byte(s) == '\t') {
+            s += 1
+        }
+        // `[ \t]*` gives back one blank when nothing else remains.
+        let start = if s == e { e - 1 } else { s }
+        return .Some(text[start..e].clone())
+    }
+}
+
+/// `extractPrimeCwd(body)` (prime.ts).
+pub fn extract_prime_cwd(body: std.json.Value) -> Option<str> {
+    let text = system_text_of(body)
+    if text.is_empty() {
+        return .None
+    }
+    let m = line_label_value(text, "Working directory:")
+    let v = if m.is_some() { m } else { line_label_value(text, "Current working directory:") }
+    let .Some(x) = v else { return .None }
+    let t = js_trim(x)
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// `isOhMyPiSideCall(headerSessionId, sessionKey)` (pi.ts).
+pub fn is_oh_my_pi_side_call(header_session_id: Option<str>, session_key: Option<str>) -> bool {
+    let .Some(h) = header_session_id else { return false }
+    let .Some(key) = session_key else { return false }
+    let .Some(side) = index_of(h, ":side:") else { return false }
+    if side == 0 {
+        return false
+    }
+    let session: str = h[0..side].clone()
+    key == session || key.starts_with("$session~")
+}
+
+/// `piSessionKey(c, body)` (pi.ts); Prime uses the same rule.
+pub fn pi_session_key(h: Headers, body: std.json.Value) -> Option<str> {
+    let a = h.get("x-session-affinity")
+    if a.is_some() {
+        return a
+    }
+    extract_claude_code_session_id(body)
+}
+
+/// `piAdapter.getRoutingTurnIdentity(c)` (pi.ts).
+pub fn pi_routing_turn_identity(h: Headers, env: AdapterEnv) -> Option<RoutingTurnIdentity> {
+    if h.get("x-meridian-profile").is_some() || h.get("x-meridian-source").is_some() {
+        return .None
+    }
+    let session = h.get("x-session-affinity") ?? ""
+    if session.is_empty() {
+        return .None
+    }
+    let .Some(a) = verify_priority_attestation(h.get(PRIORITY_ATTESTATION_HEADER), env.attestation_key, env.now_seconds) else { return .None }
+    if a.generation != "pi1" || a.session_id != session || a.agent_id != "pi" {
+        return .None
+    }
+    .Some(RoutingTurnIdentity { turn_id: a.turn_id, issued_at: a.issued_at, generation: "pi-1" })
+}

@@ -1,0 +1,136 @@
+namespace blood_meridian.adapters
+
+// Compares the Blood port with upstream reference outputs captured from
+// upstream's own functions (see adapter_differential_fixtures_tests.blood).
+
+priv fn cases(group: str) -> Vec<std.json.Value> {
+    array_prop(j(UPSTREAM_DIFF), group) ?? []
+}
+
+priv fn changes_json(cs: Vec<FileChange>) -> str {
+    let items: Vec<std.json.Value> = []
+    for c in cs {
+        items.push(obj([("operation", jstr(c.operation)), ("path", jstr(c.path))]))
+    }
+    js(jlist(move items))
+}
+
+priv fn opt_json(v: Option<str>) -> str {
+    if v is .Some(s) { js_quote(s) } else { "null" }
+}
+
+priv fn input_str(c: std.json.Value) -> str {
+    if c is .List { items } && items[0] is .Str(s) {
+        return s.clone()
+    }
+    ""
+}
+
+priv fn expected(c: std.json.Value) -> str {
+    if c is .List { items } {
+        return js(items[1])
+    }
+    "?"
+}
+
+priv fn input_val(c: std.json.Value) -> std.json.Value {
+    if c is .List { items } {
+        return items[0].clone()
+    }
+    .Null
+}
+
+priv fn check_group(group: str, f: fn(str) -> str) -> u64 {
+    let bad: u64 = 0
+    for c in cases(group) {
+        let got = f(input_str(c))
+        if got != expected(c) {
+            dbg("$group: ${js(input_val(c))} -> got $got, want ${expected(c)}")
+            bad += 1
+        }
+    }
+    bad
+}
+
+priv fn d_bash(s: str) -> str { changes_json(extract_file_changes_from_bash(s)) }
+priv fn d_cwd(s: str) -> str { opt_json(extract_client_cwd(obj([("system", jstr(s))]))) }
+priv fn d_ipython(s: str) -> str { changes_json(extract_file_changes_from_ipython_cell(s)) }
+priv fn d_prime(s: str) -> str { opt_json(extract_prime_cwd(obj([("system", jstr(s))]))) }
+priv fn d_jcode(s: str) -> str { opt_json(extract_jcode_working_directory(obj([("system", jstr(s))]))) }
+priv fn d_zed(s: str) -> str { opt_json(extract_zed_root_directory(obj([("system", jstr(s))]))) }
+priv fn d_forge(s: str) -> str { opt_json(extract_forgecode_cwd(obj([("system", jstr(s))]))) }
+priv fn d_pi(s: str) -> str { opt_json(extract_pi_cwd(obj([("system", jstr(s))]))) }
+priv fn d_lite(s: str) -> str { opt_json(extract_passthrough_cwd(obj([("prompt", jstr(s))]))) }
+priv fn d_cc(s: str) -> str { opt_json(extract_claude_code_client_cwd(obj([("system", jstr(s))]))) }
+
+priv fn d_letta(s: str) -> str {
+    opt_json(extract_letta_conversation_id(obj([("messages", jlist([obj([("role", jstr("user")), ("content", jstr(s))])]))])))
+}
+
+priv fn d_droid(s: str) -> str {
+    let block = obj([("type", jstr("text")), ("text", jstr(s))])
+    opt_json(extract_droid_cwd(obj([("messages", jlist([obj([("role", jstr("user")), ("content", jlist([block]))])]))])))
+}
+
+priv fn d_agents(s: str) -> str {
+    let items: Vec<std.json.Value> = []
+    for p in parse_agent_descriptions(s) {
+        items.push(jlist([jstr(p.0), jstr(p.1)]))
+    }
+    js(jlist(move items))
+}
+
+test "differential: extractFileChangesFromBash" {
+    assert check_group("bash", d_bash) == 0
+}
+
+test "differential: extractClientCwd" {
+    assert check_group("cwd", d_cwd) == 0
+}
+
+test "differential: parseAgentDescriptions" {
+    assert check_group("agents", d_agents) == 0
+}
+
+test "differential: extractFileChangesFromIpythonCell and extractPrimeCwd" {
+    assert check_group("ipython", d_ipython) == 0
+    assert check_group("prime", d_prime) == 0
+}
+
+test "differential: jcode, letta and zed parsers" {
+    assert check_group("jcode", d_jcode) == 0
+    assert check_group("letta", d_letta) == 0
+    assert check_group("zed", d_zed) == 0
+}
+
+test "differential: droid, forgecode, pi, passthrough and claude-code cwd" {
+    assert check_group("droid", d_droid) == 0
+    assert check_group("forge", d_forge) == 0
+    assert check_group("pi", d_pi) == 0
+    assert check_group("lite", d_lite) == 0
+    assert check_group("cc", d_cc) == 0
+}
+
+test "differential: normalizeContent" {
+    let bad: u64 = 0
+    for c in cases("norm") {
+        let got = js_quote(normalize_content(.Some(input_val(c))))
+        if got != expected(c) {
+            dbg("norm: got $got, want ${expected(c)}")
+            bad += 1
+        }
+    }
+    assert bad == 0
+}
+
+test "differential: getConversationFingerprint" {
+    let bad: u64 = 0
+    for c in cases("fp") {
+        let got = js_quote(conversation_fingerprint(items_of(input_val(c)), .Some("/w")))
+        if got != expected(c) {
+            dbg("fp: got $got, want ${expected(c)}")
+            bad += 1
+        }
+    }
+    assert bad == 0
+}

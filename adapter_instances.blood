@@ -1,0 +1,141 @@
+namespace blood_meridian.adapters
+
+// Port of upstream src/proxy/adapterInstances.ts (#476): named configurations
+// of a base adapter. Loading (env var first, then adapter-instances.json with
+// a 5 s cache) is I/O and stays with the caller; this file parses the text and
+// evaluates match rules.
+
+/// `AdapterInstanceDef` plus its name. `features` and `match` keep the raw
+/// JSON values upstream keeps, so every JavaScript coercion stays visible.
+pub struct AdapterInstance {
+    pub name: str
+    pub base: str
+    /// A non-null, non-array object when present.
+    pub features: Option<std.json.Value> = .None
+    pub passthrough: Option<bool> = .None
+    /// A non-null, non-array object when present.
+    pub match_rule: Option<std.json.Value> = .None
+}
+
+priv fn is_plain_object(v: std.json.Value) -> bool {
+    v is .Object { .. }
+}
+
+/// `parseAdapterInstances(raw)`: malformed input and invalid entries are
+/// dropped, never fatal. Entries come back in `Object.entries` order (array
+/// index names first). Upstream also warns on each drop; the caller may log.
+pub fn parse_adapter_instances(raw: Option<str>) -> Vec<AdapterInstance> {
+    let out: Vec<AdapterInstance> = []
+    let .Some(text) = raw else { return out }
+    if text.is_empty() {
+        return out
+    }
+    let .Some(parsed) = js_parse(text) else { return out }
+    if !is_plain_object(parsed) {
+        return out
+    }
+    for name in move js_object_keys(parsed) {
+        let .Some(v) = prop(parsed, name) else { continue }
+        if !is_object_like(v) {
+            continue
+        }
+        let .Some(base) = str_prop(v, "base") else { continue }
+        if base.is_empty() {
+            continue
+        }
+        let features = prop(v, "features")
+        if features is .Some(f) && !is_plain_object(f) {
+            continue
+        }
+        let m = prop(v, "match")
+        if m is .Some(x) && !is_plain_object(x) {
+            continue
+        }
+        let pt: Option<bool> = if prop(v, "passthrough") is .Some(p) && p is .Bool(b) { .Some(b) } else { .None }
+        // `...(v.features ? {...} : {})`: an object is always truthy.
+        out.push(AdapterInstance { name, base, features, passthrough: pt, match_rule: m })
+    }
+    out
+}
+
+/// The instance named `name`, as `instances[name]` finds it.
+pub fn find_instance(instances: Vec<AdapterInstance>, name: str) -> Option<AdapterInstance> {
+    for i in instances {
+        if i.name == name {
+            return .Some(i.clone())
+        }
+    }
+    .None
+}
+
+/// `Object.entries(x)` for whatever JSON value `match.header` holds:
+/// an object's members, a string's characters or an array's elements under
+/// their indices, nothing for other primitives.
+priv fn js_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match v {
+        .Object { .. } => {
+            for k in js_object_keys(v) {
+                out.push((k.clone(), prop(v, k) ?? .Null))
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let k: str = ""
+                std.text.push_u64(mut k, i)
+                out.push((k, items[i].clone()))
+            }
+        },
+        .Str { value } => {
+            let at: u64 = 0
+            let i: u64 = 0
+            while at < value.len() {
+                let d = std.text.decode_char(value, at)
+                let k: str = ""
+                std.text.push_u64(mut k, i)
+                out.push((k, .Str(value[at..at + d.len].clone())))
+                at += d.len
+                i += if d.c >= 0x10000 { 2 } else { 1 }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// `matchesInstance(def, getHeader)`: no rules never matches; header and
+/// User-Agent rules must all hold. Header names are compared after
+/// lower-casing, values exactly (a non-string expected value never equals a
+/// header).
+///
+/// Upstream quirk kept: `match.header: null` makes `Object.keys(null)` throw,
+/// which aborts detection in JavaScript; here it counts as "no match".
+pub fn matches_instance(def: AdapterInstance, headers: Headers) -> bool {
+    let .Some(m) = def.match_rule else { return false }
+    let header_rule = prop(m, "header")
+    if header_rule is .Some(h) && h is .Null {
+        return false
+    }
+    let entries: Vec<(str, std.json.Value)> = if header_rule is .Some(h) { js_entries(h) } else { [] }
+    let has_header_rules = !entries.is_empty()
+    let ua_rule = str_prop(m, "userAgentPrefix")
+    let has_ua_rule = if ua_rule is .Some(u) { !u.is_empty() } else { false }
+    if !has_header_rules && !has_ua_rule {
+        return false
+    }
+    for e in entries {
+        let got = headers.get(js_lower(e.0))
+        let .Some(g) = got else { return false }
+        let .Str(want) = e.1 else { return false }
+        if g != want {
+            return false
+        }
+    }
+    if has_ua_rule {
+        let ua = headers.get("user-agent") ?? ""
+        if !ua.starts_with(ua_rule ?? "") {
+            return false
+        }
+    }
+    true
+}

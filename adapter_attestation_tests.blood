@@ -1,0 +1,75 @@
+namespace blood_meridian.adapters
+
+// Ported from upstream src/__tests__/priority-attestation.test.ts. The tokens
+// are upstream's own: plugin/priority-attestation.ts `createPriorityAttestation`
+// run under Bun with KEY = Buffer.alloc(32, 7), issuedAt = 1_900_000_000,
+// sessionId "ses_root", humanMessageId "msg_human_1".
+
+priv const NOW: u64 = 1900000000
+
+priv const TOKEN_OC1: str = "v1.eyJ2IjoxLCJnIjoib2MxIiwicyI6InNlc19yb290IiwiYSI6ImJ1aWxkIiwidCI6IldRVWs2aUNneTdUUEhaODE1bm81dS1KXzRoUWpJSlhQa3pNdTFkdzFEcTgiLCJpYXQiOjE5MDAwMDAwMDB9.W6eTbDUjh1j0Q_A7P9aDF9q99jVGHXHqQbcIYbENkvc"
+priv const TOKEN_OC2B: str = "v1.eyJ2IjoxLCJnIjoib2MyYjE4MzE0IiwicyI6InNlc19yb290IiwiYSI6ImJ1aWxkIiwidCI6IkFvTkxDTENTT0w3VzVTNWFtM2o5SkhhVjV1YUFUWC12RUFNSlZPV3VvSjgiLCJpYXQiOjE5MDAwMDAwMDB9.ofFgr0k-Z9FngsTVBNZg6beKkVwrhXCzlLUUEk0WKl0"
+priv const TOKEN_OC2V: str = "v1.eyJ2IjoxLCJnIjoib2MydjIwMTYiLCJzIjoic2VzX3Jvb3QiLCJhIjoiYnVpbGQiLCJ0IjoiSUYwOVJkRHRScEQxdkVuNDNxU041S09KN3BWTEFmZ0FETHdEeWRPcG1JSSIsImlhdCI6MTkwMDAwMDAwMH0.WrAVRso6YM9lMS4sAAddgu77p7rJOloIOMDgdKiQn_8"
+priv const TOKEN_PI1: str = "v1.eyJ2IjoxLCJnIjoicGkxIiwicyI6InNlc19yb290IiwiYSI6InBpIiwidCI6InduemxfUDVIY01rdEFqM2JTZ25yamFHb3FUODdZMWs0dndfVWlfUi04R1UiLCJpYXQiOjE5MDAwMDAwMDB9.iKwl5LqQpVGc4XPIc5gaooctzIuIUjPuRHgwCpotkTI"
+
+priv fn key7() -> Vec<u8> {
+    Vec.filled(32, 7u8)
+}
+
+test "attestation plugin signer and proxy verifier share one canonical V1 vector" {
+    let .Some(v) = verify_priority_attestation(.Some(TOKEN_OC1), key7(), NOW) else { assert false; return }
+    assert v.generation == "oc1"
+    assert v.session_id == "ses_root"
+    assert v.agent_id == "build"
+    assert v.turn_id == "WQUk6iCgy7TPHZ815no5u-J_4hQjIJXPkzMu1dw1Dq8"
+    assert v.issued_at == NOW
+}
+
+test "attestation Blood signer reproduces the upstream token byte for byte" {
+    let payload = "{\"v\":1,\"g\":\"oc1\",\"s\":\"ses_root\",\"a\":\"build\",\"t\":\"WQUk6iCgy7TPHZ815no5u-J_4hQjIJXPkzMu1dw1Dq8\",\"iat\":1900000000}"
+    assert sign_priority_attestation(payload, key7()) == TOKEN_OC1
+}
+
+test "attestation fails closed for tampering, wrong keys, stale/future tokens, and malformed framing" {
+    let t = TOKEN_OC2B
+    assert verify_priority_attestation(.Some(t.clone()), key7(), NOW).is_some()
+    let changed: str = t[0..t.len() - 1].clone()
+    changed.push(if t.ends_with("A") { "B" } else { "A" })
+    assert verify_priority_attestation(.Some(changed), key7(), NOW).is_none()
+    assert verify_priority_attestation(.Some(t.clone()), Vec.filled(32, 8u8), NOW).is_none()
+    assert verify_priority_attestation(.Some(t.clone()), key7(), NOW + 121).is_none()
+    assert verify_priority_attestation(.Some(t.clone()), key7(), NOW + 120).is_some()
+    assert verify_priority_attestation(.Some(t.clone()), key7(), NOW - 31).is_none()
+    assert verify_priority_attestation(.Some(t.clone()), key7(), NOW - 30).is_some()
+    assert verify_priority_attestation(.Some("$t,$t"), key7(), NOW).is_none()
+    assert verify_priority_attestation(.Some(" $t"), key7(), NOW).is_none()
+    assert verify_priority_attestation(.Some("v2.bad.bad"), key7(), NOW).is_none()
+    assert verify_priority_attestation(.Some(rep("x", 769)), key7(), NOW).is_none()
+    assert verify_priority_attestation(.Some(t.clone()), [], NOW).is_none()
+    assert verify_priority_attestation(.None, key7(), NOW).is_none()
+}
+
+test "attestation every generation verifies" {
+    assert (verify_priority_attestation(.Some(TOKEN_OC2V), key7(), NOW) ?? panic_att()).generation == "oc2v2016"
+    assert (verify_priority_attestation(.Some(TOKEN_PI1), key7(), NOW) ?? panic_att()).agent_id == "pi"
+}
+
+priv fn panic_att() -> VerifiedPriorityAttestation {
+    VerifiedPriorityAttestation { generation: "", session_id: "", agent_id: "", turn_id: "", issued_at: 0 }
+}
+
+test "attestation key decoding is canonical base64url of 32 bytes" {
+    let text = std.enc.base64_str(key7(), std.enc.Base64.UrlNoPad)
+    assert decode_priority_attestation_key(.Some("  $text\n")) == .Some(key7())
+    assert decode_priority_attestation_key(.Some("${text}=")).is_none()
+    assert decode_priority_attestation_key(.Some("AAAA")).is_none()
+    assert decode_priority_attestation_key(.None).is_none()
+}
+
+test "attestation payload must be canonical" {
+    assert parse_canonical_payload("{\"v\":1,\"g\":\"oc1\",\"s\":\"s\",\"a\":\"a\",\"t\":\"${rep("A", 43)}\",\"iat\":5}").is_some()
+    assert parse_canonical_payload("{\"g\":\"oc1\",\"v\":1,\"s\":\"s\",\"a\":\"a\",\"t\":\"${rep("A", 43)}\",\"iat\":5}").is_none()
+    assert parse_canonical_payload("{\"v\":1,\"g\":\"oc1\",\"s\":\"s\",\"a\":\"a\",\"t\":\"${rep("A", 43)}\",\"iat\":5.0}").is_none()
+    assert parse_canonical_payload("{\"v\":1,\"g\":\"oc9\",\"s\":\"s\",\"a\":\"a\",\"t\":\"${rep("A", 43)}\",\"iat\":5}").is_none()
+    assert parse_canonical_payload("{\"v\":1,\"g\":\"oc1\",\"s\":\"s\",\"a\":\" a\",\"t\":\"${rep("A", 43)}\",\"iat\":5}").is_none()
+}

@@ -1,0 +1,429 @@
+namespace blood_meridian.adapters
+
+// Port of upstream src/proxy/agentDefs.ts and src/proxy/agentMatch.ts:
+// SDK subagent definitions from OpenCode's Task tool, and the fuzzy name
+// repair its PreToolUse hook applies.
+
+/// `FALLBACK_AGENT_NAME` (agentDefs.ts).
+pub const FALLBACK_AGENT_NAME: str = "general"
+
+/// `DEFAULT_AGENT_TYPES` (agentDefs.ts), in declaration order.
+pub const DEFAULT_AGENT_TYPES: [(str, str); 4] = [
+    ("build", "The default agent. Executes tools based on configured permissions."),
+    ("plan", "Plan mode. Disallows all edit tools."),
+    ("explore", "Contextual grep for codebases. Answers 'Where is X?', 'Which file has Y?'."),
+    ("general", "General-purpose agent for researching complex questions and executing multi-step tasks."),
+]
+
+/// `AgentDefinition` (agentDefs.ts). Every definition built here carries a
+/// model tier; `disallowedTools` is never set by this module.
+pub struct AgentDefinition {
+    pub description: str
+    pub prompt: str
+    /// `"sonnet" | "opus" | "haiku" | "fable" | "inherit"`.
+    pub model: str
+    pub tools: Option<Vec<str>> = .None
+}
+
+/// `Record<string, AgentDefinition>` with JavaScript property order:
+/// array-index names first (ascending), then insertion order.
+pub struct AgentDefs {
+    priv names: Vec<str> = []
+    priv defs: Vec<AgentDefinition> = []
+}
+
+/// `{}`.
+pub fn AgentDefs.new() -> AgentDefs {
+    AgentDefs {}
+}
+
+/// Whether `name` is defined.
+pub fn AgentDefs.has(a: AgentDefs, name: str) -> bool {
+    a.names.contains(name)
+}
+
+/// `agents[name] = def`.
+pub fn AgentDefs.set(mut a: AgentDefs, name: str, def: AgentDefinition) {
+    for i in 0..a.names.len() {
+        if a.names[i] == name {
+            a.defs[i] = def.clone()
+            return
+        }
+    }
+    a.names.push(name.clone())
+    a.defs.push(def.clone())
+}
+
+/// `agents[name]`.
+pub fn AgentDefs.get(a: AgentDefs, name: str) -> Option<AgentDefinition> {
+    for i in 0..a.names.len() {
+        if a.names[i] == name {
+            return .Some(a.defs[i].clone())
+        }
+    }
+    .None
+}
+
+/// Number of agents.
+pub fn AgentDefs.len(a: AgentDefs) -> u64 {
+    a.names.len()
+}
+
+/// `Object.keys(agents)`.
+pub fn AgentDefs.keys(a: AgentDefs) -> Vec<str> {
+    let idx: Vec<u64> = []
+    let named: Vec<str> = []
+    for n in a.names {
+        if is_array_index_key(n) {
+            idx.push(std.num.parse_u64(n) ?? 0)
+        } else {
+            named.push(n.clone())
+        }
+    }
+    idx.sort()
+    let out: Vec<str> = []
+    for n in idx {
+        let s: str = ""
+        std.text.push_u64(mut s, n)
+        out.push(s)
+    }
+    for n in move named {
+        out.push(n)
+    }
+    out
+}
+
+/// The definitions as a JSON object in `Object.keys` order, the shape the
+/// SDK's `agents` option takes.
+pub fn AgentDefs.to_json(a: AgentDefs) -> std.json.Value {
+    let b = std.json.object()
+    for k in a.keys() {
+        let .Some(d) = a.get(k) else { continue }
+        let fields: Vec<(str, std.json.Value)> = [
+            ("description", jstr(d.description)),
+            ("prompt", jstr(d.prompt)),
+            ("model", jstr(d.model)),
+        ]
+        if d.tools is .Some(ts) {
+            let items: Vec<std.json.Value> = []
+            for t in ts {
+                items.push(jstr(t))
+            }
+            fields.push(("tools", jlist(move items)))
+        }
+        b.push(k, obj(fields))
+    }
+    b.finish()
+}
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// `[\w][\w-]*:` at `at`: the end of the name (before `:`), if it matches.
+priv fn agent_name_colon(s: str, at: u64) -> Option<u64> {
+    if at >= s.len() || !is_word(s.byte(at)) {
+        return .None
+    }
+    let e = at + 1
+    while e < s.len() && (is_word(s.byte(e)) || s.byte(e) == '-') {
+        e += 1
+    }
+    if e < s.len() && s.byte(e) == ':' { .Some(e) } else { .None }
+}
+
+/// The ordered `(name, description)` pairs of `parseAgentDescriptions`, as a
+/// `Map` keeps them (a repeated name keeps its first position, last value).
+pub fn parse_agent_descriptions(task_description: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let s = task_description
+    // /Available agent types.*?:\n((?:- [\w][\w-]*:.*\n?)+)/s — with `s`,
+    // the first entry's `.*` runs to the end, so the group is everything from
+    // the first `:\n` that is followed by an entry line.
+    let head = find_from(s, "Available agent types", 0)
+    if head >= s.len() {
+        return out
+    }
+    let from = head + 21
+    let group_start: Option<u64> = .None
+    loop {
+        let c = find_from(s, ":\n", from)
+        if c >= s.len() {
+            break
+        }
+        let p = c + 2
+        if p + 2 <= s.len() && lit_at(s, p, "- ") && agent_name_colon(s, p + 2).is_some() {
+            group_start = .Some(p)
+            break
+        }
+        from = c + 1
+    }
+    let .Some(g) = group_start else { return out }
+    let text: str = s[g..].clone()
+    // /^- ([\w][\w-]*):\s*(.+)/gm over the group.
+    let at: u64 = 0
+    while at < text.len() {
+        let line_start = at == 0 || line_class_stops_prev(text, at)
+        if line_start && text[at..].starts_with("- ") && agent_name_colon(text, at + 2) is .Some(colon) {
+            if ws_then_run(text, colon + 1, LineClass.Dot) is .Some(span) {
+                let name: str = text[at + 2..colon].clone()
+                let desc = js_trim(text[span.0..span.1])
+                let replaced = false
+                for i in 0..out.len() {
+                    if out[i].0 == name {
+                        out[i] = (name.clone(), desc.clone())
+                        replaced = true
+                    }
+                }
+                if !replaced {
+                    out.push((name, desc))
+                }
+                at = span.1
+                continue
+            }
+        }
+        at += std.text.decode_char(text, at).len
+    }
+    out
+}
+
+/// Whether the character before byte `at` is a line terminator (`^` with `m`).
+priv fn line_class_stops_prev(s: str, at: u64) -> bool {
+    let k = s.floor_char_boundary(at - 1)
+    let d = std.text.decode_char(s, k)
+    d.c == 0x0A || d.c == 0x0D || d.c == 0x2028 || d.c == 0x2029
+}
+
+/// `mapModelTier(model)` (agentDefs.ts).
+pub fn map_model_tier(model: Option<str>) -> str {
+    let .Some(m) = model else { return "inherit" }
+    if m.is_empty() {
+        return "inherit"
+    }
+    let lower = js_lower(m)
+    if lower.contains("opus") {
+        return "opus"
+    }
+    if lower.contains("fable") || lower.contains("mythos") {
+        return "fable"
+    }
+    if lower.contains("haiku") {
+        return "haiku"
+    }
+    if lower.contains("sonnet") {
+        return "sonnet"
+    }
+    "inherit"
+}
+
+/// `buildAgentPrompt(name, description)` (agentDefs.ts).
+pub fn build_agent_prompt(name: str, description: str) -> str {
+    "You are the \"$name\" agent. $description\n\nFocus on your specific role and complete the task thoroughly. Return a clear, concise result."
+}
+
+priv fn make_def(name: str, description: str, tools: Vec<str>, tier: str) -> AgentDefinition {
+    AgentDefinition {
+        description: description.clone(),
+        prompt: build_agent_prompt(name, description),
+        model: tier.clone(),
+        tools: if tools.is_empty() { .None } else { .Some(tools.clone()) },
+    }
+}
+
+/// `ensureDefaultAgents` (agentDefs.ts).
+priv fn ensure_default_agents(mut agents: AgentDefs, tools: Vec<str>, tier: str) {
+    for d in DEFAULT_AGENT_TYPES {
+        if !agents.has(d.0) {
+            agents.set(d.0, make_def(d.0, d.1, tools, tier))
+        }
+    }
+}
+
+/// Title-case `name.replace(/(^|-)(\w)/g, ...)`.
+pub fn agent_title_case(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let boundary = i == 0 || name.byte(i - 1) == '-'
+        let one: Vec<u8> = [if boundary && c >= 'a' && c <= 'z' { c - 32 } else { c }]
+        out.push(std.text.from_utf8(one) ?? "")
+    }
+    // Non-ASCII bytes pass through unchanged above only when whole; rebuild
+    // from the original when any non-ASCII byte is present.
+    if !name.is_ascii() {
+        return name.clone()
+    }
+    out
+}
+
+/// `addCaseVariants` (agentDefs.ts).
+priv fn add_case_variants(mut agents: AgentDefs) {
+    for name in agents.keys() {
+        let title = agent_title_case(name)
+        if title != name && !agents.has(title) {
+            if agents.get(name) is .Some(d) {
+                agents.set(title, d)
+            }
+        }
+    }
+    for alias in ["general-purpose", "General-Purpose"] {
+        if !agents.has(alias) && agents.get("general") is .Some(d) {
+            agents.set(alias, d)
+        }
+    }
+}
+
+/// `buildAgentDefinitions(taskDescription, mcpToolNames, modelTier)`.
+pub fn build_agent_definitions(task_description: str, mcp_tool_names: Vec<str>, tier: str) -> AgentDefs {
+    let descriptions = parse_agent_descriptions(task_description)
+    let agents = AgentDefs.new()
+    for d in descriptions {
+        agents.set(d.0, make_def(d.0, d.1, mcp_tool_names, tier))
+    }
+    if !descriptions.is_empty() {
+        ensure_default_agents(mut agents, mcp_tool_names, tier)
+        add_case_variants(mut agents)
+    }
+    agents
+}
+
+/// `parseAgentNamesFromSchema(taskTool)` (agentDefs.ts).
+pub fn parse_agent_names_from_schema(task_tool: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: std.json.Value = task_tool.clone()
+    for k in ["input_schema", "properties", "subagent_type", "enum"] {
+        if !is_object_like(cur) {
+            return out
+        }
+        cur = prop(cur, k) ?? .Null
+    }
+    if cur is .List { items } {
+        for i in 0..items.len() {
+            if items[i] is .Str(s) {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+/// `buildAgentDefinitionsFromTool(taskTool, mcpToolNames, modelTier)`.
+pub fn build_agent_definitions_from_tool(task_tool: std.json.Value, mcp_tool_names: Vec<str>, tier: str) -> AgentDefs {
+    let description = if is_object_like(task_tool) { str_prop(task_tool, "description") ?? "" } else { "" }
+    let from_desc = build_agent_definitions(description, mcp_tool_names, tier)
+    if from_desc.len() > 0 {
+        return from_desc
+    }
+    let names = parse_agent_names_from_schema(task_tool)
+    let agents = AgentDefs.new()
+    if names.is_empty() {
+        return agents
+    }
+    for n in names {
+        if agents.has(n) {
+            continue
+        }
+        let desc = "User-defined agent: $n"
+        agents.set(n, make_def(n, desc, mcp_tool_names, tier))
+    }
+    ensure_default_agents(mut agents, mcp_tool_names, tier)
+    add_case_variants(mut agents)
+    agents
+}
+
+// ---- agentMatch.ts ----
+
+/// `KNOWN_ALIASES` (agentMatch.ts).
+pub const KNOWN_ALIASES: [(str, str); 31] = [
+    ("general-purpose", "general"), ("default", "general"),
+    ("code-reviewer", "oracle"), ("reviewer", "oracle"), ("code-review", "oracle"),
+    ("review", "oracle"), ("consultation", "oracle"), ("analyzer", "oracle"), ("debugger", "oracle"),
+    ("search", "explore"), ("grep", "explore"), ("find", "explore"), ("codebase-search", "explore"),
+    ("research", "librarian"), ("docs", "librarian"), ("documentation", "librarian"),
+    ("lookup", "librarian"), ("reference", "librarian"),
+    ("consult", "oracle"), ("architect", "oracle"),
+    ("image-analyzer", "multimodal-looker"), ("image", "multimodal-looker"),
+    ("pdf", "multimodal-looker"), ("visual", "multimodal-looker"),
+    ("planner", "plan"), ("planning", "plan"),
+    ("builder", "build"), ("coder", "build"), ("developer", "build"), ("writer", "build"), ("executor", "build"),
+]
+
+/// `STRIP_SUFFIXES` (agentMatch.ts).
+pub const STRIP_SUFFIXES: [str; 6] = ["-agent", "-tool", "-worker", "-task", " agent", " tool"]
+
+priv fn known_alias(lowered: str) -> Option<str> {
+    for a in KNOWN_ALIASES {
+        if a.0 == lowered {
+            return .Some(a.1.clone())
+        }
+    }
+    .None
+}
+
+/// `resolveAgentAlias(input, validAgents)` (agentMatch.ts).
+pub fn resolve_agent_alias(input: str, valid_agents: Vec<str>) -> str {
+    let lowered = js_lower(input)
+    for a in valid_agents {
+        if js_lower(a) == lowered {
+            return a.clone()
+        }
+    }
+    if known_alias(lowered) is .Some(t) && valid_agents.contains(t) {
+        return t
+    }
+    lowered
+}
+
+/// `fuzzyMatchAgentName(input, validAgents)` (agentMatch.ts).
+pub fn fuzzy_match_agent_name(input: str, valid_agents: Vec<str>) -> str {
+    if input.is_empty() {
+        return input.clone()
+    }
+    if valid_agents.is_empty() {
+        return js_lower(input)
+    }
+    let lowered = js_lower(input)
+    for a in valid_agents {
+        if js_lower(a) == lowered {
+            return a.clone()
+        }
+    }
+    if known_alias(lowered) is .Some(t) && valid_agents.contains(t) {
+        return t
+    }
+    for a in valid_agents {
+        if js_lower(a).starts_with(lowered) {
+            return a.clone()
+        }
+    }
+    for a in valid_agents {
+        if js_lower(a).contains(lowered) {
+            return a.clone()
+        }
+    }
+    for suffix in STRIP_SUFFIXES {
+        if lowered.ends_with(suffix) {
+            let stripped: str = lowered[0..lowered.len() - suffix.len()].clone()
+            for a in valid_agents {
+                if js_lower(a) == stripped {
+                    return a.clone()
+                }
+            }
+        }
+    }
+    for a in valid_agents {
+        if lowered.contains(js_lower(a)) {
+            return a.clone()
+        }
+    }
+    if valid_agents.contains(FALLBACK_AGENT_NAME) {
+        return FALLBACK_AGENT_NAME
+    }
+    lowered
+}
+
+/// `IMPORTANT: When using the task/Task tool, ...` (opencode adapter and
+/// transform): the agent-name hint for the system prompt.
+pub fn agent_name_hint(names: Vec<str>) -> str {
+    "IMPORTANT: When using the task/Task tool, the subagent_type parameter must be one of these exact values (case-sensitive, lowercase): ${std.text.join(names, ", ")}. Do NOT capitalize or modify these names."
+}

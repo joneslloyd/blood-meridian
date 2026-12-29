@@ -1,0 +1,111 @@
+namespace blood_meridian.session
+
+// Expected strings were produced by Node's own JSON.stringify (see
+// docs/session-reference/README.md for how to regenerate them).
+
+priv fn num_text(x: f64) -> str {
+    let s: str = ""
+    push_js_number(mut s, x)
+    s
+}
+
+test "push_js_number matches Number.prototype.toString" {
+    assert num_text(1.5) == "1.5"
+    assert num_text(100.0) == "100"
+    assert num_text(1e21) == "1e+21"
+    assert num_text(1.5e-7) == "1.5e-7"
+    assert num_text(0.1) == "0.1"
+    assert num_text(123456789012345680000.0) == "123456789012345680000"
+    assert num_text(1e-6) == "0.000001"
+    assert num_text(1e-7) == "1e-7"
+    assert num_text(-2.5e-10) == "-2.5e-10"
+    assert num_text(9007199254740992.0) == "9007199254740992"
+    assert num_text(0.000123) == "0.000123"
+    assert num_text(1234.5678) == "1234.5678"
+    assert num_text(5e-324) == "5e-324"
+    assert num_text(1.7976931348623157e308) == "1.7976931348623157e+308"
+    assert num_text(-0.0) == "0"
+    assert num_text(std.f64.INFINITY) == "null"
+    assert num_text(1700000000000.5) == "1700000000000.5"
+    assert num_text(1767225600000.0) == "1767225600000"
+}
+
+test "push_js_string escapes exactly what JSON.stringify escapes" {
+    let s: str = ""
+    push_js_string(mut s, "a\"b\\c\n\t\u{1}\u{1f}\u{7f} é 😀 \u{2028}")
+    assert s == "\"a\\\"b\\\\c\\n\\t\\u0001\\u001f\u{7f} é 😀 \u{2028}\""
+    let m: str = ""
+    push_js_string(mut m, "\u{0}meridian-session-store")
+    assert m == "\"\\u0000meridian-session-store\""
+}
+
+test "JSON.parse orders array-index keys first and keeps the first position of a duplicate" {
+    let v = parse_json("{\"b\":1,\"10\":2,\"a\":3,\"2\":4,\"01\":5,\"4294967295\":6,\"4294967294\":7,\"b\":8}")?
+    assert stringify(v) == "{\"2\":4,\"10\":2,\"4294967294\":7,\"b\":8,\"a\":3,\"01\":5,\"4294967295\":6}"
+}
+
+test "parse then stringify round-trips compact JSON" {
+    let text = "{\"\\u0000k\":{\"version\":1,\"slots\":{\"0a1b\":3}},\"x\":[1,-2.5,true,false,null,\"\\u0007\"],\"y\":{}}"
+    let v = parse_json(text)?
+    assert stringify(v) == text
+}
+
+test "parse accepts JSON.parse whitespace and normalises numbers" {
+    let v = parse_json(" \n{ \"a\" : [ 1.0 , 1e2 , -0 , 1E-7 ] }\r\n\t")?
+    assert stringify(v) == "{\"a\":[1,100,0,1e-7]}"
+}
+
+test "parse decodes escapes and surrogate pairs" {
+    let v = parse_json("\"\\ud83d\\ude00\\u00e9\\/\\b\"")?
+    assert (v.as_str() ?? "") == "😀é/\u{8}"
+}
+
+test "parse refuses what JSON.parse refuses" {
+    assert (try parse_json("{\"a\":1,}")).is_err()
+    assert (try parse_json("[01]")).is_err()
+    assert (try parse_json("\"a\nb\"")).is_err()
+    assert (try parse_json("{} x")).is_err()
+    assert (try parse_json("\u{feff}{}")).is_err()
+    assert (try parse_json("\"\\ud800\"")).is_err()
+    assert (try parse_json("")).is_err()
+}
+
+test "out-of-range literals round like JavaScript" {
+    let v = parse_json("[1e400,-1e400,1e-400]")?
+    assert stringify(v) == "[null,null,0]"
+}
+
+test "JsMap set keeps position on replace and moves a re-added key to the end" {
+    let o: JsMap<Json> = JsMap.new()
+    o.set("a", .Num(1.0))
+    o.set("b", .Num(2.0))
+    o.set("7", .Num(3.0))
+    o.set("a", .Num(4.0))
+    let s: str = ""
+    push_object(mut s, o)
+    assert s == "{\"7\":3,\"a\":4,\"b\":2}"
+    assert o.delete("a")
+    o.set("a", .Num(5.0))
+    let t: str = ""
+    push_object(mut t, o)
+    assert t == "{\"7\":3,\"b\":2,\"a\":5}"
+}
+
+test "utf16_cmp sorts like Array.prototype.sort" {
+    // Node: ["\uffff","\u{10000}","a","Z"].sort() is ["Z","a","\u{10000}","\uffff"].
+    assert utf16_less("Z", "a")
+    assert utf16_less("a", "\u{10000}")
+    assert utf16_less("\u{10000}", "\u{ffff}")
+    assert !utf16_less("\u{ffff}", "\u{10000}")
+    assert utf16_cmp("ab", "ab") is .Equal
+    assert utf16_less("ab", "abc")
+}
+
+test "is_array_index matches the ECMAScript definition" {
+    assert is_array_index("0")
+    assert is_array_index("4294967294")
+    assert !is_array_index("4294967295")
+    assert !is_array_index("01")
+    assert !is_array_index("")
+    assert !is_array_index("1a")
+}

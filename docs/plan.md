@@ -23,17 +23,18 @@ Each item is done when the harness shows no differences for it:
 
 | ID | Task | Depends on | Status |
 | --- | --- | --- | --- |
-| P1 | JSON session store (`~/.cache/meridian/sessions.json` and its locks, GC, and temp-file writes), same format. Takes its paths and settings as parameters, so it doesn't wait for C1. | None. | running |
+| P1 | JSON session store (`~/.cache/meridian/sessions.json` and its locks, GC, and temp-file writes), same format. Takes its paths and settings as parameters, so it doesn't wait for C1. | None. | done |
 | B1 | Add expression-index write support to bsqlite, in a local copy, so it can open Meridian's bookkeeping file for writing (see `docs/spike-findings.md`). | S2. | running |
+| P1c | Session machinery P1 deferred: the `session-gc.json` lock and transactions, the GC deletion child, turn locks, SDK process gates, deletion gates, and lineage verification (`verifyLineage`). | P1. | todo |
 | P1b | SQLite bookkeeping backend (`MERIDIAN_BOOKKEEPING=sqlite`) behind the same store interface. JSON stays the default. | P1, B1. | todo |
 | P7a | Telemetry store (`telemetry.db`) on bsqlite, as a storage module. | S2. | running |
 | P2 | SDK transport: translate the Python SDK's `subprocess_cli.py` and `query.py` to Blood. | S1. | done |
 | P3 | HTTP server skeleton: port 3456 binding, routing, health, admission and throttling, cancellation, error responses (`errors.ts`). Takes config as parameters until C1 lands. | S1. | running |
-| T1 | Client adapters and transforms (`adapters/`, `transforms/`, `adapter.ts`, `transform.ts`, `messages.ts`), as pure logic. | None. | running |
+| T1 | Client adapters and transforms (`adapters/`, `transforms/`, `adapter.ts`, `transform.ts`, `messages.ts`), as pure logic. | None. | done |
 | T2 | OpenAI translation (`openai.ts`, `openaiResponses.ts`), as pure logic. | None. | done |
 | T3 | Model catalogue and mapping (`models.ts`), as pure logic. | None. | done |
 | J1 | Merge the four copies of the JavaScript JSON helpers (`config_js`, `messages_js`, `openai_js`, `session_json`) into one module. | P1, T1. | todo |
-| P4 | `/v1/messages` (Anthropic), streaming and non-streaming. | P1, P2, P3, H1. | todo |
+| P4 | `/v1/messages` (Anthropic), streaming and non-streaming. | P1, P1c, P2, P3, T1, H1. | todo |
 | P5 | OpenAI-compatible endpoints (`/v1/chat/completions`, Responses). | P4. | todo |
 | P6a | Profiles, routing, and rate-limit state as pure logic and file formats; login, token refresh, and usage calls excluded. | C1. | running |
 | P6 | Profiles, auth, and routing: login, token refresh, usage polling, and wiring into requests. | P4, P6a. | todo |

@@ -1,0 +1,576 @@
+namespace blood_meridian.adapters
+
+// Claude Code-specific logic from upstream src/proxy/adapters/claudecode.ts
+// and claudecodeProgress.ts.
+
+/// `CLAUDE_CODE_AGENT_ID_HEADER`.
+pub const CLAUDE_CODE_AGENT_ID_HEADER: str = "x-claude-code-agent-id"
+
+/// `CLAUDE_CODE_REQUEST_CLASS_HEADER`.
+pub const CLAUDE_CODE_REQUEST_CLASS_HEADER: str = "x-claude-code-request-class"
+
+/// `[ \t]*([^\n<]+)` with backtracking: like `ws_then_run` but the skipped
+/// run is spaces and tabs only.
+priv fn blank_then_run(s: str, at: u64) -> Option<(u64, u64)> {
+    let end = at
+    while end < s.len() && (s.byte(end) == ' ' || s.byte(end) == '\t') {
+        end += 1
+    }
+    let p = end
+    loop {
+        if p < s.len() && s.byte(p) != '\n' && s.byte(p) != '<' {
+            let e = p
+            while e < s.len() && s.byte(e) != '\n' && s.byte(e) != '<' {
+                e += 1
+            }
+            return .Some((p, e))
+        }
+        if p == at {
+            return .None
+        }
+        p -= 1
+    }
+}
+
+priv const ENV_HEAD: str = "# Environment\nYou have been invoked in the following environment:"
+
+/// `ENVIRONMENT_BLOCK_CWD` (claudecode.ts):
+/// `/(?:^|\n)# Environment\nYou have been invoked in the following environment:[ \t]*\n[ \t]*- Primary working directory:[ \t]*([^\n<]+)/`.
+pub fn match_environment_block_cwd(text: str) -> Option<str> {
+    let from: u64 = 0
+    loop {
+        let i = find_from(text, ENV_HEAD, from)
+        if i >= text.len() {
+            return .None
+        }
+        from = i + 1
+        if i > 0 && text.byte(i - 1) != '\n' {
+            continue
+        }
+        let p = i + ENV_HEAD.len()
+        while p < text.len() && (text.byte(p) == ' ' || text.byte(p) == '\t') {
+            p += 1
+        }
+        if p >= text.len() || text.byte(p) != '\n' {
+            continue
+        }
+        p += 1
+        while p < text.len() && (text.byte(p) == ' ' || text.byte(p) == '\t') {
+            p += 1
+        }
+        let label = "- Primary working directory:"
+        if !text[p..].starts_with(label) {
+            continue
+        }
+        if blank_then_run(text, p + label.len()) is .Some(span) {
+            return .Some(text[span.0..span.1].clone())
+        }
+    }
+}
+
+/// `/Primary working directory:\s*([^\n<]+)/i` then `?.[1]?.trim()`.
+priv fn primary_working_directory_ci(text: str) -> Option<str> {
+    let from: u64 = 0
+    loop {
+        let q = find_ci_from(text, "primary working directory:", from)
+        if q >= text.len() {
+            return .None
+        }
+        if ws_then_line(text, q + 26, true) is .Some(span) {
+            return .Some(js_trim(text[span.0..span.1]))
+        }
+        from = q + 1
+    }
+}
+
+priv const SYSTEM_REMINDER_OPEN: str = "<system-reminder>"
+
+/// `extractClaudeCodeClientCwd(body)` (claudecode.ts).
+pub fn extract_claude_code_client_cwd(body: std.json.Value) -> Option<str> {
+    let sys = system_text_of(body)
+    if primary_working_directory_ci(sys) is .Some(c) && !c.is_empty() {
+        return .Some(c)
+    }
+    let .Some(messages) = array_prop(body, "messages") else { return .None }
+    let first_user_seen = false
+    for m in messages {
+        let texts: Vec<str> = []
+        if prop_is(m, "role", "system") {
+            texts = text_blocks_of(prop(m, "content"))
+        } else if prop_is(m, "role", "user") && !first_user_seen {
+            first_user_seen = true
+            if array_prop(m, "content") is .Some(blocks) {
+                for b in blocks {
+                    if !prop_is(b, "type", "text") {
+                        break
+                    }
+                    let .Some(t) = str_prop(b, "text") else { break }
+                    if !t.starts_with(SYSTEM_REMINDER_OPEN) {
+                        break
+                    }
+                    texts.push(t)
+                }
+            }
+        }
+        for t in texts {
+            if match_environment_block_cwd(t) is .Some(found) {
+                let f = js_trim(found)
+                if !f.is_empty() {
+                    return .Some(f)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// `textBlocksOf(content)` (claudecode.ts).
+priv fn text_blocks_of(content: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(c) = content else { return out }
+    if c is .Str(s) {
+        out.push(s.clone())
+        return out
+    }
+    for b in items_of(c) {
+        if prop_is(b, "type", "text") && str_prop(b, "text") is .Some(t) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// `ClaudeCodeSessionIdentity` (claudecode.ts).
+pub struct ClaudeCodeSessionIdentity {
+    pub session_id: str
+    pub parent_session_id: Option<str> = .None
+}
+
+/// `extractClaudeCodeSessionIdentity(body)` (claudecode.ts): strict.
+pub fn extract_claude_code_session_identity(body: std.json.Value) -> Option<ClaudeCodeSessionIdentity> {
+    if !is_object_like(body) {
+        return .None
+    }
+    let .Some(metadata) = prop(body, "metadata") else { return .None }
+    if !is_object_like(metadata) {
+        return .None
+    }
+    let .Some(raw) = prop(metadata, "user_id") else { return .None }
+    let user_meta: std.json.Value = raw.clone()
+    if raw is .Str(s) {
+        let .Some(parsed) = js_parse(s) else { return .None }
+        user_meta = parsed
+    }
+    if !is_object_like(user_meta) {
+        return .None
+    }
+    let .Some(sid) = str_prop(user_meta, "session_id") else { return .None }
+    if sid.is_empty() {
+        return .None
+    }
+    let parent: Option<str> = if str_prop(user_meta, "parent_session_id") is .Some(p) && !p.is_empty() && p != sid { .Some(p) } else { .None }
+    .Some(ClaudeCodeSessionIdentity { session_id: sid, parent_session_id: parent })
+}
+
+/// `extractClaudeCodeSessionId(body)`.
+pub fn extract_claude_code_session_id(body: std.json.Value) -> Option<str> {
+    let .Some(i) = extract_claude_code_session_identity(body) else { return .None }
+    .Some(i.session_id)
+}
+
+/// `extractClaudeCodeParentSessionId(body)`.
+pub fn extract_claude_code_parent_session_id(body: std.json.Value) -> Option<str> {
+    let .Some(i) = extract_claude_code_session_identity(body) else { return .None }
+    i.parent_session_id
+}
+
+priv fn is_id_byte(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+/// `CLAUDE_CODE_AGENT_ID`: `/^(?=.{1,128}$)[A-Za-z0-9_-]+(?:@[A-Za-z0-9_-]+)?$/`.
+pub fn is_claude_code_agent_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false
+    }
+    let at_seen = false
+    let run: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '@' {
+            if at_seen || run == 0 {
+                return false
+            }
+            at_seen = true
+            run = 0
+        } else if is_id_byte(c) {
+            run += 1
+        } else {
+            return false
+        }
+    }
+    run > 0
+}
+
+/// `claudeCodeSessionKey(agentId, body)` (claudecode.ts).
+pub fn claude_code_session_key(agent_id: Option<str>, body: std.json.Value) -> Option<str> {
+    let .Some(sid) = extract_claude_code_session_id(body) else { return .None }
+    let .Some(agent) = agent_id else { return .Some(sid) }
+    if !is_claude_code_agent_id(agent) {
+        return .Some(sid)
+    }
+    .Some("$sid:agent:$agent")
+}
+
+priv const SESSION_TITLE_SYSTEM_PREFIX: str = "You are naming a coding session so the user can pick it out of a long list of sessions."
+priv const SESSION_TITLE_SYSTEM_SUFFIX: str = "Return JSON with a single \"title\" field. Capitalize the first letter of the title."
+priv const SESSION_TITLE_DEFAULT_INSTRUCTION: str = "\n</session>\n\nWrite the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions."
+priv const SESSION_TITLE_LANG_HEAD: str = "\n</session>\n\nWrite the title in "
+priv const SESSION_TITLE_LANG_TAIL: str = ". Keep technical terms and code identifiers in their original form."
+
+priv fn is_session_title_system_text(text: str) -> bool {
+    let t = js_trim(text)
+    (t.starts_with(SESSION_TITLE_SYSTEM_PREFIX) || t.contains("\n$SESSION_TITLE_SYSTEM_PREFIX")) && t.ends_with(SESSION_TITLE_SYSTEM_SUFFIX)
+}
+
+priv fn has_session_title_system_prompt(system: Option<std.json.Value>) -> bool {
+    let .Some(s) = system else { return false }
+    if s is .Str(t) {
+        return is_session_title_system_text(t)
+    }
+    for b in items_of(s) {
+        if is_record(b) && prop_is(b, "type", "text") && str_prop(b, "text") is .Some(t) && is_session_title_system_text(t) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_line_break(s: str) -> bool {
+    s.contains("\n") || s.contains("\r")
+}
+
+/// `isSessionTitleUserPrompt(text)` (claudecode.ts).
+pub fn is_session_title_user_prompt(text: str) -> bool {
+    if !text.starts_with("<session>\n") {
+        return false
+    }
+    let rest: str = text[10..].clone()
+    if rest.ends_with(SESSION_TITLE_DEFAULT_INSTRUCTION) {
+        return rest.len() > SESSION_TITLE_DEFAULT_INSTRUCTION.len()
+    }
+    if !rest.ends_with(SESSION_TITLE_LANG_TAIL) {
+        return false
+    }
+    let body_end = rest.len() - SESSION_TITLE_LANG_TAIL.len()
+    // Leftmost head whose language span is non-empty and on one line.
+    let from: u64 = 0
+    loop {
+        let i = find_from(rest, SESSION_TITLE_LANG_HEAD, from)
+        if i >= rest.len() {
+            return false
+        }
+        let lang_start = i + SESSION_TITLE_LANG_HEAD.len()
+        if lang_start < body_end && !has_line_break(rest[lang_start..body_end]) {
+            return i > 0
+        }
+        from = i + 1
+    }
+}
+
+priv fn is_claude_code_session_title_request(body: std.json.Value) -> bool {
+    if !is_record(body) || !prop_true(body, "stream") {
+        return false
+    }
+    if (array_len_prop(body, "tools") ?? 0) > 0 {
+        return false
+    }
+    if !has_session_title_system_prompt(prop(body, "system")) {
+        return false
+    }
+    let .Some(messages) = array_prop(body, "messages") else { return false }
+    if messages.len() != 1 || !is_record(messages[0]) || !prop_is(messages[0], "role", "user") {
+        return false
+    }
+    let c = prop(messages[0], "content") ?? .Null
+    if c is .Str(t) {
+        return is_session_title_user_prompt(t)
+    }
+    let blocks = items_of(c)
+    if !(c is .List { .. }) || blocks.len() != 1 || !is_record(blocks[0]) || !prop_is(blocks[0], "type", "text") {
+        return false
+    }
+    if str_prop(blocks[0], "text") is .Some(t) { is_session_title_user_prompt(t) } else { false }
+}
+
+/// `isClaudeCodeAuxiliaryRequest(requestClass, body, agentId, fromCli)`.
+pub fn is_claude_code_auxiliary_request(request_class: Option<str>, body: std.json.Value, agent_id: Option<str>, from_cli: bool) -> bool {
+    if request_class is .Some(rc) {
+        return rc == "auxiliary"
+    }
+    if !is_object_like(body) {
+        return false
+    }
+    if extract_claude_code_session_id(body).is_none() {
+        return false
+    }
+    if agent_id is .Some(a) && is_claude_code_agent_id(a) && (is_claude_code_progress_summary(body) || is_claude_code_progress_notes(body)) {
+        return true
+    }
+    if agent_id.is_none() && is_claude_code_session_title_request(body) {
+        return true
+    }
+    if (array_len_prop(body, "tools") ?? 0) > 0 {
+        return false
+    }
+    if prop_true(body, "stream") {
+        return false
+    }
+    if from_cli {
+        return true
+    }
+    for s in array_prop(body, "stop_sequences") ?? [] {
+        if s == jstr("</block>") || s == jstr("</severity>") {
+            return true
+        }
+    }
+    false
+}
+
+/// `isClaudeCodeClient(c)`: a truthy `x-claude-code-session-id`.
+pub fn is_claude_code_client(h: Headers) -> bool {
+    !(h.get("x-claude-code-session-id") ?? "").is_empty()
+}
+
+priv const BATCHING_REMINDER_TEXT: str = "First privately list what you need next; then request every item that doesn't depend on another's result in this one response."
+
+priv fn is_batching_reminder(b: std.json.Value) -> bool {
+    is_object_like(b) && prop_is(b, "type", "text") && prop_is(b, "text", BATCHING_REMINDER_TEXT)
+}
+
+priv fn holds_only_the_reminder(m: std.json.Value) -> bool {
+    if !prop_is(m, "role", "system") {
+        return false
+    }
+    let c = prop(m, "content") ?? .Null
+    if c is .Str(s) {
+        return s == BATCHING_REMINDER_TEXT
+    }
+    let items = items_of(c)
+    c is .List { .. } && items.len() == 1 && is_batching_reminder(items[0])
+}
+
+/// `canonicalizeClaudeCodeMessagesForLineage(messages)` (claudecode.ts):
+/// the one owner-approved exception that may drop a trailing message.
+pub fn canonicalize_claude_code_messages(messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let end = messages.len()
+    if end > 0 && holds_only_the_reminder(messages[end - 1]) {
+        end -= 1
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..end {
+        let m = messages[i]
+        if !prop_is(m, "role", "system") {
+            out.push(m.clone())
+            continue
+        }
+        let .Some(content) = array_prop(m, "content") else {
+            out.push(m.clone())
+            continue
+        }
+        let n = content.len()
+        if n > 1 && is_batching_reminder(content[n - 1]) {
+            let kept = content.clone()
+            kept.truncate(n - 1)
+            out.push(with_prop(m, "content", jlist(move kept)))
+        } else {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+// ---- claudecodeProgress.ts ----
+
+priv const PROGRESS_PREFIX: str = "Describe your most recent action in 3-5 words using present tense (-ing). Name the file or function, not the branch. Do not use tools.\n\n"
+priv const PROGRESS_EXAMPLES: str = "Good: \"Reading runAgent.ts\"\nGood: \"Fixing null check in validate.ts\"\nGood: \"Running auth module tests\"\nGood: \"Adding retry logic to fetchUser\"\n\nBad (past tense): \"Analyzed the branch diff\"\nBad (too vague): \"Investigating the issue\"\nBad (too long): \"Reviewing full branch diff and AgentTool.tsx integration\"\nBad (branch name): \"Analyzed adam/background-summary branch diff\""
+priv const ADVISOR_OPT_OUT: str = "Never consult the advisor tool."
+priv const NOTES_SYSTEM_PREFIX: str = "You write a 3-5 word progress label for a background agent, from short notes about what it is doing."
+priv const NOTES_PROMPT_PREFIX: str = "Describe the agent's most recent action in 3-5 words using present tense (-ing). Name the file or function, not the branch.\n\n"
+
+priv fn is_trailing_system_turn(m: std.json.Value) -> bool {
+    if !is_record(m) || !prop_is(m, "role", "system") {
+        return false
+    }
+    let c = prop(m, "content") ?? .Null
+    if c is .Str(s) {
+        return !js_trim(s).is_empty()
+    }
+    let items = items_of(c)
+    if !(c is .List { .. }) || items.is_empty() {
+        return false
+    }
+    for b in items {
+        if !is_record(b) {
+            return false
+        }
+        let removal = prop_is(b, "type", "tool_removal")
+        let text = prop_is(b, "type", "text") && !js_trim(str_prop(b, "text") ?? "").is_empty()
+        if !removal && !text {
+            return false
+        }
+    }
+    true
+}
+
+/// `/^Previous: "[^\r\n]*" — <tail>\n\n$/` for a fixed tail.
+priv fn is_previous_line(s: str, tail: str) -> bool {
+    let head = "Previous: \""
+    let end = "\" — $tail\n\n"
+    if !s.starts_with(head) || !s.ends_with(end) || s.len() < head.len() + end.len() {
+        return false
+    }
+    !has_line_break(s[head.len()..s.len() - end.len()])
+}
+
+priv fn is_progress_prompt(text: str) -> bool {
+    if !text.starts_with(PROGRESS_PREFIX) || !text.ends_with(PROGRESS_EXAMPLES) {
+        return false
+    }
+    // `slice(a, b)` with `a > b` is "": an overlap counts as no previous.
+    if text.len() < PROGRESS_PREFIX.len() + PROGRESS_EXAMPLES.len() {
+        return true
+    }
+    let previous: str = text[PROGRESS_PREFIX.len()..text.len() - PROGRESS_EXAMPLES.len()].clone()
+    previous.is_empty() || is_previous_line(previous, "say something NEW.")
+}
+
+/// `isClaudeCodeProgressSummary(body)` (claudecodeProgress.ts).
+pub fn is_claude_code_progress_summary(body: std.json.Value) -> bool {
+    if !is_record(body) || !prop_true(body, "stream") || (array_len_prop(body, "tools") ?? 0) == 0 {
+        return false
+    }
+    let .Some(messages) = array_prop(body, "messages") else { return false }
+    let n = messages.len()
+    if n == 0 {
+        return false
+    }
+    let last: std.json.Value = if is_trailing_system_turn(messages[n - 1]) {
+        if n >= 2 { messages[n - 2].clone() } else { .Null }
+    } else {
+        messages[n - 1].clone()
+    }
+    if !is_record(last) || !prop_is(last, "role", "user") {
+        return false
+    }
+    let c = prop(last, "content") ?? .Null
+    if c is .Str(s) {
+        return is_progress_prompt(s)
+    }
+    if !(c is .List { .. }) {
+        return false
+    }
+    let blocks = items_of(c)
+    if blocks.is_empty() {
+        return false
+    }
+    let opts_out = is_record(blocks[blocks.len() - 1]) && prop_is(blocks[blocks.len() - 1], "type", "text") && prop_is(blocks[blocks.len() - 1], "text", ADVISOR_OPT_OUT)
+    let drop: u64 = if opts_out { 2 } else { 1 }
+    if blocks.len() < drop {
+        return false
+    }
+    let ci = blocks.len() - drop
+    let caption = blocks[ci]
+    if !is_record(caption) || !prop_is(caption, "type", "text") {
+        return false
+    }
+    let .Some(ct) = str_prop(caption, "text") else { return false }
+    let text: str = if opts_out && ct.ends_with("\n") { ct[0..ct.len() - 1].clone() } else { ct }
+    if !is_progress_prompt(text) {
+        return false
+    }
+    let ids: Set<str> = []
+    for i in 0..ci {
+        let b = blocks[i]
+        if !is_record(b) || str_prop(b, "type").is_none() {
+            return false
+        }
+        if !prop_is(b, "type", "tool_result") {
+            continue
+        }
+        let .Some(id) = str_prop(b, "tool_use_id") else { return false }
+        if id.is_empty() || ids.contains(id) {
+            return false
+        }
+        ids.insert(id)
+    }
+    true
+}
+
+priv fn is_notes_prompt(text: str) -> bool {
+    if !text.starts_with("<task>\n") {
+        return false
+    }
+    // text.replace(/\n\nWrite the label in [^\r\n]+$/, ""): the leftmost
+    // occurrence whose remainder is one non-empty line.
+    let prompt: str = text.clone()
+    let marker = "\n\nWrite the label in "
+    let from: u64 = 0
+    loop {
+        let i = find_from(text, marker, from)
+        if i >= text.len() {
+            break
+        }
+        let rest: str = text[i + marker.len()..].clone()
+        if !rest.is_empty() && !has_line_break(rest) {
+            prompt = text[0..i].clone()
+            break
+        }
+        from = i + 1
+    }
+    if !prompt.ends_with(PROGRESS_EXAMPLES) {
+        return false
+    }
+    let .Some(start) = rfind(prompt, "\n\n$NOTES_PROMPT_PREFIX") else { return false }
+    let from_i = start + 2 + NOTES_PROMPT_PREFIX.len()
+    let to_i = prompt.len() - PROGRESS_EXAMPLES.len()
+    if from_i > to_i {
+        // `slice` with start past end yields "".
+        return true
+    }
+    let previous: str = prompt[from_i..to_i].clone()
+    previous.is_empty() || is_previous_line(previous, "keep it if the agent is still doing that; otherwise say what is new.")
+}
+
+/// `isClaudeCodeProgressNotes(body)` (claudecodeProgress.ts).
+pub fn is_claude_code_progress_notes(body: std.json.Value) -> bool {
+    if !is_record(body) || !prop_true(body, "stream") {
+        return false
+    }
+    if (array_len_prop(body, "tools") ?? 0) > 0 {
+        return false
+    }
+    let .Some(system) = array_prop(body, "system") else { return false }
+    let found = false
+    for b in system {
+        if is_record(b) && prop_is(b, "type", "text") && str_prop(b, "text") is .Some(t) && t.starts_with(NOTES_SYSTEM_PREFIX) {
+            found = true
+        }
+    }
+    if !found {
+        return false
+    }
+    let .Some(messages) = array_prop(body, "messages") else { return false }
+    if messages.len() != 1 || !is_record(messages[0]) || !prop_is(messages[0], "role", "user") {
+        return false
+    }
+    let c = prop(messages[0], "content") ?? .Null
+    if c is .Str(s) {
+        return is_notes_prompt(s)
+    }
+    let blocks = items_of(c)
+    if !(c is .List { .. }) || blocks.len() != 1 || !is_record(blocks[0]) || !prop_is(blocks[0], "type", "text") {
+        return false
+    }
+    if str_prop(blocks[0], "text") is .Some(t) { is_notes_prompt(t) } else { false }
+}

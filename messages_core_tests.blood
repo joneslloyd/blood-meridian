@@ -1,0 +1,293 @@
+namespace blood_meridian.adapters
+
+// Ported from upstream src/__tests__/messages.test.ts.
+
+// describe("normalizeContent")
+test "normalizeContent returns string content as-is" {
+    assert normalize_content(.Some(jstr("hello"))) == "hello"
+}
+
+test "normalizeContent extracts text from text content blocks" {
+    assert normalize_content(.Some(j(r#"[{"type":"text","text":"hello world"}]"#))) == "hello world"
+}
+
+test "normalizeContent handles tool_use blocks" {
+    let r = normalize_content(.Some(j(r#"[{"type":"tool_use","id":"tu_1","name":"Read","input":{"file":"a.ts"}}]"#)))
+    assert r == r#"tool_use:tu_1:Read:{"file":"a.ts"}"#
+}
+
+test "normalizeContent handles tool_result blocks with string content" {
+    let r = normalize_content(.Some(j(r#"[{"type":"tool_result","tool_use_id":"tu_1","content":"file contents"}]"#)))
+    assert r == "tool_result:tu_1:file contents"
+}
+
+test "normalizeContent handles tool_result blocks with object content" {
+    let r = normalize_content(.Some(j(r#"[{"type":"tool_result","tool_use_id":"tu_1","content":{"key":"val"}}]"#)))
+    assert r == r#"tool_result:tu_1:{"key":"val"}"#
+}
+
+test "normalizeContent handles mixed content blocks" {
+    assert normalize_content(.Some(j(r#"[{"type":"text","text":"hello"},{"type":"text","text":"world"}]"#))) == "hello\nworld"
+}
+
+test "normalizeContent JSON stringifies unknown block types" {
+    assert normalize_content(.Some(j(r#"[{"type":"image","data":"base64"}]"#))) == r#"{"type":"image","data":"base64"}"#
+}
+
+test "normalizeContent stable when cache_control is added to text, tool_result and unknown blocks" {
+    let a = normalize_content(.Some(j(r#"[{"type":"text","text":"hello"}]"#)))
+    let b = normalize_content(.Some(j(r#"[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]"#)))
+    assert a == b
+    let c = normalize_content(.Some(j(r#"[{"type":"tool_result","tool_use_id":"tu_1","content":[{"type":"text","text":"result"}]}]"#)))
+    let d = normalize_content(.Some(j(r#"[{"type":"tool_result","tool_use_id":"tu_1","content":[{"type":"text","text":"result","cache_control":{"type":"ephemeral"}}]}]"#)))
+    assert c == d
+    let e = normalize_content(.Some(j(r#"[{"type":"image","data":"base64"}]"#)))
+    let f = normalize_content(.Some(j(r#"[{"type":"image","data":"base64","cache_control":{"type":"ephemeral"}}]"#)))
+    assert e == f
+}
+
+test "normalizeContent converts non-string non-array to string" {
+    assert normalize_content(.Some(j("42"))) == "42"
+    assert normalize_content(.Some(.Null)) == "null"
+    assert normalize_content(.Some(j("true"))) == "true"
+}
+
+test "normalizeContent drops thinking blocks entirely (#710)" {
+    let a = normalize_content(.Some(j(r#"[{"type":"thinking","thinking":"x","signature":"s"},{"type":"text","text":"hi"}]"#)))
+    assert a == "hi"
+}
+
+// describe("getLastUserMessage")
+test "getLastUserMessage returns the last user message" {
+    let r = get_last_user_message(jv(r#"[{"role":"user","content":"first"},{"role":"assistant","content":"reply"},{"role":"user","content":"second"}]"#))
+    assert r.len() == 1
+    assert str_prop(r[0], "content") == .Some("second")
+}
+
+test "getLastUserMessage returns last message as fallback when no user messages" {
+    let r = get_last_user_message(jv(r#"[{"role":"assistant","content":"reply"}]"#))
+    assert r.len() == 1
+    assert str_prop(r[0], "content") == .Some("reply")
+}
+
+test "getLastUserMessage handles empty array" {
+    assert get_last_user_message([]).len() == 0
+}
+
+test "getLastUserMessage keeps consecutive user messages in the current turn together" {
+    let r = get_last_user_message(jv(r#"[{"role":"user","content":"AAA background notes"},{"role":"user","content":"BBB reply with PONG-42"},{"role":"user","content":"CCC current time 14:31"}]"#))
+    assert r.len() == 1
+    assert js(prop(r[0], "content") ?? .Null) == r#"[{"type":"text","text":"AAA background notes"},{"type":"text","text":"BBB reply with PONG-42"},{"type":"text","text":"CCC current time 14:31"}]"#
+}
+
+test "getLastUserMessage merges a tool_result and a separate reminder into one user turn" {
+    let r = get_last_user_message(jv(r#"[{"role":"user","content":"call echo"},{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"echo","input":{"text":"hello"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"hello"}]},{"role":"user","content":"<system-reminder>be concise</system-reminder>"}]"#))
+    assert js(prop(r[0], "content") ?? .Null) == r#"[{"type":"tool_result","tool_use_id":"tu_1","content":"hello"},{"type":"text","text":"<system-reminder>be concise</system-reminder>"}]"#
+}
+
+test "getLastUserMessage preserves the assistant-ending fallbacks" {
+    let r = get_last_user_message(jv(r#"[{"role":"user","content":"continue the explanation"},{"role":"assistant","content":"The next step is"}]"#))
+    assert jsv(r) == r#"[{"role":"user","content":"continue the explanation"}]"#
+    let r2 = get_last_user_message(jv(r#"[{"role":"user","content":"background"},{"role":"user","content":"current question"},{"role":"assistant","content":"The answer is"}]"#))
+    assert jsv(r2) == r#"[{"role":"user","content":"current question"}]"#
+}
+
+// describe("extractAdvisorModel") / describe("stripAdvisorTools")
+test "extractAdvisorModel finds the advisor tool model" {
+    assert extract_advisor_model(j(r#"[{"name":"Read","description":"Read a file"},{"type":"advisor_20260301","name":"advisor","model":"claude-opus-4-7"}]"#)) == .Some("claude-opus-4-7")
+    assert extract_advisor_model(j(r#"[{"name":"Read"},{"name":"Write"}]"#)).is_none()
+    assert extract_advisor_model(.Null).is_none()
+    assert extract_advisor_model(jstr("not-array")).is_none()
+    assert extract_advisor_model(j(r#"[{"type":"advisor_20260301","name":"advisor"}]"#)).is_none()
+    assert extract_advisor_model(j(r#"[{"type":"advisor_20260301","name":"advisor","model":""}]"#)).is_none()
+    assert extract_advisor_model(j(r#"[{"type":"advisor_20270101","name":"advisor","model":"claude-opus-5"}]"#)) == .Some("claude-opus-5")
+}
+
+test "stripAdvisorTools removes advisor tool definitions from array" {
+    let r = strip_advisor_tools(jv(r#"[{"name":"Read","description":"Read a file"},{"type":"advisor_20260301","name":"advisor","model":"claude-opus-4-7"},{"name":"Write","description":"Write a file"}]"#))
+    assert jsv(r) == r#"[{"name":"Read","description":"Read a file"},{"name":"Write","description":"Write a file"}]"#
+    assert strip_advisor_tools([]).len() == 0
+}
+
+// describe("stripNonStandardStreamFields (#525)")
+test "stripNonStandardStreamFields removes context_management at both levels" {
+    let out = strip_non_standard_stream_fields(j(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":12},"context_management":{"applied_edits":[]}}"#))
+    assert js(out) == r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":12}}"#
+    let out2 = strip_non_standard_stream_fields(j(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","context_management":{"foo":1}}}"#))
+    assert js(out2) == r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#
+}
+
+test "stripNonStandardStreamFields is a no-op without the field and on non-objects" {
+    let ev = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#
+    assert js(strip_non_standard_stream_fields(j(ev))) == ev
+    assert strip_non_standard_stream_fields(.Null) == .Null
+    assert strip_non_standard_stream_fields(jstr("x")) == jstr("x")
+}
+
+// describe("consolidateMultimodalOntoLastUser (#553)")
+priv fn user_msg(content: str) -> str {
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":$content},\"parent_tool_use_id\":null}"
+}
+
+priv fn img(id: str) -> str {
+    "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"$id\"}}"
+}
+
+priv fn content_of_entry(v: std.json.Value) -> str {
+    js(prop(prop(v, "message") ?? .Null, "content") ?? .Null)
+}
+
+test "consolidateMultimodalOntoLastUser moves an image onto the last user turn" {
+    let a = img("A")
+    let input = "[${user_msg("[{\"type\":\"text\",\"text\":\"here is the file\"},$a]")},${user_msg("[{\"type\":\"text\",\"text\":\"describe it\"}]")}]"
+    let out = consolidate_multimodal_onto_last_user(jv(input))
+    assert content_of_entry(out[0]) == r#"[{"type":"text","text":"here is the file"}]"#
+    assert content_of_entry(out[1]) == "[{\"type\":\"text\",\"text\":\"describe it\"},$a]"
+}
+
+test "consolidateMultimodalOntoLastUser targets the last array-content turn" {
+    let a = img("A")
+    let input = "[${user_msg("[$a]")},${user_msg("[{\"type\":\"text\",\"text\":\"look\"}]")},${user_msg("\"[Assistant: sure]\"")}]"
+    let out = consolidate_multimodal_onto_last_user(jv(input))
+    assert content_of_entry(out[1]) == "[{\"type\":\"text\",\"text\":\"look\"},$a]"
+    assert content_of_entry(out[2]) == "\"[Assistant: sure]\""
+    assert content_of_entry(out[0]) == "[]"
+}
+
+test "consolidateMultimodalOntoLastUser does not duplicate and keeps order" {
+    let a = img("A")
+    let b = img("B")
+    let out = consolidate_multimodal_onto_last_user(jv("[${user_msg("[$a]")},${user_msg("[{\"type\":\"text\",\"text\":\"again\"},$a]")}]"))
+    assert content_of_entry(out[1]) == "[{\"type\":\"text\",\"text\":\"again\"},$a]"
+    let out2 = consolidate_multimodal_onto_last_user(jv("[${user_msg("[$a]")},${user_msg("[$b]")},${user_msg("[{\"type\":\"text\",\"text\":\"compare\"}]")}]"))
+    assert content_of_entry(out2[2]) == "[{\"type\":\"text\",\"text\":\"compare\"},$a,$b]"
+}
+
+test "consolidateMultimodalOntoLastUser is a no-op with one array turn" {
+    let a = img("A")
+    let input = "[${user_msg("[{\"type\":\"text\",\"text\":\"hi\"},$a]")}]"
+    assert jsv(consolidate_multimodal_onto_last_user(jv(input))) == js(j(input))
+}
+
+// describe("buildToolUseIndex / tool-result attribution (#552)")
+priv fn info_json(i: Option<ToolCallInfo>) -> str {
+    let .Some(x) = i else { return "missing" }
+    "${x.name}|${x.target ?? "-"}|${x.content_summary ?? "-"}"
+}
+
+test "buildToolUseIndex indexes every assistant tool_use by id with name and target" {
+    let idx = build_tool_use_index(jv(r#"[{"role":"user","content":"create tmp/test2.txt"},{"role":"assistant","content":[{"type":"text","text":"Creating it now."},{"type":"tool_use","id":"toolu_w","name":"write","input":{"filePath":"tmp/test2.txt","content":"apple"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_w","content":"Wrote file successfully"}]},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_r","name":"read","input":{"path":"tmp/test1.txt"}}]}]"#))
+    assert info_json(idx.lookup("toolu_w")) == "write|tmp/test2.txt|apple"
+    assert info_json(idx.lookup("toolu_r")) == "read|tmp/test1.txt|-"
+}
+
+test "buildToolUseIndex extracts common target keys and truncates long ones" {
+    let long = rep("x", 200)
+    let idx = build_tool_use_index(jv("[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{\"command\":\"echo hi\"}},{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"grep\",\"input\":{\"pattern\":\"$long\"}},{\"type\":\"tool_use\",\"id\":\"t3\",\"name\":\"custom\",\"input\":{\"weird\":true}}]}]"))
+    assert info_json(idx.lookup("t1")) == "bash|echo hi|-"
+    assert info_json(idx.lookup("t2")) == "grep|${rep("x", 77)}...|-"
+    assert info_json(idx.lookup("t3")) == "custom|-|-"
+}
+
+test "describeToolCall renders a compact attribution label" {
+    assert describe_tool_call(ToolCallInfo { name: "write", target: .Some("tmp/test2.txt"), content_summary: .None }) == "[your write tmp/test2.txt]"
+    assert describe_tool_call(ToolCallInfo { name: "custom", target: .None, content_summary: .None }) == "[your custom]"
+    assert describe_tool_call(ToolCallInfo { name: "edit", target: .Some("a.yml"), content_summary: .Some("# Ignore major bumps") }) == "[your edit a.yml → \"# Ignore major bumps\"]"
+    assert describe_tool_call(ToolCallInfo { name: "write", target: .None, content_summary: .Some("hello") }) == "[your write → \"hello\"]"
+}
+
+test "buildToolUseIndex attributes code tools and keeps multi-line targets on one line" {
+    let idx = build_tool_use_index(jv(r#"[{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"ipython","input":{"code":"2+2"}}]},{"role":"assistant","content":[{"type":"tool_use","id":"b1","name":"bash","input":{"command":"echo one\necho two\necho three"}},{"type":"tool_use","id":"b2","name":"ipython","input":{"code":"import os\nprint(os.getcwd())"}}]}]"#))
+    assert info_json(idx.lookup("c1")) == "ipython|2+2|-"
+    assert info_json(idx.lookup("b1")) == "bash|echo one echo two echo three|-"
+    assert info_json(idx.lookup("b2")) == "ipython|import os print(os.getcwd())|-"
+}
+
+test "buildToolUseIndex truncates long targets to 80 after collapsing" {
+    let code = rep("x = 1\\n", 100)
+    let idx = build_tool_use_index(jv("[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"ipython\",\"input\":{\"code\":\"$code\"}}]}]"))
+    let .Some(i) = idx.lookup("t1") else { assert false; return }
+    let t = i.target ?? ""
+    assert js_len16(t) == 80
+    assert t.ends_with("...")
+}
+
+test "buildToolUseIndex summarises edits under every spelling" {
+    for k in ["new_string", "newString", "new_text", "newText"] {
+        let idx = build_tool_use_index(jv("[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"e\",\"name\":\"edit\",\"input\":{\"path\":\"a.ts\",\"$k\":\"const a = 2\"}}]}]"))
+        assert info_json(idx.lookup("e")) == "edit|a.ts|const a = 2"
+    }
+    let idx = build_tool_use_index(jv(r#"[{"role":"assistant","content":[{"type":"tool_use","id":"m","name":"multiedit","input":{"path":"a.ts","edits":[{"oldText":"x","newText":"first change"},{"oldText":"y","newText":"second"}]}}]}]"#))
+    assert info_json(idx.lookup("m")) == "multiedit|a.ts|2 edits; first: first change"
+}
+
+test "buildToolUseIndex ignores a whitespace-only target and empty inputs" {
+    let idx = build_tool_use_index(jv(r#"[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"runner","input":{"command":"   \n  ","code":"print(1)"}}]}]"#))
+    assert info_json(idx.lookup("t1")) == "runner|print(1)|-"
+    assert build_tool_use_index(jv(r#"[{"role":"user","content":"hi"}]"#)).len() == 0
+    assert build_tool_use_index([]).len() == 0
+}
+
+test "buildToolUseIndex content summaries for mutating tools" {
+    let idx = build_tool_use_index(jv(r##"[{"role":"assistant","content":[{"type":"tool_use","id":"e1","name":"edit","input":{"filePath":"a.yml","oldString":"old","newString":"# Ignore major bumps\n  - dependency-name: foo"}},{"type":"tool_use","id":"e2","name":"Edit","input":{"file_path":"a.ts","new_string":"const x = 1"}},{"type":"tool_use","id":"w1","name":"write","input":{"filePath":"b.txt","content":"hello\nworld"}},{"type":"tool_use","id":"m1","name":"multiedit","input":{"filePath":"c.ts","edits":[{"oldString":"a","newString":"first new text"},{"oldString":"b","newString":"second"},{"oldString":"c","newString":"third"}]}},{"type":"tool_use","id":"r1","name":"read","input":{"filePath":"a.ts"}},{"type":"tool_use","id":"x1","name":"edit","input":{"filePath":"a","newString":42}},{"type":"tool_use","id":"x2","name":"multiedit","input":{"filePath":"b","edits":"not-an-array"}},{"type":"tool_use","id":"x3","name":"write","input":null}]}]"##))
+    assert info_json(idx.lookup("e1")) == "edit|a.yml|# Ignore major bumps - dependency-name: foo"
+    assert info_json(idx.lookup("e2")) == "Edit|a.ts|const x = 1"
+    assert info_json(idx.lookup("w1")) == "write|b.txt|hello world"
+    assert info_json(idx.lookup("m1")) == "multiedit|c.ts|3 edits; first: first new text"
+    assert info_json(idx.lookup("r1")) == "read|a.ts|-"
+    assert info_json(idx.lookup("x1")) == "edit|a|-"
+    assert info_json(idx.lookup("x2")) == "multiedit|b|-"
+    assert info_json(idx.lookup("x3")) == "write|-|-"
+}
+
+test "buildToolUseIndex collapses whitespace and truncates long content" {
+    let long = "line one\\n\\n  line two\\t${rep("x", 300)}"
+    let idx = build_tool_use_index(jv("[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"e3\",\"name\":\"edit\",\"input\":{\"filePath\":\"d.ts\",\"newString\":\"$long\"}}]}]"))
+    let .Some(i) = idx.lookup("e3") else { assert false; return }
+    let s = i.content_summary ?? ""
+    assert s.starts_with("line one line two")
+    assert js_len16(s) == 123
+    assert s.ends_with("...")
+}
+
+// describe("frameReplayTurns (#619)")
+priv fn t(role: str, text: str) -> ReplayTurn {
+    ReplayTurn { role: role.clone(), text: text.clone() }
+}
+
+test "frameReplayTurns wraps replayed history and separates the final user message" {
+    let out = frame_replay_turns([t("user", "read the config file"), t("assistant", "[Assistant: I read it, it contains X]"), t("user", "now update the port")])
+    let want: str = REPLAY_CONTEXT_OPEN
+    want.push("read the config file\n\n[Assistant: I read it, it contains X]")
+    want.push(REPLAY_CONTEXT_CLOSE)
+    want.push("now update the port")
+    assert out == want
+}
+
+test "frameReplayTurns single turns, assistant endings, empties and consecutive users" {
+    assert frame_replay_turns([t("user", "hello")]) == "hello"
+    assert frame_replay_turns([t("user", "do a thing"), t("assistant", "[Assistant: done]")]) == "do a thing\n\n[Assistant: done]"
+    let out = frame_replay_turns([t("user", "first"), t("assistant", ""), t("user", "[your bash ls]:\nfile.txt"), t("user", "final question")])
+    assert out == "first\n\n[your bash ls]:\nfile.txt\n\nfinal question"
+    assert frame_replay_turns([t("user", "AAA"), t("user", "BBB"), t("user", "CCC")]) == "AAA\n\nBBB\n\nCCC"
+    let out2 = frame_replay_turns([t("user", "read the config file"), t("assistant", "[Assistant: I read it]"), t("user", "now update the port"), t("user", "and the host")])
+    assert out2.starts_with(REPLAY_CONTEXT_OPEN)
+    assert out2.ends_with("now update the port\n\nand the host")
+}
+
+// describe("extractSystemText")
+test "extractSystemText strings, joins and the billing header" {
+    let client = "You are a release-notes assistant. Answer in bullet points."
+    let billing = "x-anthropic-billing-header: cc_version=2.1.220.8b8; cc_entrypoint=sdk-cli;"
+    let pre = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+    assert extract_system_text(.Some(jstr(client))) == client
+    assert extract_system_text(.Some(j(r#"[{"type":"text","text":"a"},{"type":"text","text":"b"}]"#))) == "a\nb"
+    let arr = jlist([obj([("type", jstr("text")), ("text", jstr(billing))]), obj([("type", jstr("text")), ("text", jstr(pre))]), obj([("type", jstr("text")), ("text", jstr(client))])])
+    assert extract_system_text(.Some(arr)) == "$pre\n$client"
+    let prose = "Always send the x-anthropic-billing-header when relaying."
+    assert extract_system_text(.Some(jlist([obj([("type", jstr("text")), ("text", jstr(prose))])]))) == prose
+    assert extract_system_text(.Some(j(r#"[{"type":"image","source":{}},{"type":"text","text":""},{"type":"text","text":"keep"}]"#))) == "keep"
+    assert extract_system_text(.None) == ""
+    assert extract_system_text(.Some(.Null)) == ""
+    assert extract_system_text(.Some(j("42"))) == ""
+}

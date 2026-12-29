@@ -1,0 +1,189 @@
+namespace blood_meridian.session
+
+// The on-disk store against temporary directories: durable writes, the
+// identity cache, and the sessions.json.lock protocol, after
+// upstream/src/__tests__/store-lock-acquisition.test.ts,
+// lock-release-leak.test.ts and proxy-session-store-locking.test.ts.
+// These tests provide `std.os.Libc` (for `link(2)`), which needs
+// `ffi: Ffi {}` in package.blood.
+
+priv fn store_in(dir: str, wait_ms: u64) -> JsonStore needs { SessionEnv, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    JsonStore.open(StoreConfig { dir: dir.clone(), lock_wait_ms: wait_ms })
+}
+
+priv fn boot_of(s: JsonStore) -> str {
+    if s.host.local_boot is .Some(b) {
+        return b.boot_id.clone()
+    }
+    ""
+}
+
+priv fn timed_out_storing(mut s: JsonStore) -> bool needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let _ = s.store_shared_session(StoreSessionArgs { key: "k", claude_session_id: "sdk" }) catch {
+        StoreLockTimeout { .. } => return true
+        StoreError { .. } => return false
+        StoreInputError { .. } => return false
+        SlotExhausted { .. } => return false
+    }
+    false
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        out.push(e.name.clone())
+    }
+    out
+}
+
+test "proxy-session-store.test.ts: writes leave only sessions.json, mode 0600, and read back" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-store")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = store_in(dir, 1000)
+        assert s.host.current.is_some()
+        let g = s.store_shared_session(StoreSessionArgs { key: "session-123", claude_session_id: "claude-sess-abc" })?
+        assert g is .Some(x) && x.starts_with("p:")
+        let names = names_in(dir)
+        assert names.len() == 1 && names[0] == "sessions.json"
+        let st = std.sys.Fs.stat(std.path.join(dir, "sessions.json"))?
+        assert (st.mode & 0o777) == 0o600
+        // A second handle parses the file; the first keeps its cache.
+        let other = store_in(dir, 1000)
+        assert other.lookup_shared_session("session-123")? is .Found { .. }
+        let text = std.sys.Fs.read_text(std.path.join(dir, "sessions.json"))?
+        assert serialize_store(parse_store_document(text)?) == text
+    }
+}
+
+test "proxy-session-store.test.ts: should reflect an in-process write after a cached read" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-store")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = store_in(dir, 1000)
+        let b = store_in(dir, 1000)
+        assert a.lookup_shared_session("k")? is .Missing { .. }
+        let _ = b.store_shared_session(StoreSessionArgs { key: "k", claude_session_id: "sdk" })?
+        // A foreign write changes the file identity, so a's cache misses.
+        assert a.lookup_shared_session("k")? is .Found { .. }
+        assert b.evict_shared_session("k", .None)?
+        assert a.lookup_shared_session("k")? is .Missing { .. }
+    }
+}
+
+test "proxy-session-store.test.ts: keeps tolerant lookups but rejects strict reads and mutations on corruption (on disk)" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-store")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = std.path.join(dir, "sessions.json")
+        std.sys.write_text(path, "not json{{{")?
+        let s = store_in(dir, 1000)
+        assert (try s.lookup_shared_session("anything")).is_err()
+        let stored: Option<Option<str>> = try s.store_shared_session(StoreSessionArgs { key: "new-sess", claude_session_id: "claude-new" })
+        assert stored.is_none()
+        let cleared: Option<()> = try s.clear_shared_sessions()
+        assert cleared.is_none()
+        assert std.sys.Fs.read_text(path)? == "not json{{{"
+        // The failed mutations released their lock.
+        assert !(std.sys.Fs.exists("$path.lock")?)
+    }
+}
+
+priv fn foreign_lock(s: JsonStore, boot_id: str, registry: str, token: str) -> str {
+    let inc = s.host.current ?? ProcessIncarnation { pid: 1, host_id: "", boot_id: "", start_id: "", start_id_kind: "" }
+    let other = ProcessIncarnation { pid: inc.pid, host_id: inc.host_id.clone(), boot_id: boot_id.clone(), start_id: inc.start_id.clone(), start_id_kind: inc.start_id_kind.clone() }
+    store_lock_contents(inc.pid, "elsewhere", token, registry, other)
+}
+
+test "store-lock-acquisition.test.ts: times out behind a live owner without touching its lock" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-lock")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = store_in(dir, 60)
+        let path = s.store_path()?
+        let boot = boot_of(s)
+        // This process, another registry: alive (or unprovable), so held.
+        let held = foreign_lock(s, boot, "other-registry", "live-token")
+        std.sys.write_text("$path.lock", held)?
+        let timed_out = timed_out_storing(mut s)
+        assert timed_out
+        assert std.sys.Fs.read_text("$path.lock")? == held
+        let names = names_in(dir)
+        assert names.len() == 1
+    }
+}
+
+test "store-lock-acquisition.test.ts: recovers a stale lock whose owner died in an earlier boot" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-lock")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = store_in(dir, 2000)
+        let path = s.store_path()?
+        let dead = foreign_lock(s, "00000000-0000-4000-8000-000000000000", "other-registry", "dead-token")
+        std.sys.write_text("$path.lock", dead)?
+        // Fresh: not yet stale, so the recovery waits.
+        assert (try s.retire_stale_lock("$path.lock", STALE_LOCK_THRESHOLD_MS))? == false
+        // Stale (threshold 0 ms) and provably dead: retired through a claim.
+        assert s.retire_stale_lock("$path.lock", 0.0)?
+        assert !(std.sys.Fs.exists("$path.lock")?)
+        assert names_in(dir).is_empty()
+        let g = s.store_shared_session(StoreSessionArgs { key: "k", claude_session_id: "sdk" })?
+        assert g.is_some()
+    }
+}
+
+test "lock-release-leak.test.ts: reclaims at once a lock this registry left behind" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-lock")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let s = store_in(dir, 50)
+        let path = s.store_path()?
+        let boot = boot_of(s)
+        let leaked = foreign_lock(s, boot, s.registry.id, "released-token")
+        // Our own incarnation and registry, token no longer held: abandoned.
+        let mine = s.host.current ?? ProcessIncarnation { pid: 1, host_id: "", boot_id: "", start_id: "", start_id_kind: "" }
+        let own = store_lock_contents(mine.pid, "elsewhere", "released-token", s.registry.id, mine)
+        std.sys.write_text("$path.lock", own)?
+        let g = s.store_shared_session(StoreSessionArgs { key: "k", claude_session_id: "sdk" })?
+        assert g.is_some()
+        assert !(std.sys.Fs.exists("$path.lock")?)
+        let _ = leaked
+    }
+}
+
+test "recovery-claim.test.ts: claim and tombstone paths match Meridian's" {
+    let r = parse_json(REF_REFERENCE)?
+    let claim = recovery_claim_path("/s/sessions.json.lock", "{\"pid\":1}")
+    assert claim == (r.str_field("claimPath") ?? "")
+    assert recovery_claim_tombstone_path(claim, "tok") == (r.str_field("tombstonePath") ?? "")
+}
+
+priv fn through_backend() -> bool needs { SessionStoreBackend } {
+    let g = SessionStoreBackend.store_shared_session(StoreSessionArgs { key: "svc", claude_session_id: "sdk-svc" }) catch {
+        _ => return false
+    }
+    let found = SessionStoreBackend.lookup_shared_session("svc") catch {
+        _ => return false
+    }
+    let listed = SessionStoreBackend.list_stored_sessions() ?? []
+    g.is_some() && found is .Found { .. } && listed.len() == 1
+}
+
+test "storeBackend.ts: the JSON layer serves the SessionStoreBackend interface" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-backend")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let config = StoreConfig { dir: dir.clone() }
+        provide { SessionStoreBackend.Json(config) } {
+            assert through_backend()
+        }
+        assert std.sys.Fs.exists(std.path.join(dir, "sessions.json"))?
+    }
+}

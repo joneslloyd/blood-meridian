@@ -1,0 +1,124 @@
+namespace blood_meridian.session
+
+// The store interface: Meridian's `SessionStoreBackend`
+// (bookkeeping/storeBackend.ts) as a Blood service. JSON bookkeeping is the
+// default layer; the SQLite backend (`MERIDIAN_BOOKKEEPING=sqlite`, task
+// P1b) is a second layer of the same service. Callers write
+// `needs { SessionStoreBackend }` and the server provides one layer.
+
+/// The session store, whichever bookkeeping backs it.
+pub service SessionStoreBackend {
+    /// `readSessionStoreSnapshot()`.
+    fn snapshot() -> StoreDocument fails { StoreError };
+    /// `readSessionStoreGenerationSnapshot(adapter, profiles)`.
+    fn generation_snapshot(adapter_session_id: str, profile_ids: Vec<str>) -> JsMap<str> fails { StoreError };
+    /// `readSessionTranscriptPins()`.
+    fn transcript_pins() -> Vec<TranscriptLocator> fails { StoreError };
+    /// `lookupSharedSessionResult(key)`.
+    fn lookup_shared_session(key: str) -> SessionLookup fails { StoreError };
+    /// `lookupSharedSessionByClaudeIdResult(id)`.
+    fn lookup_shared_session_by_claude_id(claude_session_id: str) -> SessionLookup fails { StoreError };
+    /// `lookupPriorityAssignmentResult(route)`.
+    fn lookup_priority_assignment(route: str) -> PriorityLookup fails { StoreError };
+    /// `storeSharedSession(...)`.
+    fn store_shared_session(a: StoreSessionArgs) -> Option<str> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted };
+    /// `claimPriorityAttempt(options)`.
+    fn claim_priority_attempt(route: str, expected_assignment_generation: str, turn: Option<PriorityAttemptTurn>) -> Option<str> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted };
+    /// `releasePriorityAttempt` (`block` false) / `blockPriorityAttempt`.
+    fn settle_priority_attempt(route: str, owner_token: str, block: bool) -> bool fails { StoreError, StoreLockTimeout, SlotExhausted };
+    /// `storeSharedSessionAndPriorityAssignment(options)`.
+    fn store_shared_session_and_priority_assignment(a: PriorityStoreArgs) -> Option<PriorityStoreResult> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted };
+    /// `finalizeSharedSessionAndPriorityAssignment(options)`.
+    fn finalize_shared_session_and_priority_assignment(a: PriorityFinalizeArgs) -> bool fails { StoreError, StoreLockTimeout, SlotExhausted };
+    /// `rollbackSharedSessionAndPriorityAssignment` / `recoverPriorityPublicationRollback`.
+    fn rollback_shared_session_and_priority_assignment(a: PriorityRollbackArgs, recovery: bool, block_pending_attempt: bool) -> Option<PriorityRollbackResult> fails { StoreError, StoreLockTimeout, SlotExhausted };
+    /// `attachSharedTranscriptLocator(...)`.
+    fn attach_shared_transcript_locator(key: str, expected_claude_session_id: str, l: TranscriptLocator, expected_generation: Option<str>) -> Option<str> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted };
+    /// `evictSharedSession(key, generation)`.
+    fn evict_shared_session(key: str, expected_generation: Option<str>) -> bool fails { StoreError, StoreLockTimeout, SlotExhausted };
+    /// `lookupSessionRecovery(key)`.
+    fn lookup_session_recovery(key: str) -> Option<SessionRecoveryInfo> fails { StoreError };
+    /// `listStoredSessions()`.
+    fn list_stored_sessions() -> Vec<SessionRecoveryInfo> fails { StoreError };
+    /// `clearSharedSessions()`.
+    fn clear_shared_sessions() fails { StoreError, StoreLockTimeout, SlotExhausted };
+    /// `listSupersededProfileConversations(options)`; `active` lists the
+    /// conversations `isConversationActive` reports.
+    fn list_superseded_profile_conversations(options: ProfileCopyPruneOptions, active: Vec<str>) -> Vec<str> fails { StoreError };
+    /// `pruneSupersededProfileCopies(options)`.
+    fn prune_superseded_profile_copies(options: ProfileCopyPruneOptions, active: Vec<str>) -> u64 fails { StoreError, StoreLockTimeout, SlotExhausted };
+}
+
+priv fn open_json_backend(config: StoreConfig) -> std.sync.Shared<std.sync.Mutex<JsonStore>> needs { SessionEnv, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    std.sync.Shared.new_mutex<JsonStore>(JsonStore.open(config.clone()))
+}
+
+/// The default JSON bookkeeping over `<dir>/sessions.json`.
+pub layer SessionStoreBackend.Json(move config: StoreConfig): SessionStoreBackend needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let state: std.sync.Shared<std.sync.Mutex<JsonStore>> = open_json_backend(config)
+    fn snapshot() -> StoreDocument fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { s => s.snapshot()? }
+    }
+    fn generation_snapshot(adapter_session_id: str, profile_ids: Vec<str>) -> JsMap<str> fails { StoreError } {
+        let doc = std.sync.Shared.with_mutex(state) { s => s.snapshot()? }
+        generation_snapshot(doc, adapter_session_id, profile_ids)
+    }
+    fn transcript_pins() -> Vec<TranscriptLocator> fails { StoreError } {
+        let doc = std.sync.Shared.with_mutex(state) { s => s.snapshot()? }
+        transcript_pins(doc)
+    }
+    fn lookup_shared_session(key: str) -> SessionLookup fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { s => s.lookup_shared_session(key)? }
+    }
+    fn lookup_shared_session_by_claude_id(claude_session_id: str) -> SessionLookup fails { StoreError } {
+        let doc = std.sync.Shared.with_mutex(state) { s => s.snapshot()? }
+        lookup_shared_session_by_claude_id(doc, claude_session_id)
+    }
+    fn lookup_priority_assignment(route: str) -> PriorityLookup fails { StoreError } {
+        let doc = std.sync.Shared.with_mutex(state) { s => s.snapshot()? }
+        lookup_priority_assignment(doc, route)
+    }
+    fn store_shared_session(a: StoreSessionArgs) -> Option<str> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
+        let owned = a.clone()
+        std.sync.Shared.with_mutex(state) { s => s.store_shared_session(owned.clone())? }
+    }
+    fn claim_priority_attempt(route: str, expected_assignment_generation: str, turn: Option<PriorityAttemptTurn>) -> Option<str> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { s => s.claim_priority_attempt(route, expected_assignment_generation, turn.clone())? }
+    }
+    fn settle_priority_attempt(route: str, owner_token: str, block: bool) -> bool fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { s => s.settle_priority_attempt(route, owner_token, block)? }
+    }
+    fn store_shared_session_and_priority_assignment(a: PriorityStoreArgs) -> Option<PriorityStoreResult> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { s => s.store_shared_session_and_priority_assignment(a)? }
+    }
+    fn finalize_shared_session_and_priority_assignment(a: PriorityFinalizeArgs) -> bool fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { s => s.finalize_shared_session_and_priority_assignment(a)? }
+    }
+    fn rollback_shared_session_and_priority_assignment(a: PriorityRollbackArgs, recovery: bool, block_pending_attempt: bool) -> Option<PriorityRollbackResult> fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { s => s.rollback_shared_session_and_priority_assignment(a, recovery, block_pending_attempt)? }
+    }
+    fn attach_shared_transcript_locator(key: str, expected_claude_session_id: str, l: TranscriptLocator, expected_generation: Option<str>) -> Option<str> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { s => s.attach_shared_transcript_locator(key, expected_claude_session_id, l, expected_generation.clone())? }
+    }
+    fn evict_shared_session(key: str, expected_generation: Option<str>) -> bool fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { s => s.evict_shared_session(key, expected_generation.clone())? }
+    }
+    fn lookup_session_recovery(key: str) -> Option<SessionRecoveryInfo> fails { StoreError } {
+        let doc = std.sync.Shared.with_mutex(state) { s => s.snapshot()? }
+        lookup_session_recovery(doc, key)
+    }
+    fn list_stored_sessions() -> Vec<SessionRecoveryInfo> fails { StoreError } {
+        let doc = std.sync.Shared.with_mutex(state) { s => s.snapshot()? }
+        list_stored_sessions(doc)
+    }
+    fn clear_shared_sessions() fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { s => s.clear_shared_sessions()? }
+    }
+    fn list_superseded_profile_conversations(options: ProfileCopyPruneOptions, active: Vec<str>) -> Vec<str> fails { StoreError } {
+        let doc = std.sync.Shared.with_mutex(state) { s => s.snapshot()? }
+        list_superseded_profile_conversations(doc, options, SessionEnv.now_ms()) { c => active.contains(c) }
+    }
+    fn prune_superseded_profile_copies(options: ProfileCopyPruneOptions, active: Vec<str>) -> u64 fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { s => s.prune_superseded_profile_copies(options) { c => active.contains(c) }? }
+    }
+}

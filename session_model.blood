@@ -1,0 +1,789 @@
+namespace blood_meridian.session
+
+// The `sessions.json` document: Meridian's
+// `src/proxy/session/bookkeeping/legacyCodec.ts` and the generation helpers in
+// `src/proxy/sessionStore.ts`.
+//
+// Session entries stay as parsed JSON (`Json`), because Meridian keeps the
+// parsed objects and re-serialises them as they are: unknown fields and field
+// order survive a write. The metadata block is rebuilt by Meridian's validator
+// in a fixed field order, so it is typed here.
+
+/// The metadata key, first in every store document.
+pub const STORE_META_KEY: str = "\u{0}meridian-session-store"
+pub const STORE_META_VERSION: u64 = 1
+pub const PRIORITY_STORE_META_VERSION: u64 = 3
+
+/// A store document failed validation or could not be parsed. `why` is
+/// Meridian's own error message.
+@derive(Show)
+pub struct StoreCorrupt {
+    pub why: str
+}
+
+/// A generation slot counter reached `Number.MAX_SAFE_INTEGER`.
+@derive(Show)
+pub struct SlotExhausted {
+    pub slot: str
+}
+
+// --- Digests and generations ---
+
+/// Lowercase hex SHA-256 of the UTF-8 bytes of `s`.
+pub fn sha256_hex(s: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(s))
+}
+
+/// `keyDigest(key)`.
+pub fn key_digest(key: str) -> str {
+    sha256_hex(key)
+}
+
+/// `keySlot(key)`: the first four hex digits of the key digest.
+pub fn key_slot(key: str) -> str {
+    let d = key_digest(key)
+    let head: view str = d[0..4]
+    head.to_owned()
+}
+
+/// JavaScript `string.length`: UTF-16 code units.
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b & 0xC0) != 0x80 {
+            n += if b >= 0xF0 { 2 } else { 1 }
+        }
+    }
+    n
+}
+
+/// `UUID_PATTERN` (bookkeeping/uuid.ts): lowercase v4 with an RFC variant.
+pub fn is_uuid_v4(s: str) -> bool {
+    if s.len() != 36 {
+        return false
+    }
+    for i in 0..36 {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' {
+                return false
+            }
+            continue
+        }
+        if !std.enc.is_lower_hex_byte(c) {
+            return false
+        }
+    }
+    let v = s.byte(14)
+    let r = s.byte(19)
+    v == '4' && (r == '8' || r == '9' || r == 'a' || r == 'b')
+}
+
+/// `/^[A-Za-z0-9_-]{43}$/`, the shape of a human-turn digest.
+pub fn is_turn_digest(s: str) -> bool {
+    if s.len() != 43 {
+        return false
+    }
+    for i in 0..43 {
+        let c = s.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// `/^[a-f0-9]{64}$/`.
+pub fn is_sha256_hex(s: str) -> bool {
+    s.len() == 64 && std.enc.is_lower_hex(s)
+}
+
+/// POSIX `path.isAbsolute`.
+pub fn is_absolute_path(p: str) -> bool {
+    p.starts_with("/")
+}
+
+/// `getStoredSessionGeneration(session, key)`.
+pub fn stored_session_generation(entry: JsMap<Json>, key: str) -> str {
+    let id = if obj_str(entry, "generationId") is .Some(g) {
+        g
+    } else {
+        let text: str = ""
+        push_object(mut text, entry)
+        let legacy: str = "legacy-"
+        legacy.push(sha256_hex(text))
+        legacy
+    }
+    "p:${key_digest(key)}:$id"
+}
+
+/// `absenceGeneration(key, meta)`.
+pub fn absence_generation(key: str, meta: StoreMeta) -> str {
+    let slot = key_slot(key)
+    let counter: u64 = if meta.slots.get_view(slot) is .Some(c) { c } else { 0 }
+    "a:${key_digest(key)}:$counter"
+}
+
+/// `keyGeneration(key, session, meta)`.
+pub fn key_generation(key: str, entry: Option<view JsMap<Json>>, meta: StoreMeta) -> str {
+    if entry is .Some(e) {
+        return stored_session_generation(e, key)
+    }
+    absence_generation(key, meta)
+}
+
+/// `priorityGenerationKey(routeKey)`.
+pub fn priority_generation_key(route: str) -> str {
+    "priority:$route"
+}
+
+/// `getPriorityAssignmentGeneration(assignment, routeKey)`.
+pub fn priority_assignment_generation_of(a: PriorityAssignment, route: str) -> str {
+    "r:${key_digest(priority_generation_key(route))}:${a.generation_id}"
+}
+
+/// `priorityAssignmentGeneration(routeKey, assignment, meta)`.
+pub fn priority_assignment_generation(route: str, a: Option<view PriorityAssignment>, meta: StoreMeta) -> str {
+    if a is .Some(x) {
+        return priority_assignment_generation_of(x, route)
+    }
+    absence_generation(priority_generation_key(route), meta)
+}
+
+/// `advanceKeySlot(key, meta)`.
+pub fn advance_key_slot(key: str, mut meta: StoreMeta) fails { SlotExhausted } {
+    let slot = key_slot(key)
+    let current: u64 = if meta.slots.get_view(slot) is .Some(c) { c } else { 0 }
+    if current >= 9007199254740991 {
+        fail SlotExhausted { slot }
+    }
+    meta.slots.set(slot, current + 1)
+}
+
+// --- Metadata ---
+
+/// `DurablePriorityAssignment`.
+@derive(Eq, Show)
+pub struct PriorityAssignment {
+    pub profile_id: str
+    pub last_human_turn_digest: str
+    pub last_human_turn_issued_at: u64
+    pub mapping_key: str
+    pub mapping_generation: str
+    pub generation_id: str
+    pub updated_at: u64
+}
+
+/// `DurablePriorityAttempt`.
+@derive(Eq, Show)
+pub struct PriorityAttempt {
+    pub blocked: bool
+    pub blocked_turn_digest: Option<str>
+    pub blocked_turn_issued_at: Option<u64>
+    pub pending_turn_digest: Option<str>
+    pub pending_turn_issued_at: Option<u64>
+    pub owner_token: Option<str>
+    pub generation_id: str
+    pub updated_at: u64
+}
+
+/// `DurablePriorityRollbackMapping`.
+@derive(Eq, Show)
+pub struct RollbackMapping {
+    pub mapping_key: str
+    pub mapping_generation: str
+}
+
+/// `SessionStoreMeta`: version 1, or version 3 with priority routing.
+pub struct StoreMeta {
+    pub version: u64
+    pub slots: JsMap<u64>
+    pub priority_assignments: JsMap<PriorityAssignment>
+    pub priority_attempts: JsMap<PriorityAttempt>
+    pub priority_rollback_mappings: JsMap<RollbackMapping>
+}
+
+pub fn StoreMeta.v1() -> StoreMeta {
+    StoreMeta {
+        version: STORE_META_VERSION
+        slots: JsMap.new()
+        priority_assignments: JsMap.new()
+        priority_attempts: JsMap.new()
+        priority_rollback_mappings: JsMap.new()
+    }
+}
+
+pub fn StoreMeta.is_priority(m: StoreMeta) -> bool {
+    m.version == PRIORITY_STORE_META_VERSION
+}
+
+/// Upgrades version 1 metadata to version 3, keeping its slots, as Meridian
+/// does when a priority transaction wins.
+pub fn StoreMeta.upgrade_to_priority(mut m: StoreMeta) {
+    if m.version == STORE_META_VERSION {
+        m.version = PRIORITY_STORE_META_VERSION
+        m.priority_assignments = JsMap.new()
+        m.priority_attempts = JsMap.new()
+        m.priority_rollback_mappings = JsMap.new()
+    }
+}
+
+/// `SessionStoreDocument`. Each session entry is a validated JSON object.
+pub struct StoreDocument {
+    pub meta: StoreMeta
+    pub sessions: JsMap<JsMap<Json>>
+}
+
+/// `emptyStoreDocument()`.
+pub fn StoreDocument.empty() -> StoreDocument {
+    StoreDocument { meta: StoreMeta.v1(), sessions: JsMap.new() }
+}
+
+// --- Serialisation ---
+
+priv fn push_opt_str(mut out: str, v: Option<str>) {
+    if v is .Some(s) {
+        push_js_string(mut out, s)
+    } else {
+        out.push("null")
+    }
+}
+
+priv fn push_opt_u64(mut out: str, v: Option<u64>) {
+    if v is .Some(n) {
+        std.text.push_u64(mut out, n)
+    } else {
+        out.push("null")
+    }
+}
+
+priv fn push_field_name(mut out: str, first: bool, name: str) {
+    if !first {
+        out.push(",")
+    }
+    push_js_string(mut out, name)
+    out.push(":")
+}
+
+pub fn push_priority_assignment(mut out: str, a: PriorityAssignment) {
+    out.push("{\"profileId\":")
+    push_js_string(mut out, a.profile_id)
+    out.push(",\"lastHumanTurnDigest\":")
+    push_js_string(mut out, a.last_human_turn_digest)
+    out.push(",\"lastHumanTurnIssuedAt\":")
+    std.text.push_u64(mut out, a.last_human_turn_issued_at)
+    out.push(",\"mappingKey\":")
+    push_js_string(mut out, a.mapping_key)
+    out.push(",\"mappingGeneration\":")
+    push_js_string(mut out, a.mapping_generation)
+    out.push(",\"generationId\":")
+    push_js_string(mut out, a.generation_id)
+    out.push(",\"updatedAt\":")
+    std.text.push_u64(mut out, a.updated_at)
+    out.push("}")
+}
+
+pub fn push_priority_attempt(mut out: str, a: PriorityAttempt) {
+    out.push("{\"blocked\":")
+    out.push(if a.blocked { "true" } else { "false" })
+    out.push(",\"blockedTurnDigest\":")
+    push_opt_str(mut out, a.blocked_turn_digest)
+    out.push(",\"blockedTurnIssuedAt\":")
+    push_opt_u64(mut out, a.blocked_turn_issued_at)
+    out.push(",\"pendingTurnDigest\":")
+    push_opt_str(mut out, a.pending_turn_digest)
+    out.push(",\"pendingTurnIssuedAt\":")
+    push_opt_u64(mut out, a.pending_turn_issued_at)
+    out.push(",\"ownerToken\":")
+    push_opt_str(mut out, a.owner_token)
+    out.push(",\"generationId\":")
+    push_js_string(mut out, a.generation_id)
+    out.push(",\"updatedAt\":")
+    std.text.push_u64(mut out, a.updated_at)
+    out.push("}")
+}
+
+/// `JSON.stringify(meta)`.
+pub fn push_store_meta(mut out: str, m: StoreMeta) {
+    out.push("{\"version\":")
+    std.text.push_u64(mut out, m.version)
+    out.push(",\"slots\":{")
+    for i in 0..m.slots.len() {
+        push_field_name(mut out, i == 0, m.slots.key_at(i))
+        std.text.push_u64(mut out, m.slots.value_at(i))
+    }
+    out.push("}")
+    if m.version == PRIORITY_STORE_META_VERSION {
+        out.push(",\"priorityAssignments\":{")
+        for i in 0..m.priority_assignments.len() {
+            push_field_name(mut out, i == 0, m.priority_assignments.key_at(i))
+            push_priority_assignment(mut out, m.priority_assignments.value_at(i))
+        }
+        out.push("},\"priorityAttempts\":{")
+        for i in 0..m.priority_attempts.len() {
+            push_field_name(mut out, i == 0, m.priority_attempts.key_at(i))
+            push_priority_attempt(mut out, m.priority_attempts.value_at(i))
+        }
+        out.push("},\"priorityRollbackMappings\":{")
+        for i in 0..m.priority_rollback_mappings.len() {
+            push_field_name(mut out, i == 0, m.priority_rollback_mappings.key_at(i))
+            let r = m.priority_rollback_mappings.value_at(i)
+            out.push("{\"mappingKey\":")
+            push_js_string(mut out, r.mapping_key)
+            out.push(",\"mappingGeneration\":")
+            push_js_string(mut out, r.mapping_generation)
+            out.push("}")
+        }
+        out.push("}")
+    }
+    out.push("}")
+}
+
+/// `serializeLegacyStore(document)` and the JSON writer's
+/// `serializeStoreDocument`: metadata first, compact, no trailing newline.
+pub fn serialize_store(d: StoreDocument) -> str {
+    let out: str = "{"
+    push_js_string(mut out, STORE_META_KEY)
+    out.push(":")
+    push_store_meta(mut out, d.meta)
+    for i in 0..d.sessions.len() {
+        out.push(",")
+        push_js_string(mut out, d.sessions.key_at(i))
+        out.push(":")
+        push_object(mut out, d.sessions.value_at(i))
+    }
+    out.push("}")
+    out
+}
+
+// --- Validation and parsing ---
+
+priv fn has_exact_keys(o: JsMap<Json>, expected: [str]) -> bool {
+    if o.len() != expected.len() {
+        return false
+    }
+    for k in expected {
+        if !o.has(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn corrupt(move why: str) -> StoreCorrupt {
+    StoreCorrupt { why }
+}
+
+priv fn quoted(s: str) -> str {
+    let q: str = ""
+    push_js_string(mut q, s)
+    q
+}
+
+/// `isTranscriptLocator(value, expectedSessionId)`.
+pub fn is_transcript_locator(v: Json, expected_session_id: str) -> bool {
+    let .Obj(o) = v else {
+        return false
+    }
+    if (v.str_field("sessionId") ?? "\u{0}missing") != expected_session_id || !o.has("sessionId") {
+        return false
+    }
+    let .Some(cfg) = v.str_field("configDir") else {
+        return false
+    }
+    if !is_absolute_path(cfg) {
+        return false
+    }
+    if o.get_view("projectDir") is .Some(pd) {
+        if !(pd.as_str() is .Some(p) && is_absolute_path(p)) {
+            return false
+        }
+    }
+    if o.get_view("lifecycleGeneration") is .Some(lg) {
+        if !(lg.as_str() is .Some(g) && !g.is_empty()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_string_array(v: Json, allow_null: bool) -> bool {
+    let .Arr(items) = v else {
+        return false
+    }
+    for x in items {
+        if x is .Str(_) {
+            continue
+        }
+        if allow_null && x is .Null {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+/// `validateStoredSession(key, value)`.
+pub fn validate_stored_session(key: str, v: Json) fails { StoreCorrupt } {
+    let q = quoted(key)
+    let .Obj(o) = v else {
+        fail corrupt("session store entry $q must be an object")
+    }
+    if !(v.str_field("claudeSessionId") is .Some(id) && !id.is_empty()) {
+        fail corrupt("session store entry $q has an invalid Claude session ID")
+    }
+    if o.get_view("revision") is .Some(r) {
+        if !(r.as_num() is .Some(n) && n.trunc() == n && is_finite(n) && n >= 1.0) {
+            fail corrupt("session store entry $q has invalid revision")
+        }
+    }
+    if o.get_view("generationId") is .Some(g) {
+        if !(g.as_str() is .Some(s) && !s.is_empty()) {
+            fail corrupt("session store entry $q has invalid generationId")
+        }
+    }
+    for field in ["createdAt", "lastUsedAt", "messageCount"] {
+        if !(v.num_field(field) is .Some(n) && is_finite(n) && n >= 0.0) {
+            fail corrupt("session store entry $q has invalid $field")
+        }
+    }
+    for field in ["lineageHash", "clientLineageHash"] {
+        if o.get_view(field) is .Some(h) && !(h is .Str(_)) {
+            fail corrupt("session store entry $q has invalid $field")
+        }
+    }
+    if o.get_view("resumeContextHash") is .Some(h) {
+        if !(h.as_str() is .Some(s) && is_sha256_hex(s)) {
+            fail corrupt("session store entry $q has invalid resumeContextHash")
+        }
+    }
+    for field in ["messageHashes", "passthroughToolCallIds"] {
+        if o.get_view(field) is .Some(a) && !is_string_array(a, false) {
+            fail corrupt("session store entry $q has invalid $field")
+        }
+    }
+    if o.get_view("sdkMessageUuids") is .Some(a) && !is_string_array(a, true) {
+        fail corrupt("session store entry $q has invalid sdkMessageUuids")
+    }
+    if o.get_view("passthroughToolCallAssistantUuid") is .Some(u) && !(u is .Str(_)) {
+        fail corrupt("session store entry $q has invalid passthrough UUID")
+    }
+    if o.get_view("previousClaudeSessionId") is .Some(p) && !(p is .Str(_)) {
+        fail corrupt("session store entry $q has invalid previous Claude session ID")
+    }
+    let current_id = v.str_field("claudeSessionId") ?? ""
+    if o.get_view("currentTranscript") is .Some(t) && !is_transcript_locator(t, current_id) {
+        fail corrupt("session store entry $q has invalid current transcript locator")
+    }
+    if o.get_view("previousTranscript") is .Some(t) {
+        let ok = v.str_field("previousClaudeSessionId") is .Some(prev) && is_transcript_locator(t, prev)
+        if !ok {
+            fail corrupt("session store entry $q has invalid previous transcript locator")
+        }
+    }
+}
+
+priv fn safe_nonneg(v: Option<view Json>) -> Option<u64> {
+    if v is .Some(j) && j.as_num() is .Some(n) && is_safe_integer(n) && n >= 0.0 {
+        return .Some(n.to_u64())
+    }
+    .None
+}
+
+/// `validatePriorityAssignment(routeKey, value)`.
+pub fn validate_priority_assignment(route: str, v: Json) -> PriorityAssignment fails { StoreCorrupt } {
+    let q = quoted(route)
+    let .Obj(o) = v else {
+        fail corrupt("session store priority route $q is invalid")
+    }
+    if route.is_empty() || utf16_len(route) > 512 {
+        fail corrupt("session store priority route $q is invalid")
+    }
+    if !has_exact_keys(o, ["profileId", "lastHumanTurnDigest", "lastHumanTurnIssuedAt", "mappingKey", "mappingGeneration", "generationId", "updatedAt"]) {
+        fail corrupt("session store priority route $q has unknown or missing fields")
+    }
+    let .Some(profile_id) = v.str_field("profileId") else {
+        fail corrupt("session store priority route $q has invalid profileId")
+    }
+    if profile_id.is_empty() || utf16_len(profile_id) > 128 {
+        fail corrupt("session store priority route $q has invalid profileId")
+    }
+    let .Some(digest) = v.str_field("lastHumanTurnDigest") else {
+        fail corrupt("session store priority route $q has invalid human-turn digest")
+    }
+    if !is_turn_digest(digest) {
+        fail corrupt("session store priority route $q has invalid human-turn digest")
+    }
+    let .Some(issued) = safe_nonneg(o.get_view("lastHumanTurnIssuedAt")) else {
+        fail corrupt("session store priority route $q has invalid human-turn issue time")
+    }
+    let .Some(mapping_key) = v.str_field("mappingKey") else {
+        fail corrupt("session store priority route $q has invalid mappingKey")
+    }
+    if mapping_key.is_empty() || utf16_len(mapping_key) > 1024 {
+        fail corrupt("session store priority route $q has invalid mappingKey")
+    }
+    let prefix = "p:${key_digest(mapping_key)}:"
+    let mg = v.str_field("mappingGeneration") ?? ""
+    if !(mg.starts_with(prefix) && is_uuid_v4(mg[prefix.len()..])) {
+        fail corrupt("session store priority route $q has invalid mapping generation")
+    }
+    let gid = v.str_field("generationId") ?? ""
+    if !is_uuid_v4(gid) {
+        fail corrupt("session store priority route $q has invalid generationId")
+    }
+    let .Some(updated_at) = safe_nonneg(o.get_view("updatedAt")) else {
+        fail corrupt("session store priority route $q has invalid updatedAt")
+    }
+    PriorityAssignment {
+        profile_id
+        last_human_turn_digest: digest
+        last_human_turn_issued_at: issued
+        mapping_key
+        mapping_generation: mg
+        generation_id: gid
+        updated_at
+    }
+}
+
+priv fn digest_or_null(v: Option<view Json>) -> Option<Option<str>> {
+    let .Some(j) = v else {
+        return .None
+    }
+    if j is .Null {
+        return .Some(.None)
+    }
+    if j.as_str() is .Some(s) && is_turn_digest(s) {
+        return .Some(.Some(s))
+    }
+    .None
+}
+
+priv fn issued_or_null(v: Option<view Json>) -> Option<Option<u64>> {
+    let .Some(j) = v else {
+        return .None
+    }
+    if j is .Null {
+        return .Some(.None)
+    }
+    if j.as_num() is .Some(n) && is_safe_integer(n) && n >= 0.0 {
+        return .Some(.Some(n.to_u64()))
+    }
+    .None
+}
+
+/// `validatePriorityAttempt(routeKey, value)`.
+pub fn validate_priority_attempt(route: str, v: Json) -> PriorityAttempt fails { StoreCorrupt } {
+    let q = quoted(route)
+    let .Obj(o) = v else {
+        fail corrupt("session store priority attempt $q is invalid")
+    }
+    if route.is_empty() || utf16_len(route) > 512 {
+        fail corrupt("session store priority attempt $q is invalid")
+    }
+    if !has_exact_keys(o, ["blocked", "blockedTurnDigest", "blockedTurnIssuedAt", "pendingTurnDigest", "pendingTurnIssuedAt", "ownerToken", "generationId", "updatedAt"]) {
+        fail corrupt("session store priority attempt $q has unknown or missing fields")
+    }
+    let bad = "session store priority attempt $q has invalid state"
+    let blocked_json: Option<bool> = if o.get_view("blocked") is .Some(b) { b.as_bool() } else { .None }
+    let .Some(blocked) = blocked_json else {
+        fail corrupt(bad)
+    }
+    let .Some(bd) = digest_or_null(o.get_view("blockedTurnDigest")) else {
+        fail corrupt(bad)
+    }
+    let .Some(bi) = issued_or_null(o.get_view("blockedTurnIssuedAt")) else {
+        fail corrupt(bad)
+    }
+    let .Some(pd) = digest_or_null(o.get_view("pendingTurnDigest")) else {
+        fail corrupt(bad)
+    }
+    let .Some(pi) = issued_or_null(o.get_view("pendingTurnIssuedAt")) else {
+        fail corrupt(bad)
+    }
+    let owner_json = o.get_view("ownerToken")
+    let owner: Option<str> = .None
+    if owner_json is .Some(oj) {
+        if oj.as_str() is .Some(s) {
+            if !is_uuid_v4(s) {
+                fail corrupt(bad)
+            }
+            owner = .Some(s)
+        } else if !(oj is .Null) {
+            fail corrupt(bad)
+        }
+    }
+    if bd.is_none() != bi.is_none() || pd.is_none() != pi.is_none() {
+        fail corrupt(bad)
+    }
+    if owner.is_none() && pd.is_some() {
+        fail corrupt(bad)
+    }
+    if !blocked && owner.is_none() {
+        fail corrupt(bad)
+    }
+    let gid = v.str_field("generationId") ?? ""
+    if !is_uuid_v4(gid) {
+        fail corrupt("session store priority attempt $q has invalid generationId")
+    }
+    let .Some(updated_at) = safe_nonneg(o.get_view("updatedAt")) else {
+        fail corrupt("session store priority attempt $q has invalid updatedAt")
+    }
+    PriorityAttempt {
+        blocked
+        blocked_turn_digest: bd
+        blocked_turn_issued_at: bi
+        pending_turn_digest: pd
+        pending_turn_issued_at: pi
+        owner_token: owner
+        generation_id: gid
+        updated_at
+    }
+}
+
+priv fn is_plain_object(v: Option<view Json>) -> bool {
+    v is .Some(j) && j is .Obj(_)
+}
+
+/// `validateStoreMeta(value)`.
+pub fn validate_store_meta(v: Json) -> StoreMeta fails { StoreCorrupt } {
+    let .Obj(o) = v else {
+        fail corrupt("session store metadata must be an object")
+    }
+    let version = v.num_field("version") ?? 0.0
+    if (version != 1.0 && version != 3.0) || !is_plain_object(o.get_view("slots")) {
+        fail corrupt("session store metadata has an unsupported format")
+    }
+    let meta = StoreMeta.v1()
+    let .Some(slots_json) = o.get_view("slots") else {
+        fail corrupt("session store metadata has an unsupported format")
+    }
+    let .Obj(slots) = slots_json else {
+        fail corrupt("session store metadata has an unsupported format")
+    }
+    for i in 0..slots.len() {
+        let slot = slots.key_at(i).to_owned()
+        let well_formed = slot.len() == 4 && std.enc.is_lower_hex(slot)
+        let counter = slots.value_at(i).as_num() ?? -1.0
+        if !well_formed || !is_safe_integer(counter) || counter < 0.0 {
+            fail corrupt("session store metadata has invalid generation slot ${quoted(slot)}")
+        }
+        meta.slots.set(slot, counter.to_u64())
+    }
+    if version == 1.0 {
+        if !has_exact_keys(o, ["version", "slots"]) {
+            fail corrupt("session store v1 metadata has unknown or missing fields")
+        }
+        return meta
+    }
+    if !has_exact_keys(o, ["version", "slots", "priorityAssignments", "priorityAttempts", "priorityRollbackMappings"]) {
+        fail corrupt("session store v3 metadata has unknown or missing fields")
+    }
+    let .Some(pa) = o.get_view("priorityAssignments") else {
+        fail corrupt("session store v3 metadata has invalid priority assignments")
+    }
+    let .Obj(assignments) = pa else {
+        fail corrupt("session store v3 metadata has invalid priority assignments")
+    }
+    let .Some(pt) = o.get_view("priorityAttempts") else {
+        fail corrupt("session store v3 metadata has invalid priority attempts")
+    }
+    let .Obj(attempts) = pt else {
+        fail corrupt("session store v3 metadata has invalid priority attempts")
+    }
+    let .Some(pr) = o.get_view("priorityRollbackMappings") else {
+        fail corrupt("session store v3 metadata has invalid priority rollback mappings")
+    }
+    let .Obj(rollbacks) = pr else {
+        fail corrupt("session store v3 metadata has invalid priority rollback mappings")
+    }
+    meta.version = PRIORITY_STORE_META_VERSION
+    // Assigning "__proto__" into a fresh object literal sets its prototype
+    // instead of an own key, so Meridian's decoder drops such a route.
+    for i in 0..assignments.len() {
+        let route = assignments.key_at(i).to_owned()
+        let a = validate_priority_assignment(route, assignments.value_at(i))?
+        if route != "__proto__" {
+            meta.priority_assignments.set(route, a)
+        }
+    }
+    for i in 0..attempts.len() {
+        let route = attempts.key_at(i).to_owned()
+        let a = validate_priority_attempt(route, attempts.value_at(i))?
+        if route != "__proto__" {
+            meta.priority_attempts.set(route, a)
+        }
+    }
+    for i in 0..rollbacks.len() {
+        let route = rollbacks.key_at(i).to_owned()
+        let rv = rollbacks.value_at(i)
+        let q = quoted(route)
+        let .Obj(r) = rv else {
+            fail corrupt("session store priority rollback $q is invalid")
+        }
+        if !meta.priority_assignments.has(route) {
+            fail corrupt("session store priority rollback $q is invalid")
+        }
+        let mk = rv.str_field("mappingKey") ?? ""
+        if !has_exact_keys(r, ["mappingKey", "mappingGeneration"]) || mk.is_empty() || utf16_len(mk) > 1024 {
+            fail corrupt("session store priority rollback $q is invalid")
+        }
+        let prefix = "p:${key_digest(mk)}:"
+        let mg = rv.str_field("mappingGeneration") ?? ""
+        if !(mg.starts_with(prefix) && is_uuid_v4(mg[prefix.len()..])) {
+            fail corrupt("session store priority rollback $q has invalid mapping generation")
+        }
+        if route != "__proto__" {
+            meta.priority_rollback_mappings.set(route, RollbackMapping { mapping_key: mk, mapping_generation: mg })
+        }
+    }
+    meta
+}
+
+/// `parseStoreDocument(data)`.
+pub fn parse_store_document(text: str) -> StoreDocument fails { StoreCorrupt } {
+    let parsed = parse_json(text) catch {
+        JsonBad { at, why } => fail corrupt("JSON parse error at $at: $why")
+    }
+    let .Obj(top) = parsed else {
+        fail corrupt("session store must contain a JSON object")
+    }
+    let doc = StoreDocument.empty()
+    let keys = top.keys()
+    let parsed_top = top
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let v = parsed_top.value_at(i)
+        if k == STORE_META_KEY {
+            doc.meta = validate_store_meta(v)?
+            continue
+        }
+        validate_stored_session(k, v)?
+        // `sessions[key] = value` with key "__proto__" sets the prototype of
+        // Meridian's fresh object, so that entry is dropped.
+        if k != "__proto__" && v is .Obj(entry) {
+            doc.sessions.set(k, entry.clone())
+        }
+    }
+    if doc.meta.is_priority() {
+        let rb = doc.meta.priority_rollback_mappings
+        for i in 0..rb.len() {
+            let route = rb.key_at(i)
+            let r = rb.value_at(i)
+            let q = quoted(route)
+            let .Some(mapping) = doc.sessions.get_view(r.mapping_key) else {
+                fail corrupt("session store priority rollback $q has no retained mapping")
+            }
+            let current_key = if doc.meta.priority_assignments.get_view(route) is .Some(a) { a.mapping_key.clone() } else { "" }
+            if r.mapping_key == current_key {
+                fail corrupt("session store priority rollback $q aliases its current mapping")
+            }
+            if stored_session_generation(mapping, r.mapping_key) != r.mapping_generation {
+                fail corrupt("session store priority rollback $q has a stale mapping generation")
+            }
+        }
+    }
+    doc
+}

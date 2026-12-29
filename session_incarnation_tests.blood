@@ -1,0 +1,90 @@
+namespace blood_meridian.session
+
+// Ports of upstream/src/__tests__/process-incarnation.test.ts.
+
+priv const HOST_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const HOST_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const BOOT_A: str = "11111111-1111-4111-8111-111111111111"
+priv const BOOT_B: str = "22222222-2222-4222-8222-222222222222"
+
+priv fn linux_owner() -> ProcessIncarnation {
+    ProcessIncarnation { pid: 123, host_id: HOST_A, boot_id: BOOT_A, start_id: "987654", start_id_kind: "linux-proc-start-ticks" }
+}
+
+priv fn local_boot() -> Option<LocalBootIdentity> {
+    .Some(LocalBootIdentity { host_id: HOST_A, boot_id: BOOT_A })
+}
+
+priv fn found(id: str, kind: str) -> Option<StartObservation> {
+    .Some(StartObservation.Found { start_id: id.clone(), kind: kind.clone() })
+}
+
+priv fn with_field(k: str, v: Json) -> Json {
+    let j = linux_owner().to_json()
+    if j is .Obj(o) {
+        let m = o.clone()
+        m.set(k, v.clone())
+        return .Obj(m)
+    }
+    j
+}
+
+test "process-incarnation.test.ts: strictly parses complete versioned identities" {
+    assert parse_process_incarnation(linux_owner().to_json()) == .Some(linux_owner())
+    assert parse_process_incarnation(parse_json(stringify(linux_owner().to_json()))?) == .Some(linux_owner())
+    assert parse_process_incarnation(with_field("version", .Num(2.0))).is_none()
+    assert parse_process_incarnation(with_field("pid", .Num(0.0))).is_none()
+    assert parse_process_incarnation(with_field("hostId", .Str("local"))).is_none()
+    assert parse_process_incarnation(with_field("bootId", .Str("boot"))).is_none()
+    assert parse_process_incarnation(with_field("startId", .Str("0"))).is_none()
+    assert parse_process_incarnation(with_field("startIdKind", .Str("unknown"))).is_none()
+    let win = with_field("startId", .Str("638602697690000000"))
+    let win_obj: JsMap<Json> = if win is .Obj(o) { o.clone() } else { JsMap.new() }
+    win_obj.set("startIdKind", .Str("windows-start-ticks"))
+    assert parse_process_incarnation(.Obj(win_obj)).is_some()
+}
+
+test "process-incarnation.test.ts: fails closed when host identity or the probe is uncertain" {
+    let o = linux_owner()
+    assert evaluate_process_incarnation(o, .None, .Some(.Missing)) == .Indeterminate
+    assert evaluate_process_incarnation(o, .Some(LocalBootIdentity { host_id: HOST_B, boot_id: BOOT_A }), .Some(.Missing)) == .Indeterminate
+    assert evaluate_process_incarnation(o, local_boot(), .None) == .Indeterminate
+    assert evaluate_process_incarnation(o, local_boot(), .Some(.Indeterminate)) == .Indeterminate
+    assert evaluate_process_incarnation(o, local_boot(), found("987654", "darwin-ps-lstart")) == .Indeterminate
+    let bad = ProcessIncarnation { host_id: "bad", ..linux_owner() }
+    assert evaluate_process_incarnation(bad, local_boot(), .Some(.Missing)) == .Indeterminate
+    assert evaluate_process_incarnation(o, local_boot(), found("malformed", "linux-proc-start-ticks")) == .Indeterminate
+}
+
+test "process-incarnation.test.ts: proves death across a reboot, ESRCH, or exact Linux start mismatch" {
+    let o = linux_owner()
+    assert evaluate_process_incarnation(o, .Some(LocalBootIdentity { host_id: HOST_A, boot_id: BOOT_B }), .Some(.Indeterminate)) == .Dead
+    assert evaluate_process_incarnation(o, local_boot(), .Some(.Missing)) == .Dead
+    assert evaluate_process_incarnation(o, local_boot(), found("987655", "linux-proc-start-ticks")) == .Dead
+}
+
+test "process-incarnation.test.ts: recognizes an exact Linux incarnation match" {
+    assert evaluate_process_incarnation(linux_owner(), local_boot(), found("987654", "linux-proc-start-ticks")) == .Alive
+}
+
+test "process-incarnation.test.ts: keeps a same-second Darwin birth-time collision fail closed" {
+    let d = ProcessIncarnation { start_id: "Wed Aug 26 11:49:29 2026", start_id_kind: "darwin-ps-lstart", ..linux_owner() }
+    assert evaluate_process_incarnation(d, local_boot(), found("Wed Aug 26 11:49:29 2026", "darwin-ps-lstart")) == .Indeterminate
+    assert evaluate_process_incarnation(d, local_boot(), found("Wed Aug 26 11:49:30 2026", "darwin-ps-lstart")) == .Dead
+    assert is_darwin_start("Mon Jan  5 10:00:00 2026")
+    assert !is_darwin_start("Mon Jan 5 10:00:00 2026")
+}
+
+test "process-incarnation.test.ts: parses Linux proc stat field 22 after the final comm parenthesis" {
+    let stat = "123 (worker ) with spaces) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 987654 0\n"
+    assert parse_linux_proc_stat_start_id(stat, 123) == .Some("987654")
+    assert parse_linux_proc_stat_start_id(stat, 124).is_none()
+    assert parse_linux_proc_stat_start_id("123 malformed", 123).is_none()
+}
+
+test "processIncarnation.ts: pinned host IDs and boot-time tolerance" {
+    assert pinned_host_id_for(.Some("  ")).is_none()
+    assert pinned_host_id_for(.Some(" c1 ")) == .Some(sha256_hex("pinned:c1"))
+    assert predates_boot(1000.0, 7000.0)
+    assert !predates_boot(2001.0, 7000.0)
+}

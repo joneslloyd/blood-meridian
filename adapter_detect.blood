@@ -1,0 +1,175 @@
+namespace blood_meridian.adapters
+
+// Port of upstream src/proxy/adapters/detect.ts: adapter selection.
+
+/// `ADAPTER_MAP` (detect.ts): every key, aliases included, in its order.
+pub const ADAPTER_MAP: [(str, AdapterKind); 18] = [
+    ("opencode", AdapterKind.OpenCode),
+    ("droid", AdapterKind.Droid),
+    ("crush", AdapterKind.Crush),
+    ("passthrough", AdapterKind.Passthrough),
+    ("pi", AdapterKind.Pi),
+    ("prime", AdapterKind.Prime),
+    ("prime-agent", AdapterKind.Prime),
+    ("forgecode", AdapterKind.ForgeCode),
+    ("claude-code", AdapterKind.ClaudeCode),
+    ("claudecode", AdapterKind.ClaudeCode),
+    ("cherry", AdapterKind.Cherry),
+    ("cherrystudio", AdapterKind.Cherry),
+    ("polytoken", AdapterKind.Polytoken),
+    ("openai", AdapterKind.OpenAi),
+    ("jcode", AdapterKind.Jcode),
+    ("letta", AdapterKind.Letta),
+    ("codex", AdapterKind.Codex),
+    ("zed", AdapterKind.Zed),
+]
+
+/// `ADAPTER_MAP[key]`. Upstream quirk not kept: a plain object also answers
+/// inherited names (`constructor`, `toString`, ...) with a non-adapter value;
+/// those are unknown here.
+pub fn adapter_kind_for(key: str) -> Option<AdapterKind> {
+    for e in ADAPTER_MAP {
+        if e.0 == key {
+            return .Some(e.1)
+        }
+    }
+    .None
+}
+
+/// `listAdapterNames()` (detect.ts): canonical names, map order, deduped.
+pub fn list_adapter_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for e in ADAPTER_MAP {
+        let n = e.1.canonical_name()
+        if !out.contains(n) {
+            out.push(n)
+        }
+    }
+    out
+}
+
+/// `resolveDefaultAdapter()` (detect.ts): read per call.
+pub fn resolve_default_adapter(env: AdapterEnv) -> Adapter {
+    let k = adapter_kind_for(js_lower(env.default_agent)) ?? AdapterKind.OpenCode
+    Adapter.builtin(k)
+}
+
+/// `isLiteLLMRequest(c)` (detect.ts).
+pub fn is_litellm_request(h: Headers) -> bool {
+    if (h.get("user-agent") ?? "").starts_with("litellm/") {
+        return true
+    }
+    for n in h.names_view() {
+        if n.starts_with("x-litellm-") {
+            return true
+        }
+    }
+    false
+}
+
+/// `makeInstanceAdapter(name, def)` (detect.ts): `.None` for an unknown base
+/// (upstream also warns).
+pub fn make_instance_adapter(def: AdapterInstance) -> Option<Adapter> {
+    let .Some(k) = adapter_kind_for(js_lower(def.base)) else { return .None }
+    .Some(Adapter {
+        kind: k,
+        name: def.name.clone(),
+        base_name: .Some(k.canonical_name()),
+        instance_features: def.features.clone(),
+        instance_passthrough: def.passthrough,
+    })
+}
+
+/// `/^Polytoken(?:[\s/]|$)/`.
+pub fn is_polytoken_user_agent(ua: str) -> bool {
+    if !ua.starts_with("Polytoken") {
+        return false
+    }
+    ua.len() == 9 || ua.byte(9) == '/' || js_space_len_at(ua, 9) > 0
+}
+
+/// `/^pi(?:\/|\s*\()/`.
+pub fn is_pi_user_agent(ua: str) -> bool {
+    if !ua.starts_with("pi") {
+        return false
+    }
+    if ua.len() > 2 && ua.byte(2) == '/' {
+        return true
+    }
+    let p = js_skip_space(ua, 2)
+    p < ua.len() && ua.byte(p) == '('
+}
+
+/// `detectAdapter(c)` (detect.ts). The order:
+///  1. a built-in `x-meridian-agent` (lower-cased);
+///  2. an instance named by `x-meridian-agent`;
+///  3. a valid `x-polytoken-conversation` or `x-polytoken-session`;
+///  4. instance match rules, in configuration order;
+///  5. `x-opencode-session`;
+///  6. a `jcode/` User-Agent with a valid `x-jcode-session`;
+///  7. `opencode/`, 8. `factory-cli/`, 9. `Charm-Crush/`, 10. `Zed/`;
+///  11. a Polytoken User-Agent; 12. a Pi 0.87+ User-Agent;
+///  13. `x-session-affinity` (OpenCode);
+///  14. `claude-cli/` (Claude Code, or a non-Claude `MERIDIAN_DEFAULT_AGENT`);
+///  15. LiteLLM; 16. `MERIDIAN_DEFAULT_AGENT`, else OpenCode.
+pub fn detect_adapter(h: Headers, env: AdapterEnv) -> Adapter {
+    let override_raw = h.get("x-meridian-agent")
+    let override: Option<str> = if override_raw is .Some(o) { .Some(js_lower(o)) } else { .None }
+    if override is .Some(o) && !o.is_empty() && adapter_kind_for(o) is .Some(k) {
+        return Adapter.builtin(k)
+    }
+    // Instance names are matched exactly against the lower-cased header, so
+    // an instance whose name has capitals is never selected by header.
+    if !env.instances.is_empty() && override is .Some(o) && !o.is_empty() {
+        if find_instance(env.instances, o) is .Some(def) && make_instance_adapter(def) is .Some(inst) {
+            return inst
+        }
+    }
+    if normalize_polytoken_session_id(h.get("x-polytoken-conversation")).is_some() || normalize_polytoken_session_id(h.get("x-polytoken-session")).is_some() {
+        return Adapter.builtin(.Polytoken)
+    }
+    for def in env.instances {
+        if matches_instance(def, h) && make_instance_adapter(def) is .Some(inst) {
+            return inst
+        }
+    }
+    if !(h.get("x-opencode-session") ?? "").is_empty() {
+        return Adapter.builtin(.OpenCode)
+    }
+    let ua = h.get("user-agent") ?? ""
+    if ua.starts_with("jcode/") && normalize_jcode_session_id(h.get("x-jcode-session")).is_some() {
+        return Adapter.builtin(.Jcode)
+    }
+    if ua.starts_with("opencode/") {
+        return Adapter.builtin(.OpenCode)
+    }
+    if ua.starts_with("factory-cli/") {
+        return Adapter.builtin(.Droid)
+    }
+    if ua.starts_with("Charm-Crush/") {
+        return Adapter.builtin(.Crush)
+    }
+    if is_zed_user_agent(.Some(ua.clone())) {
+        return Adapter.builtin(.Zed)
+    }
+    if is_polytoken_user_agent(ua) {
+        return Adapter.builtin(.Polytoken)
+    }
+    if is_pi_user_agent(ua) {
+        return Adapter.builtin(.Pi)
+    }
+    if !(h.get("x-session-affinity") ?? "").is_empty() {
+        return Adapter.builtin(.OpenCode)
+    }
+    if ua.starts_with("claude-cli/") {
+        let o = js_lower(env.default_agent)
+        if !o.is_empty() && o != "claude-code" && o != "claudecode" && adapter_kind_for(o) is .Some(k) {
+            return Adapter.builtin(k)
+        }
+        return Adapter.builtin(.ClaudeCode)
+    }
+    if is_litellm_request(h) {
+        return Adapter.builtin(.Passthrough)
+    }
+    resolve_default_adapter(env)
+}

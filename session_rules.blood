@@ -1,0 +1,843 @@
+namespace blood_meridian.session
+
+// The JSON store's lookups and mutations as pure functions over a
+// `StoreDocument`: the mutator bodies of `src/proxy/sessionStore.ts`.
+//
+// A mutator returns `true` when it changed the document and the caller must
+// publish it, and `false` when Meridian's mutator returns `false` (a lost CAS,
+// a protected key, or nothing to do). Every `false` path is decided before the
+// document is touched, so a caller may keep its cached document. A failure
+// (Meridian's `throw` inside a mutator) can leave the document partly edited;
+// the caller must drop that copy.
+
+/// A mutation input that Meridian rejects before touching the store.
+@derive(Show)
+pub struct StoreInputError {
+    pub why: str
+}
+
+/// The default `MERIDIAN_MAX_STORED_SESSIONS`.
+pub const DEFAULT_MAX_STORED_SESSIONS: u64 = 10000
+/// The default `MERIDIAN_MAX_PRIORITY_ASSIGNMENTS`.
+pub const DEFAULT_MAX_PRIORITY_ASSIGNMENTS: u64 = 5000
+/// The default `MERIDIAN_MAX_PRIORITY_ATTEMPTS`.
+pub const DEFAULT_MAX_PRIORITY_ATTEMPTS: u64 = 5000
+/// `DEFAULT_PROFILE_COPY_GRACE_MS`: 24 hours.
+pub const DEFAULT_PROFILE_COPY_GRACE_MS: u64 = 86400000
+
+/// The store's size bounds, from `MERIDIAN_MAX_STORED_SESSIONS`,
+/// `MERIDIAN_MAX_PRIORITY_ASSIGNMENTS` and `MERIDIAN_MAX_PRIORITY_ATTEMPTS`.
+@derive(Copy)
+pub struct StoreLimits {
+    pub max_sessions: u64 = DEFAULT_MAX_STORED_SESSIONS
+    pub max_priority_assignments: u64 = DEFAULT_MAX_PRIORITY_ASSIGNMENTS
+    pub max_priority_attempts: u64 = DEFAULT_MAX_PRIORITY_ATTEMPTS
+}
+
+/// `parseInt(raw, 10)` as `getMaxStoredSessionsLimit` uses it: a leading run
+/// of digits, falling back when absent, empty, non-positive or unparseable.
+pub fn positive_limit(raw: Option<str>, fallback: u64) -> u64 {
+    let .Some(r) = raw else {
+        return fallback
+    }
+    let s = r.trim()
+    let neg = s.starts_with("-")
+    let start: u64 = if neg || s.starts_with("+") { 1 } else { 0 }
+    let v: u64 = 0
+    let digits: u64 = 0
+    let i = start
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        v = std.num.min(v * 10 + (s.byte(i) - '0').to_u64(), 9007199254740992)
+        digits += 1
+        i += 1
+    }
+    if digits == 0 || neg || v == 0 {
+        return fallback
+    }
+    v
+}
+
+/// The exact location of one Claude transcript (`TranscriptLocator`).
+@derive(Eq, Show)
+pub struct TranscriptLocator {
+    pub session_id: str
+    pub config_dir: str
+    pub project_dir: Option<str> = .None
+    pub lifecycle_generation: Option<str> = .None
+}
+
+/// The locator as Meridian's callers build it: `sessionId`, `configDir`,
+/// then the optional fields.
+pub fn TranscriptLocator.to_json(l: TranscriptLocator) -> Json {
+    let o: JsMap<Json> = JsMap.new()
+    o.set("sessionId", .Str(l.session_id.clone()))
+    o.set("configDir", .Str(l.config_dir.clone()))
+    if l.project_dir is .Some(p) {
+        o.set("projectDir", .Str(p.clone()))
+    }
+    if l.lifecycle_generation is .Some(g) {
+        o.set("lifecycleGeneration", .Str(g.clone()))
+    }
+    .Obj(o)
+}
+
+/// Reads a stored locator object.
+pub fn TranscriptLocator.from_json(j: Json) -> Option<TranscriptLocator> {
+    let .Some(id) = j.str_field("sessionId") else {
+        return .None
+    }
+    let .Some(cfg) = j.str_field("configDir") else {
+        return .None
+    }
+    .Some(TranscriptLocator {
+        session_id: id
+        config_dir: cfg
+        project_dir: j.str_field("projectDir")
+        lifecycle_generation: j.str_field("lifecycleGeneration")
+    })
+}
+
+/// `validateTranscriptLocator(locator, claudeSessionId)`.
+pub fn validate_transcript_locator(l: TranscriptLocator, claude_session_id: str) fails { StoreInputError } {
+    if l.session_id != claude_session_id {
+        fail StoreInputError { why: "currentTranscript.sessionId must match claudeSessionId" }
+    }
+    if !is_absolute_path(l.config_dir) {
+        fail StoreInputError { why: "currentTranscript.configDir must be an absolute path" }
+    }
+    if l.project_dir is .Some(p) && !is_absolute_path(p) {
+        fail StoreInputError { why: "currentTranscript.projectDir must be an absolute path" }
+    }
+    if l.lifecycle_generation is .Some(g) && g.is_empty() {
+        fail StoreInputError { why: "currentTranscript.lifecycleGeneration must be non-empty" }
+    }
+}
+
+priv fn validate_source_locator(l: TranscriptLocator) fails { StoreInputError } {
+    if !is_absolute_path(l.config_dir) {
+        fail StoreInputError { why: "sourceTranscript.configDir must be an absolute path" }
+    }
+    if l.project_dir is .Some(p) && !is_absolute_path(p) {
+        fail StoreInputError { why: "sourceTranscript.projectDir must be an absolute path" }
+    }
+}
+
+/// A JavaScript argument that distinguishes `undefined` (keep what is
+/// stored), `null` (clear it) and a value.
+pub enum Patch<T> {
+    Keep
+    Clear
+    Set(T)
+}
+
+/// The arguments of `storeSharedSession`, in its order.
+pub struct StoreSessionArgs {
+    pub key: str
+    pub claude_session_id: str
+    pub message_count: Option<f64> = .None
+    pub lineage_hash: Option<str> = .None
+    pub message_hashes: Option<Vec<str>> = .None
+    pub sdk_message_uuids: Option<Vec<Option<str>>> = .None
+    /// The SDK usage object, kept in the field order the SDK sent.
+    pub context_usage: Option<Json> = .None
+    pub message_block_hashes: Option<Vec<Vec<str>>> = .None
+    pub passthrough_tool_call_assistant_uuid: Patch<str> = .Keep
+    pub passthrough_tool_call_ids: Patch<Vec<str>> = .Keep
+    pub current_transcript: Option<TranscriptLocator> = .None
+    pub source_transcript: Option<TranscriptLocator> = .None
+    /// `.Clear` expects durable absence at slot counter 0.
+    pub expected_generation: Patch<str> = .Keep
+    pub client_lineage_hash: Patch<str> = .Keep
+    pub resume_context_hash: Patch<str> = .Keep
+}
+
+pub fn json_strs(xs: Vec<str>) -> Json {
+    let items: Vec<Json> = []
+    for x in xs {
+        items.push(.Str(x.clone()))
+    }
+    .Arr(items)
+}
+
+pub fn json_opt_strs(xs: Vec<Option<str>>) -> Json {
+    let items: Vec<Json> = []
+    for x in xs {
+        if x is .Some(s) {
+            items.push(.Str(s.clone()))
+        } else {
+            items.push(.Null)
+        }
+    }
+    .Arr(items)
+}
+
+pub fn json_str_rows(rows: Vec<Vec<str>>) -> Json {
+    let items: Vec<Json> = []
+    for r in rows {
+        items.push(json_strs(r))
+    }
+    .Arr(items)
+}
+
+priv fn field_clone(o: JsMap<Json>, k: str) -> Option<Json> {
+    if o.get_view(k) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+/// Sets `k` only when a value is present: `undefined` fields are left out of
+/// `JSON.stringify` output.
+priv fn set_some(mut o: JsMap<Json>, k: str, move v: Option<Json>) {
+    if move v is .Some(x) {
+        o.set(k, x)
+    }
+}
+
+/// `hasLegacyUserDenialBoundary(session)`.
+pub fn has_legacy_user_denial_boundary(entry: JsMap<Json>) -> bool {
+    let legacy = obj_str(entry, "passthroughResumeUuid") ?? ""
+    let current_truthy = if entry.get_view("passthroughToolCallAssistantUuid") is .Some(v) { v.truthy() } else { false }
+    !legacy.is_empty() && !current_truthy
+}
+
+/// `isPriorityRollbackMapping(meta, key)`.
+pub fn is_priority_rollback_mapping(meta: StoreMeta, key: str) -> bool {
+    if !meta.is_priority() {
+        return false
+    }
+    for i in 0..meta.priority_rollback_mappings.len() {
+        if meta.priority_rollback_mappings.value_at(i).mapping_key == key {
+            return true
+        }
+    }
+    false
+}
+
+/// `lastUsedAt || 0`.
+pub fn last_used_at(entry: JsMap<Json>) -> f64 {
+    let n = obj_num(entry, "lastUsedAt") ?? 0.0
+    if n.is_nan() { 0.0 } else { n }
+}
+
+/// Session keys outside `protected`, oldest `lastUsedAt` first, ties in
+/// document order (`Array.prototype.sort` is stable).
+priv fn removable_by_age(sessions: JsMap<JsMap<Json>>, protected: Set<str>) -> Vec<str> {
+    let rows: Vec<(f64, u64)> = []
+    for i in 0..sessions.len() {
+        if protected.contains(sessions.key_at(i)) {
+            continue
+        }
+        rows.push((last_used_at(sessions.value_at(i)), i))
+    }
+    rows.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+    let out: Vec<str> = []
+    for r in rows {
+        out.push(sessions.key_at(r.1).to_owned())
+    }
+    out
+}
+
+priv fn route_mapping_keys(meta: StoreMeta) -> Set<str> {
+    let keys: Set<str> = Set.new()
+    if !meta.is_priority() {
+        return keys
+    }
+    for i in 0..meta.priority_assignments.len() {
+        let _ = keys.insert(meta.priority_assignments.value_at(i).mapping_key.clone())
+    }
+    for i in 0..meta.priority_rollback_mappings.len() {
+        let _ = keys.insert(meta.priority_rollback_mappings.value_at(i).mapping_key.clone())
+    }
+    keys
+}
+
+/// Rewrites every route that points at `key` to its new mapping generation.
+priv fn refresh_routes_for(mut meta: StoreMeta, key: str, generation: str) needs { SessionEnv } fails { SlotExhausted } {
+    if !meta.is_priority() {
+        return
+    }
+    let routes: Vec<str> = []
+    for i in 0..meta.priority_assignments.len() {
+        if meta.priority_assignments.value_at(i).mapping_key == key {
+            routes.push(meta.priority_assignments.key_at(i).to_owned())
+        }
+    }
+    for route in routes {
+        let uuid = SessionEnv.uuid()
+        let now = SessionEnv.now_ms().to_u64()
+        let _ = meta.priority_assignments.update(route) { a =>
+            a.mapping_generation = generation.clone()
+            a.generation_id = uuid.clone()
+            a.updated_at = now
+        }
+        advance_key_slot(priority_generation_key(route), mut meta)?
+    }
+}
+
+// --- Lookups ---
+
+/// `SharedSessionLookupResult` for a readable document.
+pub enum SessionLookup {
+    Found { session: JsMap<Json>, generation: str }
+    /// `existing` is a legacy entry Meridian refuses to resume.
+    Missing { existing: Option<JsMap<Json>>, generation: Option<str> }
+}
+
+/// `lookupSharedSessionResult(key)` over a parsed document.
+pub fn lookup_shared_session(doc: StoreDocument, key: str) -> SessionLookup {
+    let entry = doc.sessions.get_view(key)
+    let generation = key_generation(key, entry, doc.meta)
+    let .Some(e) = entry else {
+        return .Missing { existing: .None, generation: .Some(generation) }
+    }
+    if has_legacy_user_denial_boundary(e) {
+        return .Missing { existing: .Some(e.to_owned()), generation: .Some(generation) }
+    }
+    .Found { session: e.to_owned(), generation }
+}
+
+/// `lookupSharedSessionByClaudeIdResult(claudeSessionId)`.
+pub fn lookup_shared_session_by_claude_id(doc: StoreDocument, claude_session_id: str) -> SessionLookup {
+    let best: Option<u64> = .None
+    let best_used: f64 = 0.0
+    for i in 0..doc.sessions.len() {
+        let e = doc.sessions.value_at(i)
+        if (obj_str(e, "claudeSessionId") ?? "") != claude_session_id || has_legacy_user_denial_boundary(e) {
+            continue
+        }
+        let used = obj_num(e, "lastUsedAt") ?? 0.0
+        if best.is_none() || used > best_used {
+            best = .Some(i)
+            best_used = used
+        }
+    }
+    let .Some(i) = best else {
+        return .Missing { existing: .None, generation: .None }
+    }
+    let k = doc.sessions.key_at(i).to_owned()
+    let e = doc.sessions.value_at(i)
+    .Found { session: e.to_owned(), generation: stored_session_generation(e, k) }
+}
+
+/// `readSessionStoreGenerationSnapshot(adapterSessionId, profileIds)`.
+pub fn generation_snapshot(doc: StoreDocument, adapter_session_id: str, profile_ids: Vec<str>) -> JsMap<str> {
+    let keys: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let suffix = ":$adapter_session_id"
+    for i in 0..doc.sessions.len() {
+        let k = doc.sessions.key_at(i)
+        if k == adapter_session_id || k.ends_with(suffix) {
+            if seen.insert(k.to_owned()) {
+                keys.push(k.to_owned())
+            }
+        }
+    }
+    if seen.insert(adapter_session_id.clone()) {
+        keys.push(adapter_session_id.clone())
+    }
+    for p in profile_ids {
+        if !p.is_empty() && p != "default" {
+            let k = "$p:$adapter_session_id"
+            if seen.insert(k.clone()) {
+                keys.push(k)
+            }
+        }
+    }
+    let out: JsMap<str> = JsMap.new()
+    for k in keys {
+        out.set(k, key_generation(k, doc.sessions.get_view(k), doc.meta))
+    }
+    out
+}
+
+/// `PriorityAssignmentLookupResult` for a readable document.
+pub struct PriorityLookup {
+    pub assignment: Option<PriorityAssignment>
+    pub generation: str
+    pub attempt: Option<PriorityAttempt>
+}
+
+/// `lookupPriorityAssignmentResult(routeKey)`.
+pub fn lookup_priority_assignment(doc: StoreDocument, route: str) -> PriorityLookup {
+    let assignment: Option<PriorityAssignment> = .None
+    let attempt: Option<PriorityAttempt> = .None
+    if doc.meta.is_priority() {
+        if doc.meta.priority_assignments.get_view(route) is .Some(a) {
+            assignment = .Some(a.to_owned())
+        }
+        if doc.meta.priority_attempts.get_view(route) is .Some(a) {
+            attempt = .Some(a.to_owned())
+        }
+    }
+    let generation = if assignment is .Some(a) {
+        priority_assignment_generation_of(a, route)
+    } else {
+        absence_generation(priority_generation_key(route), doc.meta)
+    }
+    PriorityLookup { assignment, generation, attempt }
+}
+
+/// `readSessionTranscriptPins()`: every current and previous locator.
+pub fn transcript_pins(doc: StoreDocument) -> Vec<TranscriptLocator> {
+    let out: Vec<TranscriptLocator> = []
+    for i in 0..doc.sessions.len() {
+        let e = doc.sessions.value_at(i)
+        for f in ["currentTranscript", "previousTranscript"] {
+            if e.get_view(f) is .Some(j) && TranscriptLocator.from_json(j) is .Some(l) {
+                out.push(l)
+            }
+        }
+    }
+    out
+}
+
+/// `lookupSessionRecovery` / `listStoredSessions` rows.
+pub struct SessionRecoveryInfo {
+    pub key: str
+    pub claude_session_id: str
+    pub previous_claude_session_id: Option<str>
+    pub created_at: f64
+    pub last_used_at: f64
+    pub message_count: f64
+}
+
+priv fn recovery_info(key: str, e: JsMap<Json>) -> SessionRecoveryInfo {
+    SessionRecoveryInfo {
+        key: key.clone()
+        claude_session_id: obj_str(e, "claudeSessionId") ?? ""
+        previous_claude_session_id: obj_str(e, "previousClaudeSessionId")
+        created_at: obj_num(e, "createdAt") ?? 0.0
+        last_used_at: obj_num(e, "lastUsedAt") ?? 0.0
+        message_count: obj_num(e, "messageCount") ?? 0.0
+    }
+}
+
+/// `lookupSessionRecovery(key)`.
+pub fn lookup_session_recovery(doc: StoreDocument, key: str) -> Option<SessionRecoveryInfo> {
+    if doc.sessions.get_view(key) is .Some(e) {
+        return .Some(recovery_info(key, e))
+    }
+    .None
+}
+
+/// `listStoredSessions()`.
+pub fn list_stored_sessions(doc: StoreDocument) -> Vec<SessionRecoveryInfo> {
+    let out: Vec<SessionRecoveryInfo> = []
+    for i in 0..doc.sessions.len() {
+        out.push(recovery_info(doc.sessions.key_at(i).to_owned(), doc.sessions.value_at(i)))
+    }
+    out
+}
+
+// --- storeSharedSession ---
+
+/// Checks `storeSharedSession`'s arguments before any lock is taken.
+pub fn validate_store_session_args(a: StoreSessionArgs) fails { StoreInputError } {
+    if a.current_transcript is .Some(l) {
+        validate_transcript_locator(l, a.claude_session_id)?
+    }
+    if a.source_transcript is .Some(l) {
+        validate_source_locator(l)?
+    }
+}
+
+/// The mutator of `storeSharedSession`. On success `generation` holds the
+/// new mapping's generation.
+pub fn store_shared_session(mut doc: StoreDocument, move a: StoreSessionArgs, limits: StoreLimits, mut generation: Option<str>) -> bool needs { SessionEnv } fails { StoreInputError, SlotExhausted } {
+    let key = a.key.clone()
+    if is_priority_rollback_mapping(doc.meta, key) {
+        return false
+    }
+    let existing: Option<JsMap<Json>> = if doc.sessions.get_view(key) is .Some(e) { .Some(e.to_owned()) } else { .None }
+    match a.expected_generation {
+        .Keep => {}
+        .Clear => {
+            if key_generation(key, doc.sessions.get_view(key), doc.meta) != "a:${key_digest(key)}:0" {
+                return false
+            }
+        }
+        .Set(g) => {
+            if key_generation(key, doc.sessions.get_view(key), doc.meta) != g {
+                return false
+            }
+        }
+    }
+    let existing_id: Option<str> = if existing is .Some(e) { obj_str(e, "claudeSessionId") } else { .None }
+    let session_id_changed = existing_id is .Some(id) && id != a.claude_session_id
+    if a.source_transcript is .Some(src) {
+        let matches = existing_id is .Some(id) && src.session_id == id
+        if !session_id_changed || !matches {
+            fail StoreInputError { why: "sourceTranscript.sessionId must match the replaced claudeSessionId" }
+        }
+    }
+
+    // Prune only mappings that are not route authorities. When the bound
+    // cannot admit this write, the whole CAS is rejected.
+    let protected = route_mapping_keys(doc.meta)
+    let _ = protected.insert(key.clone())
+    let count_after = doc.sessions.len() + if existing.is_some() { 0 } else { 1 }
+    let remove_count: u64 = if count_after > limits.max_sessions { count_after - limits.max_sessions } else { 0 }
+    let removable = removable_by_age(doc.sessions, protected)
+    if removable.len() < remove_count {
+        return false
+    }
+
+    let entry = build_stored_entry(existing, move a, session_id_changed)
+    doc.sessions.set(key, entry)
+    let victims = removable.slice(0, remove_count)
+    let _ = doc.sessions.delete_all(victims.clone())
+    for v in victims {
+        advance_key_slot(v, mut doc.meta)?
+    }
+    let .Some(stored) = doc.sessions.get_view(key) else {
+        return false
+    }
+    let g = stored_session_generation(stored, key)
+    refresh_routes_for(mut doc.meta, key, g)?
+    generation = .Some(g)
+    true
+}
+
+/// The entry object `storeSharedSession` writes, in its field order.
+priv fn build_stored_entry(existing: Option<JsMap<Json>>, move a: StoreSessionArgs, session_id_changed: bool) -> JsMap<Json> needs { SessionEnv } {
+    let has_existing = existing.is_some()
+    let ex: JsMap<Json> = existing ?? JsMap.new()
+    let now = SessionEnv.now_ms()
+    let o: JsMap<Json> = JsMap.new()
+    o.set("claudeSessionId", .Str(a.claude_session_id.clone()))
+    let revision = obj_num(ex, "revision") ?? 0.0
+    o.set("revision", .Num(revision + 1.0))
+    o.set("generationId", .Str(SessionEnv.uuid()))
+    let created = if ex.get_view("createdAt") is .Some(c) && c.truthy() { c.to_owned() } else { Json.Num(now) }
+    o.set("createdAt", created)
+    o.set("lastUsedAt", .Num(now))
+    let count = if a.message_count is .Some(n) { Json.Num(n) } else { field_clone(ex, "messageCount") ?? Json.Num(0.0) }
+    o.set("messageCount", count)
+    let lineage: Option<Json> = match move a.lineage_hash {
+        .Some(h) => .Some(Json.Str(h))
+        .None => field_clone(ex, "lineageHash")
+    }
+    set_some(mut o, "lineageHash", move lineage)
+    let client: Option<Json> = match move a.client_lineage_hash {
+        .Keep => field_clone(ex, "clientLineageHash")
+        .Clear => .None
+        .Set(h) => .Some(Json.Str(h))
+    }
+    set_some(mut o, "clientLineageHash", move client)
+    let resume: Option<Json> = match move a.resume_context_hash {
+        .Keep => if session_id_changed { .None } else { field_clone(ex, "resumeContextHash") }
+        .Clear => .None
+        .Set(h) => .Some(Json.Str(h))
+    }
+    set_some(mut o, "resumeContextHash", move resume)
+    let hashes: Option<Json> = match move a.message_hashes {
+        .Some(h) => .Some(json_strs(h))
+        .None => field_clone(ex, "messageHashes")
+    }
+    set_some(mut o, "messageHashes", move hashes)
+    let blocks: Option<Json> = match move a.message_block_hashes {
+        .Some(h) => .Some(json_str_rows(h))
+        .None => field_clone(ex, "messageBlockHashes")
+    }
+    set_some(mut o, "messageBlockHashes", move blocks)
+    let uuids: Option<Json> = match move a.sdk_message_uuids {
+        .Some(u) => .Some(json_opt_strs(u))
+        .None => field_clone(ex, "sdkMessageUuids")
+    }
+    set_some(mut o, "sdkMessageUuids", move uuids)
+    let assistant: Option<Json> = match move a.passthrough_tool_call_assistant_uuid {
+        .Keep => field_clone(ex, "passthroughToolCallAssistantUuid")
+        .Clear => .None
+        .Set(u) => .Some(Json.Str(u))
+    }
+    set_some(mut o, "passthroughToolCallAssistantUuid", move assistant)
+    let ids: Option<Json> = match move a.passthrough_tool_call_ids {
+        .Keep => field_clone(ex, "passthroughToolCallIds")
+        .Clear => .None
+        .Set(v) => .Some(json_strs(v))
+    }
+    set_some(mut o, "passthroughToolCallIds", move ids)
+    let usage: Option<Json> = match move a.context_usage {
+        .Some(u) => .Some(u)
+        .None => field_clone(ex, "contextUsage")
+    }
+    set_some(mut o, "contextUsage", move usage)
+    let arg_current: Option<Json> = match move a.current_transcript {
+        .Some(l) => .Some(l.to_json())
+        .None => .None
+    }
+    let arg_source: Option<Json> = match move a.source_transcript {
+        .Some(l) => .Some(l.to_json())
+        .None => .None
+    }
+    let stored_current = field_clone(ex, "currentTranscript")
+    let resolved_current: Option<Json> = if session_id_changed {
+        arg_current
+    } else if stored_current.is_some() {
+        stored_current.clone()
+    } else {
+        arg_current
+    }
+    let previous_transcript: Option<Json> = if session_id_changed {
+        if stored_current.is_some() { stored_current } else { arg_source }
+    } else {
+        field_clone(ex, "previousTranscript")
+    }
+    set_some(mut o, "currentTranscript", move resolved_current)
+    set_some(mut o, "previousTranscript", move previous_transcript)
+    let previous_id: Option<str> = if session_id_changed {
+        obj_str(ex, "claudeSessionId")
+    } else if has_existing {
+        obj_str(ex, "previousClaudeSessionId")
+    } else {
+        .None
+    }
+    if previous_id is .Some(p) && !p.is_empty() {
+        o.set("previousClaudeSessionId", .Str(p.clone()))
+    }
+    o
+}
+
+// --- attachSharedTranscriptLocator ---
+
+priv fn same_locator(stored: Option<view Json>, l: TranscriptLocator) -> bool {
+    let .Some(j) = stored else {
+        return false
+    }
+    (j.str_field("sessionId") is .Some(s) && s == l.session_id)
+        && (j.str_field("configDir") is .Some(c) && c == l.config_dir)
+        && j.str_field("projectDir") == l.project_dir
+        && j.str_field("lifecycleGeneration") == l.lifecycle_generation
+}
+
+/// The mutator of `attachSharedTranscriptLocator`. `generation` receives the
+/// API result even when nothing is written (an identical locator).
+pub fn attach_shared_transcript_locator(mut doc: StoreDocument, key: str, expected_claude_session_id: str, l: TranscriptLocator, expected_generation: Option<str>, mut generation: Option<str>) -> bool needs { SessionEnv } fails { SlotExhausted } {
+    if is_priority_rollback_mapping(doc.meta, key) {
+        return false
+    }
+    let .Some(existing_view) = doc.sessions.get_view(key) else {
+        return false
+    }
+    let existing = existing_view.to_owned()
+    if (obj_str(existing, "claudeSessionId") ?? "") != expected_claude_session_id {
+        return false
+    }
+    let current_generation = stored_session_generation(existing, key)
+    if expected_generation is .Some(g) && current_generation != g {
+        return false
+    }
+    if same_locator(existing.get_view("currentTranscript"), l) {
+        generation = .Some(current_generation)
+        return false
+    }
+    // `{ ...existing, currentTranscript, revision, generationId }`: present
+    // keys keep their position, absent ones are appended in that order.
+    let attached = existing.clone()
+    attached.set("currentTranscript", l.to_json())
+    let revision = obj_num(attached, "revision") ?? 0.0
+    attached.set("revision", .Num(revision + 1.0))
+    attached.set("generationId", .Str(SessionEnv.uuid()))
+    let g = stored_session_generation(attached, key)
+    doc.sessions.set(key, attached)
+    refresh_routes_for(mut doc.meta, key, g)?
+    generation = .Some(g)
+    true
+}
+
+// --- evictSharedSession and clearSharedSessions ---
+
+/// The mutator of `evictSharedSession`. `evicted` receives the API result:
+/// absence is an idempotent success.
+pub fn evict_shared_session(mut doc: StoreDocument, key: str, expected_generation: Option<str>, mut evicted: bool) -> bool fails { SlotExhausted } {
+    let .Some(existing) = doc.sessions.get_view(key) else {
+        evicted = true
+        return false
+    }
+    if expected_generation is .Some(g) && stored_session_generation(existing, key) != g {
+        return false
+    }
+    if is_priority_rollback_mapping(doc.meta, key) {
+        return false
+    }
+    let _ = doc.sessions.delete(key)
+    advance_key_slot(key, mut doc.meta)?
+    evicted = true
+    true
+}
+
+/// The mutator of `clearSharedSessions`.
+pub fn clear_shared_sessions(mut doc: StoreDocument) -> bool fails { SlotExhausted } {
+    let keys = doc.sessions.keys()
+    doc.sessions = JsMap.new()
+    for k in keys {
+        advance_key_slot(k, mut doc.meta)?
+    }
+    if doc.meta.is_priority() {
+        let routes = doc.meta.priority_assignments.keys()
+        for r in routes {
+            let _ = doc.meta.priority_assignments.delete(r)
+            let _ = doc.meta.priority_rollback_mappings.delete(r)
+            advance_key_slot(priority_generation_key(r), mut doc.meta)?
+        }
+        let attempts = doc.meta.priority_attempts.keys()
+        for r in attempts {
+            let _ = doc.meta.priority_attempts.delete(r)
+            advance_key_slot("priority-attempt:$r", mut doc.meta)?
+        }
+    }
+    true
+}
+
+// --- Profile copies (bookkeeping/profileCopies.ts) ---
+
+/// `ProfileCopyPruneOptions` without the activity callback, which callers
+/// pass to [[select_profile_copies]] directly.
+pub struct ProfileCopyPruneOptions {
+    pub profile_ids: Vec<str>
+    pub grace_ms: f64
+    pub max_unpinned_transcripts: u64
+}
+
+/// `ProfileCopy`.
+pub struct ProfileCopy {
+    pub key: str
+    pub last_used_at: f64
+    pub pinned_transcripts: u64
+}
+
+/// `profileConversationId(key, profileIds)`.
+pub fn profile_conversation_id(key: str, profile_ids: Set<str>) -> str {
+    if (try key.find(":")).ok() is .Some(sep) && sep > 0 {
+        let prefix: view str = key[0..sep]
+        if prefix != "default" && profile_ids.contains(prefix.to_owned()) {
+            let rest: view str = key[sep + 1..]
+            return rest.to_owned()
+        }
+    }
+    key.clone()
+}
+
+/// `selectProfileCopies(entries, protectedKeys, options, now)`.
+/// `is_active(conversation)` is `options.isConversationActive`.
+pub fn select_profile_copies(entries: Vec<ProfileCopy>, protected: Set<str>, options: ProfileCopyPruneOptions, now: f64, is_active: str -> bool) -> Vec<str> {
+    let profiles: Set<str> = Set.new()
+    for p in options.profile_ids {
+        let _ = profiles.insert(p.clone())
+    }
+    let group_names: Vec<str> = []
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..entries.len() {
+        let c = profile_conversation_id(entries[i].key, profiles)
+        if !groups.contains(c) {
+            group_names.push(c.clone())
+            groups.insert(c.clone(), [])
+        }
+        let members: Vec<u64> = groups.lookup(c) ?? []
+        members.push(i)
+        groups.insert(c.clone(), members)
+    }
+    let candidates: Vec<u64> = []
+    for name in group_names {
+        let members: Vec<u64> = groups.lookup(name) ?? []
+        if members.len() < 2 {
+            continue
+        }
+        let newest = members[0]
+        for m in members {
+            if entries[m].last_used_at > entries[newest].last_used_at {
+                newest = m
+            }
+        }
+        let superseded: Vec<u64> = []
+        for m in members {
+            if m != newest && !protected.contains(entries[m].key) && now - entries[m].last_used_at > options.grace_ms {
+                superseded.push(m)
+            }
+        }
+        if superseded.len() > 0 && !is_active(name) {
+            for m in superseded {
+                candidates.push(m)
+            }
+        }
+    }
+    candidates.sort_by { a, b =>
+        let x = entries[a].last_used_at
+        let y = entries[b].last_used_at
+        if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal }
+    }
+    let remaining = options.max_unpinned_transcripts
+    let out: Vec<str> = []
+    for c in candidates {
+        let pins = entries[c].pinned_transcripts
+        if pins > remaining {
+            continue
+        }
+        remaining -= pins
+        out.push(entries[c].key.clone())
+    }
+    out
+}
+
+/// `pinnedTranscriptCount(session)`.
+pub fn pinned_transcript_count(e: JsMap<Json>) -> u64 {
+    let count: u64 = 0
+    let id = obj_str(e, "claudeSessionId")
+    if e.get_view("currentTranscript") is .Some(t) && t.str_field("sessionId") is .Some(s) && id is .Some(c) && s == c {
+        count += 1
+    }
+    if e.get_view("previousTranscript") is .Some(t) {
+        let prev = obj_str(e, "previousClaudeSessionId")
+        if t.str_field("sessionId") == prev {
+            count += 1
+        }
+    }
+    count
+}
+
+/// `selectSupersededProfileCopies(document, options, now)`.
+pub fn select_superseded_profile_copies(doc: StoreDocument, options: ProfileCopyPruneOptions, now: f64, is_active: str -> bool) -> Vec<str> {
+    let protected = route_mapping_keys(doc.meta)
+    let entries: Vec<ProfileCopy> = []
+    for i in 0..doc.sessions.len() {
+        let e = doc.sessions.value_at(i)
+        entries.push(ProfileCopy {
+            key: doc.sessions.key_at(i).to_owned()
+            last_used_at: last_used_at(e)
+            pinned_transcripts: pinned_transcript_count(e)
+        })
+    }
+    select_profile_copies(entries, protected, options, now, is_active)
+}
+
+/// `listSupersededProfileConversations(options)`.
+pub fn list_superseded_profile_conversations(doc: StoreDocument, options: ProfileCopyPruneOptions, now: f64, is_active: str -> bool) -> Vec<str> {
+    let profiles: Set<str> = Set.new()
+    for p in options.profile_ids {
+        let _ = profiles.insert(p.clone())
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for k in select_superseded_profile_copies(doc, options, now, is_active) {
+        let c = profile_conversation_id(k, profiles)
+        if seen.insert(c.clone()) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// The mutator of `pruneSupersededProfileCopies`; `pruned` receives the count.
+pub fn prune_superseded_profile_copies(mut doc: StoreDocument, options: ProfileCopyPruneOptions, now: f64, is_active: str -> bool, mut pruned: u64) -> bool fails { SlotExhausted } {
+    let victims = select_superseded_profile_copies(doc, options, now, is_active)
+    pruned = victims.len()
+    if victims.is_empty() {
+        return false
+    }
+    let _ = doc.sessions.delete_all(victims.clone())
+    for k in victims {
+        advance_key_slot(k, mut doc.meta)?
+    }
+    true
+}

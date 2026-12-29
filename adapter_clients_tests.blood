@@ -1,0 +1,170 @@
+namespace blood_meridian.adapters
+
+// Ported from upstream src/__tests__/openai-adapter.test.ts,
+// jcode-adapter.test.ts, letta-adapter.test.ts, zed-adapter.test.ts and
+// polytoken-adapter-identity.test.ts. Values marked "Bun" were produced by
+// upstream's own functions under Bun with the same inputs.
+
+priv const CONV_A: str = "conv-6dc268b6-06cf-48f6-8706-46f45d4826a7"
+priv const CONV_B: str = "conv-4dc73925-f4f8-4379-a984-9ffe30e925da"
+priv const ZED_SYSTEM: str = "You are the Zed agent.\n\nThe current project contains the following root directories:\n\n- `C:\\workspaces\\project`"
+
+priv fn reminder_for(conv: str) -> str {
+    "<system-reminder>\n - **Conversation ID (also stored in `CONVERSATION_ID` env var)**: $conv\n</system-reminder>"
+}
+
+priv fn msgs(move ms: Vec<std.json.Value>) -> std.json.Value {
+    obj([("messages", jlist(move ms))])
+}
+
+test "openai adapter shares OpenCode's tool identity and adds x-session-id" {
+    let a = Adapter.builtin(.OpenAi)
+    let o = Adapter.builtin(.OpenCode)
+    assert a.name == "openai"
+    assert a.mcp_server_name() == o.mcp_server_name()
+    assert a.core_tool_names() == o.core_tool_names()
+    assert a.blocked_builtin_tools() == o.blocked_builtin_tools()
+    assert a.allowed_mcp_tools() == o.allowed_mcp_tools()
+    assert a.session_id(hdrs([("x-session-affinity", "affinity-key")]), .Null) == .Some("affinity-key")
+    assert a.session_id(hdrs([("x-opencode-session", "opencode-key")]), .Null) == .Some("opencode-key")
+    assert a.session_id(Headers.new(), .Null).is_none()
+    assert a.session_id(hdrs([("x-session-id", "generic-key")]), .Null) == .Some("generic-key")
+    assert a.session_id(hdrs([("x-session-id", "generic-key"), ("x-opencode-session", "oc")]), .Null) == .Some("oc")
+    assert a.session_id(hdrs([("x-session-id", "")]), .Null).is_none()
+    assert a.session_id(hdrs([("x-session-id", "  ")]), .Null).is_none()
+    assert o.session_id(hdrs([("x-session-id", "generic-key")]), .Null).is_none()
+}
+
+test "deriveToolLoopSessionId matches upstream (Bun)" {
+    let b = j(r#"{"messages":[{"role":"system","content":"s"},{"role":"user","content":[{"type":"text","text":"go"},{"type":"image_url"},{"type":"text","text":"now"}]},{"role":"assistant","tool_calls":[{"id":"call_1"}]},{"role":"tool","tool_call_id":"call_1"}]}"#)
+    assert derive_tool_loop_session_id(b) == .Some("tool-loop:4447c7ba7e92624d")
+    assert derive_tool_loop_session_id(j(r#"{"messages":[{"role":"tool","tool_call_id":"t9"}]}"#)) == .Some("tool-loop:d68c2acdcca7eeb8")
+    assert derive_tool_loop_session_id(j(r#"{"messages":[{"role":"user","content":"hi"}]}"#)).is_none()
+    assert derive_tool_loop_session_id(.Null).is_none()
+}
+
+test "jcode session ids and working directory" {
+    assert normalize_jcode_session_id(.Some("session_local_123")) == .Some("session_local_123")
+    assert normalize_jcode_session_id(.Some(" session:local-123 ")) == .Some("session:local-123")
+    assert normalize_jcode_session_id(.Some(" ")).is_none()
+    assert normalize_jcode_session_id(.Some("bad session")).is_none()
+    assert normalize_jcode_session_id(.Some(rep("a", 257))).is_none()
+    assert normalize_jcode_session_id(.None).is_none()
+    assert extract_jcode_working_directory(obj([("system", jstr("Host: macOS\nWorking directory: /repo/project\nGit branch: main"))])) == .Some("/repo/project")
+    assert extract_jcode_working_directory(obj([("system", jstr("no directory marker"))])).is_none()
+    assert extract_jcode_working_directory(j(r#"{"system":[{"type":"text","text":"Host: macOS"},{"type":"text","text":"Working directory: /repo/blocks"}]}"#)) == .Some("/repo/blocks")
+    let a = Adapter.builtin(.Jcode)
+    assert a.session_id(hdrs([("x-jcode-session", " s1 ")]), .Null) == .Some("s1")
+    assert a.session_id(hdrs([("x-jcode-session", "bad id")]), .Null).is_none()
+    // jcode keeps OpenCode's client cwd parse (the `<env>` block).
+    assert a.extract_client_working_directory(obj([("system", jstr("<env>\n  Working directory: /e\n</env>"))])) == .Some("/e")
+}
+
+test "letta conversation ids" {
+    assert normalize_letta_conversation_id(.Some(CONV_A)) == .Some(CONV_A)
+    assert normalize_letta_conversation_id(.Some("  CONV-6DC268B6-06CF-48F6-8706-46F45D4826A7  ")) == .Some(CONV_A)
+    assert normalize_letta_conversation_id(.None).is_none()
+    assert normalize_letta_conversation_id(.Some("")).is_none()
+    assert normalize_letta_conversation_id(.Some("conv-not-a-uuid")).is_none()
+    assert normalize_letta_conversation_id(.Some("agent-659724ce-6392-43c6-af75-d189559cbdae")).is_none()
+    assert normalize_letta_conversation_id(.Some("default")).is_none()
+    assert extract_letta_conversation_id(msgs([user_str("${reminder_for(CONV_A)}\nhello")])) == .Some(CONV_A)
+    let blocks = obj([("role", jstr("user")), ("content", jlist([txt(reminder_for(CONV_A)), txt("hello")]))])
+    assert extract_letta_conversation_id(msgs([blocks])) == .Some(CONV_A)
+    let newest = msgs([user_str("${reminder_for(CONV_A)}\nfirst"), obj([("role", jstr("assistant")), ("content", jstr("ok"))]), user_str("${reminder_for(CONV_B)}\nsecond")])
+    assert extract_letta_conversation_id(newest) == .Some(CONV_B)
+    let opening = msgs([user_str("${reminder_for(CONV_A)}\nfirst"), user_str("second")])
+    assert extract_letta_conversation_id(opening) == .Some(CONV_A)
+    let assistant_only = msgs([obj([("role", jstr("assistant")), ("content", jstr(reminder_for(CONV_A)))])])
+    assert extract_letta_conversation_id(assistant_only).is_none()
+    assert extract_letta_conversation_id(msgs([user_str("<system-reminder>Please look at $CONV_A</system-reminder>")])).is_none()
+    assert extract_letta_conversation_id(msgs([user_str("Please investigate **Conversation ID (also stored in `CONVERSATION_ID` env var)**: $CONV_A")])).is_none()
+    assert extract_letta_conversation_id(msgs([user_str("<system-reminder>\n - **Agent ID**: x\n</system-reminder>")])).is_none()
+    assert extract_letta_conversation_id(.Null).is_none()
+    assert extract_letta_conversation_id(j("{}")).is_none()
+    assert extract_letta_conversation_id(j(r#"{"messages":"not an array"}"#)).is_none()
+    assert extract_letta_conversation_id(j(r#"{"messages":[null,123,[]]}"#)).is_none()
+    let a = Adapter.builtin(.Letta)
+    let body = msgs([user_str(reminder_for(CONV_A))])
+    assert a.session_id(hdrs([(LETTA_CONVERSATION_HEADER, CONV_A)]), .Null) == .Some(CONV_A)
+    assert a.session_id(Headers.new(), body) == .Some(CONV_A)
+    assert a.session_id(hdrs([(LETTA_CONVERSATION_HEADER, "garbage")]), body) == .Some(CONV_A)
+    assert detect_adapter(hdrs([("user-agent", "OpenAI/JS 6.48.0")]), AdapterEnv {}).name != "letta"
+}
+
+test "zed adapter identity, auxiliary shape and directories" {
+    assert is_zed_user_agent(.Some("Zed/1.25.3 (windows; x86_64)"))
+    assert !is_zed_user_agent(.Some("Zedd/1.0"))
+    assert !is_zed_user_agent(.None)
+    assert normalize_zed_session_id(.Some("thread-8c7c0fce-9eba-43c4-b883-49534fa4bd2e")) == .Some("thread-8c7c0fce-9eba-43c4-b883-49534fa4bd2e")
+    assert normalize_zed_session_id(.Some(" t:1 ")) == .Some("t:1")
+    assert normalize_zed_session_id(.Some("bad id")).is_none()
+    assert normalize_zed_session_id(.Some(rep("a", 257))).is_none()
+    // A non-string `prompt_cache_key` is ignored.
+    assert extract_zed_session_id(j(r#"{"prompt_cache_key":42}"#)).is_none()
+    assert extract_zed_session_id(j(r#"{"prompt_cache_key":"thread-1","messages":[]}"#)) == .Some("thread-1")
+    assert extract_zed_session_id(j(r#"{"messages":[]}"#)).is_none()
+    assert extract_zed_session_id(.Null).is_none()
+    let z = Adapter.builtin(.Zed)
+    assert z.session_id(hdrs([(ZED_SESSION_HEADER, "thread-1")]), j(r#"{"prompt_cache_key":"thread-2"}"#)) == .Some("thread-1")
+    assert z.session_id(Headers.new(), j(r#"{"prompt_cache_key":"thread-2"}"#)) == .Some("thread-2")
+    assert z.session_id(hdrs([(ZED_SESSION_HEADER, "bad id")]), j("{}")).is_none()
+    assert z.is_auxiliary_request(Headers.new(), j(r#"{"messages":[]}"#)) == .Some(true)
+    assert z.is_auxiliary_request(Headers.new(), j(r#"{"system":""}"#)) == .Some(true)
+    assert z.is_auxiliary_request(Headers.new(), obj([("system", jstr(ZED_SYSTEM))])) == .Some(false)
+    assert z.is_auxiliary_request(Headers.new(), obj([("system", jlist([txt(ZED_SYSTEM)]))])) == .Some(false)
+    let env = AdapterEnv { neutral_working_directory: .Some("/cfg/workdir") }
+    assert z.extract_working_directory(obj([("system", jstr(ZED_SYSTEM))]), env) == .Some("/cfg/workdir")
+    assert extract_zed_root_directory(obj([("system", jstr(ZED_SYSTEM))])) == .Some("C:\\workspaces\\project")
+    assert extract_zed_root_directory(j(r#"{"system":[{"type":"text","text":"root directories:\n\n- `/first`\n- `/second`"}]}"#)) == .Some("/first")
+    assert extract_zed_root_directory(j(r#"{"system":"no roots here"}"#)).is_none()
+    assert extract_zed_root_directory(j("{}")).is_none()
+    assert z.extract_client_working_directory(obj([("system", jstr(ZED_SYSTEM))])) == .Some("C:\\workspaces\\project")
+    assert extract_zed_system_text(j(r#"{"system":"a"}"#)) == "a"
+    assert extract_zed_system_text(j(r#"{"system":[{"type":"text","text":"a"},{"type":"image"},{"type":"text","text":"b"}]}"#)) == "a\nb"
+    assert extract_zed_system_text(j("{}")) == ""
+    assert z.uses_passthrough(AdapterEnv {}) == .Some(true)
+    assert z.setting_sources() == .Some([])
+    assert z.supports_thinking() == .Some(true)
+    assert z.should_track_file_changes() == .Some(false)
+}
+
+test "polytoken adapter identity" {
+    let p = Adapter.builtin(.Polytoken)
+    assert p.name == "polytoken" && p.mcp_server_name() == "polytoken"
+    assert p.session_id(hdrs([("x-polytoken-session", "native-1")]), .Null) == .Some("native-1")
+    assert p.session_id(hdrs([("x-polytoken-conversation", " conv-1 "), ("x-polytoken-session", "s")]), .Null) == .Some("conv-1")
+    assert p.session_id(hdrs([("x-polytoken-conversation", "  "), ("x-polytoken-session", "legacy")]), .Null) == .Some("legacy")
+    assert p.session_id(hdrs([("x-opencode-session", "o"), ("x-session-affinity", "a"), ("x-litellm-session-id", "l")]), .Null).is_none()
+    assert p.session_id(hdrs([("x-polytoken-session", "  ")]), .Null).is_none()
+    let title = j(r#"{"tools":[{"name":"_infer_title"}],"system":"You summarize the conversation so far into a short session title. Respond ONLY by calling the provided tool with a single `title` string. More."}"#)
+    // Bun: upstream's key for this title request.
+    assert p.session_id(hdrs([("x-polytoken-conversation", " thread ")]), title) == .Some("polytoken-title:39200d1e8a8dbbb6d7bcea51e02b99f062d32a5f83151e8c5a9fab79576245dd")
+    assert p.session_id(hdrs([("x-polytoken-conversation", "thread")]), j(r#"{"tools":[{"name":"_infer_title"},{"name":"x"}]}"#)) == .Some("thread")
+    assert p.session_id(Headers.new(), title).is_none()
+    let h = hdrs([("x-polytoken-session", "native-1"), ("x-opencode-agent-mode", "subagent")])
+    assert p.agent_mode(h).is_none() && p.parent_session_id(h, .Null).is_none()
+    assert p.routing_turn_identity(h, AdapterEnv {}).is_none()
+    assert p.canonicalize_messages_for_lineage([]).is_none()
+    assert p.normalize_content(.Some(jstr("hello"))) == normalize_content(.Some(jstr("hello")))
+    let body = obj([("system", jstr("Primary working directory: /x"))])
+    assert p.extract_working_directory(body, AdapterEnv {}).is_none()
+    assert p.extract_client_working_directory(body).is_none()
+    assert p.client_environment_may_differ_from_proxy()
+    assert !p.runs_concurrent_turns_per_session_key()
+    assert (p.build_sdk_agents(body, []) ?? AgentDefs.new()).len() == 0
+    assert p.build_sdk_hooks(AgentDefs.new()).is_none()
+    assert p.system_context_addendum(AgentDefs.new()) == .Some("")
+}
+
+test "pi extended-context bench parent (Bun)" {
+    let pi = Adapter.builtin(.Pi)
+    let h = hdrs([("x-meridian-source", "fork-side-call"), ("x-parent-session-id", " p1 "), ("x-session-affinity", "s1")])
+    assert pi.bench_parent_session_id(h, j("{}")) == .Some("p1")
+    let same = hdrs([("x-meridian-source", "fork-side-call"), ("x-parent-session-id", "s1"), ("x-session-affinity", "s1")])
+    assert pi.bench_parent_session_id(same, j("{}")).is_none()
+    assert Adapter.builtin(.OpenCode).bench_parent_session_id(h, j("{}")).is_none()
+    assert pi.is_auxiliary_request(hdrs([("x-session-affinity", "s1"), ("x-claude-code-session-id", "s1:side:abc")]), j("{}")) == .Some(true)
+    assert pi.is_auxiliary_request(hdrs([("x-session-affinity", "s1~fork"), ("x-claude-code-session-id", "s1:side:abc")]), j("{}")) == .Some(true)
+    assert pi.is_auxiliary_request(hdrs([("x-session-affinity", "s2"), ("x-claude-code-session-id", "s1:side:abc")]), j("{}")) == .Some(false)
+}

@@ -1,0 +1,86 @@
+namespace blood_meridian.session
+
+// The clock and the UUID source of every store mutation, as a service, so
+// tests run the same code against a deterministic layer. Meridian reads
+// `Date.now()` and `randomUUID()` directly; these are their stand-ins.
+
+/// Wall time and fresh tokens for the session store.
+pub service SessionEnv {
+    /// `Date.now()`: whole milliseconds since the Unix epoch.
+    fn now_ms() -> f64;
+    /// `crypto.randomUUID()`: a lowercase random (v4) UUID.
+    fn uuid() -> str;
+}
+
+/// Steers [[SessionEnv.Test]].
+pub service SessionEnv.TestControl {
+    fn set_now(ms: f64);
+}
+
+/// The host clock and random source.
+pub layer SessionEnv.Live: SessionEnv needs { std.sys.Clock, std.sys.Random } {
+    fn now_ms() -> f64 {
+        let ns = std.sys.Clock.wall().ns
+        (ns / 1_000_000).to_f64()
+    }
+    fn uuid() -> str {
+        let u = std.Uuid.v4() catch {
+            std.os.Errno { .. } => std.Uuid.nil()
+        }
+        u.text()
+    }
+}
+
+priv struct EnvTestState {
+    now: f64
+    next: u64
+}
+
+priv fn env_test_now(s: view std.sync.Shared<std.sync.Mutex<EnvTestState>>) -> f64 {
+    std.sync.Shared.with_mutex(s) { st => st.now }
+}
+
+priv fn env_test_set_now(s: view std.sync.Shared<std.sync.Mutex<EnvTestState>>, ms: f64) {
+    std.sync.Shared.with_mutex(s) { st => st.now = ms }
+}
+
+priv fn env_test_next(s: view std.sync.Shared<std.sync.Mutex<EnvTestState>>) -> u64 {
+    std.sync.Shared.with_mutex(s) { st =>
+        st.next += 1
+        st.next
+    }
+}
+
+/// The `n`th deterministic v4 UUID: `00000000-0000-4000-8000-<n as 12 hex>`.
+pub fn test_uuid(n: u64) -> str {
+    let out: str = "00000000-0000-4000-8000-"
+    let digits: str = ""
+    let v = n
+    for _ in 0..12 {
+        let d: str = ""
+        let nib = v % 16
+        let c: u8 = if nib < 10 { '0' + nib.to_u8() } else { 'a' + (nib - 10).to_u8() }
+        push_code_point(mut d, c.to_u32())
+        d.push(digits)
+        digits = d
+        v = v / 16
+    }
+    out.push(digits)
+    out
+}
+
+/// A deterministic environment: the clock reads 1767225600000 (2026-01-01)
+/// until set, and `uuid()` counts up through [[test_uuid]].
+pub layer SessionEnv.Test: SessionEnv, SessionEnv.TestControl {
+    let state: std.sync.Shared<std.sync.Mutex<EnvTestState>> =
+        std.sync.Shared.new_mutex<EnvTestState>(EnvTestState { now: 1767225600000.0, next: 0 })
+    fn now_ms() -> f64 {
+        env_test_now(state)
+    }
+    fn uuid() -> str {
+        test_uuid(env_test_next(state))
+    }
+    fn set_now(ms: f64) {
+        env_test_set_now(state, ms)
+    }
+}

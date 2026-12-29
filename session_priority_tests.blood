@@ -1,0 +1,297 @@
+namespace blood_meridian.session
+
+// Ports of upstream/src/__tests__/priority-session-store.test.ts (store API
+// variants), plus a byte comparison against the v3 files Meridian wrote in
+// docs/session-reference/gen.ts.
+
+priv const HUMAN_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const HUMAN_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn route_generation(doc: StoreDocument, route: str) -> str {
+    lookup_priority_assignment(doc, route).generation
+}
+
+priv fn claim(mut doc: StoreDocument, route: str, turn: Option<PriorityAttemptTurn>, limits: StoreLimits) -> Option<str> needs { SessionEnv } {
+    let token = SessionEnv.uuid()
+    let claimed = false
+    let expected = route_generation(doc, route)
+    let _ = claim_priority_attempt(mut doc, route, expected, turn, token, limits, mut claimed) catch {
+        _ => false
+    }
+    if claimed { .Some(token) } else { .None }
+}
+
+priv fn turn(id: str, at: u64) -> Option<PriorityAttemptTurn> {
+    .Some(PriorityAttemptTurn { turn_id: id.clone(), issued_at: at })
+}
+
+priv fn settle(mut doc: StoreDocument, route: str, token: str, block: bool) -> bool needs { SessionEnv } {
+    let settled = false
+    let how: AttemptSettlement = if block { .Block } else { .Release }
+    let _ = settle_priority_attempt(mut doc, route, token, how, mut settled) catch {
+        _ => false
+    }
+    settled
+}
+
+priv fn atomic_publish(mut doc: StoreDocument, route: str, mapping_key: str, profile: str, sdk: str, digest: str, issued_at: u64, owner: Option<str>, limits: StoreLimits) -> Option<PriorityStoreResult> needs { SessionEnv } {
+    let mapping_generation = key_generation(mapping_key, doc.sessions.get_view(mapping_key), doc.meta)
+    let args = PriorityStoreArgs {
+        key: mapping_key.clone()
+        claude_session_id: sdk.clone()
+        message_count: 1.0
+        lineage_hash: "lineage-$sdk"
+        message_hashes: ["message-$sdk"]
+        message_block_hashes: [["block-$sdk"]]
+        expected_mapping_generation: mapping_generation
+        attempt_owner_token: owner.clone()
+        priority: PriorityPublication {
+            route_key: route.clone()
+            profile_id: profile.clone()
+            last_human_turn_digest: digest.clone()
+            last_human_turn_issued_at: issued_at
+            expected_assignment_generation: route_generation(doc, route)
+        }
+    }
+    let result: Option<PriorityStoreResult> = .None
+    let _ = store_shared_session_and_priority_assignment(mut doc, args, limits, mut result) catch {
+        _ => false
+    }
+    result
+}
+
+priv fn finalize(mut doc: StoreDocument, a: PriorityFinalizeArgs) -> bool needs { SessionEnv } {
+    let done = false
+    let _ = finalize_shared_session_and_priority_assignment(mut doc, a, StoreLimits {}, mut done) catch {
+        _ => false
+    }
+    done
+}
+
+priv fn rollback(mut doc: StoreDocument, key: str, route: str, p: PriorityStoreResult) -> bool needs { SessionEnv } {
+    let result: Option<PriorityRollbackResult> = .None
+    let args = PriorityRollbackArgs {
+        key: key.clone()
+        route_key: route.clone()
+        expected_mapping_generation: p.mapping_generation.clone()
+        expected_assignment_generation: p.assignment_generation.clone()
+        previous_mapping: p.previous_mapping.clone()
+        previous_assignment: p.previous_assignment.clone()
+    }
+    let _ = rollback_shared_session_and_priority_assignment(mut doc, args, false, false, mut result) catch {
+        _ => false
+    }
+    result.is_some()
+}
+
+priv fn attempt_of(doc: StoreDocument, route: str) -> Option<PriorityAttempt> {
+    lookup_priority_assignment(doc, route).attempt
+}
+
+test "priority-session-store.test.ts: blocks same-turn replay after exposure and clears only at exact terminal finalization" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let limits = StoreLimits {}
+        let first = claim(mut doc, "attempt-route", turn(HUMAN_A, 1900000000), limits) ?? ""
+        assert !first.is_empty()
+        assert settle(mut doc, "attempt-route", first, true)
+        let blocked = attempt_of(doc, "attempt-route") ?? PriorityAttempt { blocked: false, blocked_turn_digest: .None, blocked_turn_issued_at: .None, pending_turn_digest: .None, pending_turn_issued_at: .None, owner_token: .None, generation_id: "", updated_at: 0 }
+        assert blocked.blocked && blocked.blocked_turn_digest == .Some(HUMAN_A) && blocked.blocked_turn_issued_at == .Some(1900000000) && blocked.owner_token.is_none()
+        assert claim(mut doc, "attempt-route", turn(HUMAN_A, 1900000000), limits).is_none()
+        assert claim(mut doc, "attempt-route", .None, limits).is_none()
+        let newer = claim(mut doc, "attempt-route", turn(HUMAN_B, 1900000001), limits) ?? ""
+        assert !newer.is_empty()
+        assert settle(mut doc, "attempt-route", newer, false)
+        let after = attempt_of(doc, "attempt-route")
+        assert after is .Some(a) && a.blocked && a.blocked_turn_digest == .Some(HUMAN_A) && a.owner_token.is_none()
+        let final_claim = claim(mut doc, "attempt-route", turn(HUMAN_B, 1900000001), limits) ?? ""
+        assert !final_claim.is_empty()
+        let .Some(published) = atomic_publish(mut doc, "attempt-route", "work:attempt-route", "work", "sdk-attempt-route", HUMAN_B, 1900000001, .Some(final_claim.clone()), limits) else {
+            assert false
+            return
+        }
+        assert attempt_of(doc, "attempt-route") is .Some(a) && a.owner_token == .Some(final_claim.clone())
+        assert finalize(mut doc, PriorityFinalizeArgs {
+            key: "work:attempt-route"
+            route_key: "attempt-route"
+            expected_mapping_generation: published.mapping_generation
+            expected_assignment_generation: published.assignment_generation
+            attempt_owner_token: .Some(final_claim)
+        })
+        assert attempt_of(doc, "attempt-route").is_none()
+    }
+}
+
+test "priority-session-store.test.ts: bounds unresolved attempt claims without evicting an active blocker" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let limits = StoreLimits { max_priority_attempts: 1 }
+        let first = claim(mut doc, "attempt-cap-1", turn(HUMAN_A, 1900000000), limits) ?? ""
+        assert settle(mut doc, "attempt-cap-1", first, true)
+        assert claim(mut doc, "attempt-cap-2", turn(HUMAN_B, 1900000001), limits).is_none()
+        assert attempt_of(doc, "attempt-cap-1") is .Some(a) && a.blocked
+    }
+}
+
+test "priority-session-store.test.ts: restores both authorities after a canceled promotion" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let limits = StoreLimits {}
+        let g: Option<str> = .None
+        let _ = store_shared_session(mut doc, StoreSessionArgs { key: "work:conversation-3", claude_session_id: "sdk-work-old" }, limits, mut g)?
+        assert atomic_publish(mut doc, "conversation-3", "personal:conversation-3", "personal", "sdk-personal", HUMAN_A, 1900000000, .None, limits).is_some()
+        let .Some(promotion) = atomic_publish(mut doc, "conversation-3", "work:conversation-3", "work", "sdk-work-new", HUMAN_B, 1900000000, .None, limits) else {
+            assert false
+            return
+        }
+        assert rollback(mut doc, "work:conversation-3", "conversation-3", promotion)
+        assert match lookup_shared_session(doc, "work:conversation-3") {
+            .Found { session, .. } => obj_str(session, "claudeSessionId") == .Some("sdk-work-old")
+            .Missing { .. } => false
+        }
+        let route = lookup_priority_assignment(doc, "conversation-3")
+        assert route.assignment is .Some(a) && a.profile_id == "personal" && a.mapping_key == "personal:conversation-3" && a.last_human_turn_digest == HUMAN_A
+    }
+}
+
+test "priority-session-store.test.ts: blocks every ordinary mutation of an exact rollback mapping (store API)" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let limits = StoreLimits {}
+        assert atomic_publish(mut doc, "protected-rollback", "personal:protected-rollback", "personal", "sdk-protected-personal", HUMAN_A, 1900000000, .None, limits).is_some()
+        let .Some(promotion) = atomic_publish(mut doc, "protected-rollback", "work:protected-rollback", "work", "sdk-protected-work", HUMAN_B, 1900000000, .None, limits) else {
+            assert false
+            return
+        }
+        let before = serialize_store(doc)
+        let g: Option<str> = .None
+        assert !store_shared_session(mut doc, StoreSessionArgs { key: "personal:protected-rollback", claude_session_id: "sdk-mutated" }, limits, mut g)?
+        assert atomic_publish(mut doc, "other-route", "personal:protected-rollback", "personal", "sdk-mutated", HUMAN_A, 1900000000, .None, limits).is_none()
+        let l = TranscriptLocator { session_id: "sdk-protected-personal", config_dir: "/tmp/x" }
+        assert !attach_shared_transcript_locator(mut doc, "personal:protected-rollback", "sdk-protected-personal", l, .None, mut g)?
+        assert serialize_store(doc) == before
+        assert rollback(mut doc, "work:protected-rollback", "protected-rollback", promotion)
+        let route = lookup_priority_assignment(doc, "protected-rollback")
+        let mapping = key_generation("personal:protected-rollback", doc.sessions.get_view("personal:protected-rollback"), doc.meta)
+        assert route.assignment is .Some(a) && a.mapping_generation == mapping
+    }
+}
+
+test "priority-session-store.test.ts: makes repeated rollback a one-shot safe CAS with no second mutation" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let limits = StoreLimits {}
+        let .Some(p) = atomic_publish(mut doc, "once", "work:once", "work", "sdk-once", HUMAN_A, 1900000000, .None, limits) else {
+            assert false
+            return
+        }
+        let again = PriorityStoreResult {
+            mapping_generation: p.mapping_generation.clone()
+            assignment_generation: p.assignment_generation.clone()
+            previous_mapping: p.previous_mapping.clone()
+            previous_assignment: p.previous_assignment.clone()
+        }
+        assert rollback(mut doc, "work:once", "once", p)
+        let after = serialize_store(doc)
+        assert !rollback(mut doc, "work:once", "once", again)
+        assert serialize_store(doc) == after
+        assert lookup_priority_assignment(doc, "once").assignment.is_none()
+    }
+}
+
+/// Replaces random UUIDs and 13-digit millisecond timestamps, the only
+/// values that differ between two runs of the same mutation sequence.
+priv fn normalise_text(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if i + 36 <= n && looks_like_uuid(s, i) {
+            out.push("U")
+            i += 36
+            continue
+        }
+        if i + 13 <= n && digit_run(s, i) == 13 && (i == 0 || !is_ascii_digit(s.byte(i - 1))) {
+            out.push("T")
+            i += 13
+            continue
+        }
+        let j = i + 1
+        while j < n && !s.is_char_boundary(j) {
+            j += 1
+        }
+        let piece: view str = s[i..j]
+        out.push(piece)
+        i = j
+    }
+    out
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn digit_run(s: str, at: u64) -> u64 {
+    let k = at
+    while k < s.len() && is_ascii_digit(s.byte(k)) {
+        k += 1
+    }
+    k - at
+}
+
+priv fn looks_like_uuid(s: str, at: u64) -> bool {
+    for k in 0..36 {
+        let c = s.byte(at + k)
+        if k == 8 || k == 13 || k == 18 || k == 23 {
+            if c != '-' {
+                return false
+            }
+        } else if !std.enc.is_lower_hex_byte(c) {
+            return false
+        }
+    }
+    true
+}
+
+test "the store-v3 fixture sequence writes the bytes Meridian wrote (gen.ts)" {
+    provide { SessionEnv.Test } {
+        // Start from Meridian's v1 file, then claim, publish and finalize as
+        // gen.ts did.
+        let doc = parse_store_document(REF_STORE_V1)?
+        let limits = StoreLimits {}
+        let token = claim(mut doc, "route-1", turn(HUMAN_A, 1000), limits) ?? ""
+        let mapping_generation = key_generation("home:ses_beta", doc.sessions.get_view("home:ses_beta"), doc.meta)
+        let args = PriorityStoreArgs {
+            key: "home:ses_beta"
+            claude_session_id: "66666666-6666-4666-8666-666666666666"
+            message_count: 2.0
+            lineage_hash: "dddd"
+            message_hashes: ["x", "y"]
+            message_block_hashes: [["x0"], ["y0"]]
+            expected_mapping_generation: mapping_generation
+            attempt_owner_token: .Some(token.clone())
+            priority: PriorityPublication {
+                route_key: "route-1"
+                profile_id: "home"
+                last_human_turn_digest: HUMAN_A
+                last_human_turn_issued_at: 1000
+                expected_assignment_generation: route_generation(doc, "route-1")
+            }
+        }
+        let result: Option<PriorityStoreResult> = .None
+        assert store_shared_session_and_priority_assignment(mut doc, args, limits, mut result)?
+        assert normalise_text(serialize_store(doc)) == normalise_text(REF_STORE_V3_PENDING)
+        let .Some(p) = result else {
+            assert false
+            return
+        }
+        assert finalize(mut doc, PriorityFinalizeArgs {
+            key: "home:ses_beta"
+            route_key: "route-1"
+            expected_mapping_generation: p.mapping_generation
+            expected_assignment_generation: p.assignment_generation
+            attempt_owner_token: .Some(token)
+        })
+        assert normalise_text(serialize_store(doc)) == normalise_text(REF_STORE_V3)
+    }
+}

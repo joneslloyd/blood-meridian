@@ -1,0 +1,82 @@
+namespace blood_meridian.session
+
+// Expected hashes are Meridian's own (`computeLineageHash`,
+// `computeMessageHashes`, `computeMessageBlockHashes` in lineage.ts) for the
+// synthetic conversations in docs/session-reference/gen.ts.
+
+priv fn conversation(name: str) -> Vec<LineageMessage> {
+    let r = parse_json(REF_REFERENCE) ?? Json.Null
+    let convs = r.field("conversations") ?? Json.Null
+    let out: Vec<LineageMessage> = []
+    if convs.field(name) is .Some(Json.Arr(items)) {
+        for m in items {
+            out.push(LineageMessage { role: m.str_field("role") ?? "", content: m.field("content") })
+        }
+    }
+    out
+}
+
+priv fn expected(name: str) -> Json {
+    let r = parse_json(REF_REFERENCE) ?? Json.Null
+    let l = r.field("lineage") ?? Json.Null
+    l.field(name) ?? Json.Null
+}
+
+priv fn strs(v: Vec<str>) -> str {
+    stringify(json_strs(v))
+}
+
+priv fn check_conversation(name: str) -> bool {
+    let msgs = conversation(name)
+    let e = expected(name)
+    let rows: Vec<Json> = []
+    for row in compute_message_block_hashes(msgs) {
+        rows.push(json_strs(row))
+    }
+    msgs.len() > 0
+        && compute_lineage_hash(msgs) == (e.str_field("history") ?? "")
+        && strs(compute_message_hashes(msgs)) == stringify(e.field("messages") ?? Json.Null)
+        && stringify(.Arr(rows)) == stringify(e.field("blocks") ?? Json.Null)
+}
+
+test "lineage hashes match Meridian for plain text and a single text block" {
+    assert check_conversation("plain")
+}
+
+test "lineage hashes match Meridian for reminders, tool calls, results, thinking and cache hints" {
+    assert check_conversation("structured")
+}
+
+test "lineage hashes match Meridian for non-object blocks, object content, missing content and key order" {
+    assert check_conversation("odd")
+}
+
+test "lineage-unit.test.ts: computeLineageHash returns empty string for empty array" {
+    assert compute_lineage_hash([]) == ""
+    assert compute_message_hashes([]).is_empty()
+}
+
+test "lineage-reminder-noise.test.ts: system reminders do not change the hash" {
+    let a = LineageMessage { role: "user", content: .Some(.Str("<system-reminder>one</system-reminder>hello")) }
+    let b = LineageMessage { role: "user", content: .Some(.Str("<system-reminder>two</system-reminder>hello")) }
+    assert hash_message(a) == hash_message(b)
+    assert strip_system_reminders("a<system-reminder>x</system-reminder>b<system-reminder>open") == "ab<system-reminder>open"
+}
+
+test "lineage-hash-domains.test.ts: a string and a single text block hash alike, roles do not" {
+    let text_block = parse_json("[{\"type\":\"text\",\"text\":\"hi\"}]")?
+    let a = LineageMessage { role: "user", content: .Some(.Str("hi")) }
+    let b = LineageMessage { role: "user", content: .Some(text_block) }
+    let c = LineageMessage { role: "assistant", content: .Some(.Str("hi")) }
+    assert hash_message(a) == hash_message(b)
+    assert hash_message(a) != hash_message(c)
+}
+
+test "lineage-unit.test.ts: measurePrefixOverlap and measureSuffixOverlap match Meridian" {
+    let r = parse_json(REF_REFERENCE)?
+    let o = r.field("overlaps") ?? Json.Null
+    assert measure_prefix_overlap(["a", "b", "c"], ["a", "b", "x", "c"]).to_f64() == (o.num_field("prefix") ?? -1.0)
+    assert measure_suffix_overlap(["a", "b", "c"], ["z", "b", "c", "q", "c"]).to_f64() == (o.num_field("suffix") ?? -1.0)
+    assert measure_suffix_overlap([], ["a"]) == 0
+    assert measure_prefix_overlap(["a"], ["a"]) == 1
+}

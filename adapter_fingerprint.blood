@@ -1,0 +1,204 @@
+namespace blood_meridian.adapters
+
+// Port of upstream src/proxy/session/fingerprint.ts. Kept with the adapters
+// because `extractClientCwd` is OpenCode's working-directory parser; the
+// session store (P1) can call `conversation_fingerprint` from here.
+
+/// The system prompt as text: a string as-is, or the text blocks with truthy
+/// `text` joined by newlines (`b.type === "text" && b.text`).
+pub fn system_text_of(body: std.json.Value) -> str {
+    let .Some(sys) = prop(body, "system") else { return "" }
+    if sys is .Str(s) {
+        return s.clone()
+    }
+    let .List { items } = sys else { return "" }
+    let parts: Vec<str> = []
+    for i in 0..items.len() {
+        let b = items[i]
+        if prop_is(b, "type", "text") && js_truthy(prop(b, "text")) {
+            parts.push(js_string_of(prop(b, "text")))
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// The character class a captured line run stops at.
+@derive(Copy, Eq)
+pub enum LineClass {
+    /// `[^\n<]`.
+    NotNewlineOrLt
+    /// `[^\n]`.
+    NotNewline
+    /// `.` without the `s` flag: anything but `\n`, `\r`, U+2028, U+2029.
+    Dot
+}
+
+priv fn line_class_stops(s: str, at: u64, class: LineClass) -> bool {
+    let d = std.text.decode_char(s, at)
+    match class {
+        .NotNewlineOrLt => d.c == 0x0A || d.c == 0x3C,
+        .NotNewline => d.c == 0x0A,
+        .Dot => d.c == 0x0A || d.c == 0x0D || d.c == 0x2028 || d.c == 0x2029,
+    }
+}
+
+/// `\s*(C+)` at `at` for the class `C`, with the backtracking a JavaScript
+/// regex does: the whitespace run gives characters back until the capture can
+/// start. Returns the capture span.
+pub fn ws_then_run(s: str, at: u64, class: LineClass) -> Option<(u64, u64)> {
+    let starts: Vec<u64> = [at]
+    let i = at
+    loop {
+        let n = js_space_len_at(s, i)
+        if n == 0 {
+            break
+        }
+        i += n
+        starts.push(i)
+    }
+    let k = starts.len()
+    while k > 0 {
+        k -= 1
+        let p = starts[k]
+        if p >= s.len() || line_class_stops(s, p, class) {
+            continue
+        }
+        let e = p
+        while e < s.len() && !line_class_stops(s, e, class) {
+            e += std.text.decode_char(s, e).len
+        }
+        return .Some((p, e))
+    }
+    .None
+}
+
+/// `\s*([^\n<]+)` (or `\s*([^\n]+)` when `stop_at_lt` is false) at `at`.
+pub fn ws_then_line(s: str, at: u64, stop_at_lt: bool) -> Option<(u64, u64)> {
+    ws_then_run(s, at, if stop_at_lt { LineClass.NotNewlineOrLt } else { LineClass.NotNewline })
+}
+
+/// `match?.[1]?.trim() || undefined`.
+pub fn trimmed_capture(s: str, span: Option<(u64, u64)>) -> Option<str> {
+    let .Some(sp) = span else { return .None }
+    let t = js_trim(s[sp.0..sp.1])
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// `/<env>\s*[\s\S]*?Working directory:\s*([^\n<]+)/i` on `text`.
+pub fn match_env_working_directory(text: str) -> Option<(u64, u64)> {
+    let env_at = find_ci_from(text, "<env>", 0)
+    if env_at >= text.len() {
+        return .None
+    }
+    let from = env_at + 5
+    loop {
+        let q = find_ci_from(text, "working directory:", from)
+        if q >= text.len() {
+            break .None
+        }
+        if ws_then_line(text, q + 18, true) is .Some(span) {
+            break .Some(span)
+        }
+        from = q + 1
+    }
+}
+
+/// `extractClientCwd(body)` (fingerprint.ts): OpenCode's `<env>` block.
+pub fn extract_client_cwd(body: std.json.Value) -> Option<str> {
+    let text = system_text_of(body)
+    if text.is_empty() {
+        return .None
+    }
+    trimmed_capture(text, match_env_working_directory(text))
+}
+
+/// `Array.prototype.join` of text fields: `undefined` and `null` print empty.
+priv fn join_text_of(v: Option<std.json.Value>) -> str {
+    let .Some(x) = v else { return "" }
+    if x is .Null {
+        return ""
+    }
+    js_to_string(x)
+}
+
+/// `userText(message)` (fingerprint.ts).
+pub fn user_text(message: Option<std.json.Value>) -> str {
+    let .Some(m) = message else { return "" }
+    let .Some(c) = prop(m, "content") else { return "" }
+    if c is .Str(s) {
+        return s.clone()
+    }
+    let .List { items } = c else { return "" }
+    let out: str = ""
+    for i in 0..items.len() {
+        if prop_is(items[i], "type", "text") {
+            out.push(join_text_of(prop(items[i], "text")))
+        }
+    }
+    out
+}
+
+/// `s.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")`.
+pub fn strip_system_reminders(s: str) -> str {
+    let open = "<system-reminder>"
+    let close = "</system-reminder>"
+    let out: str = ""
+    let at: u64 = 0
+    loop {
+        let o = find_from(s, open, at)
+        if o >= s.len() {
+            break
+        }
+        let c = find_from(s, close, o + open.len())
+        if c >= s.len() {
+            break
+        }
+        out.push(s[at..o])
+        at = c + close.len()
+    }
+    out.push(s[at..])
+    out
+}
+
+/// `getConversationFingerprint(messages, workingDirectory)` (fingerprint.ts).
+pub fn conversation_fingerprint(messages: Vec<std.json.Value>, working_directory: Option<str>) -> str {
+    let users: Vec<std.json.Value> = []
+    for m in messages {
+        if prop_is(m, "role", "user") {
+            users.push(m.clone())
+        }
+    }
+    let first_text = user_text(users.get_cloned(0))
+    if first_text.is_empty() {
+        return ""
+    }
+    let seed_text: str = ""
+    for m in users {
+        let stripped = js_trim(strip_system_reminders(user_text(.Some(m.clone()))))
+        if !stripped.is_empty() {
+            seed_text = stripped
+            break
+        }
+    }
+    if seed_text.is_empty() {
+        seed_text = first_text
+    }
+    let window = js_slice16_prefix(seed_text, 2000)
+    let seed: str = ""
+    if working_directory is .Some(wd) && !wd.is_empty() {
+        seed.push(wd)
+        seed.push("\n")
+    }
+    seed.push(window)
+    sha256_hex(seed)[0..16].clone()
+}
+
+/// `getPriorityAssignmentKey(sessionId, messages, workingDirectory)`
+/// (fingerprint.ts): `.None` is `null`.
+pub fn priority_assignment_key(session_id: Option<str>, messages: Vec<std.json.Value>, working_directory: Option<str>) -> Option<str> {
+    if session_id is .Some(s) && !s.is_empty() {
+        return .Some(s.clone())
+    }
+    let fp = conversation_fingerprint(messages, working_directory)
+    if fp.is_empty() { .None } else { .Some("fp:$fp") }
+}

@@ -1,0 +1,694 @@
+namespace blood_meridian.adapters
+
+// Port of upstream src/proxy/tools.ts (tool lists, server-tool detection) and
+// src/proxy/fileChanges.ts (file-change extraction). Both are leaf modules.
+
+/// `BLOCKED_BUILTIN_TOOLS` (tools.ts).
+pub const BLOCKED_BUILTIN_TOOLS: [str; 10] = [
+    "Read", "Write", "Edit",
+    "Bash", "Glob", "Grep", "NotebookEdit",
+    "WebFetch", "WebSearch", "TodoWrite",
+]
+
+/// `CLAUDE_CODE_ONLY_TOOLS` (tools.ts).
+pub const CLAUDE_CODE_ONLY_TOOLS: [str; 19] = [
+    "CronCreate", "CronDelete", "CronList",
+    "EnterPlanMode", "ExitPlanMode",
+    "EnterWorktree", "ExitWorktree",
+    "Monitor", "NotebookEdit", "PushNotification", "RemoteTrigger", "ScheduleWakeup",
+    "TodoWrite", "AskUserQuestion", "Skill", "Agent", "TaskOutput", "TaskStop", "WebSearch",
+]
+
+/// `MCP_SERVER_NAME` (tools.ts).
+pub const MCP_SERVER_NAME: str = "opencode"
+
+/// `PASSTHROUGH_MCP_NAME` (server.ts): the default client-tool namespace.
+pub const PASSTHROUGH_MCP_NAME: str = "oc"
+
+/// `mcp__<server>__{read,write,edit,bash,glob,grep}`: the allow-list shape
+/// every file-tool adapter uses (`ALLOWED_MCP_TOOLS` for `opencode`).
+pub fn mcp_file_tools(server: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in ["read", "write", "edit", "bash", "glob", "grep"] {
+        out.push("mcp__${server}__$t")
+    }
+    out
+}
+
+/// `ALLOWED_MCP_TOOLS` (tools.ts).
+pub fn allowed_mcp_tools() -> Vec<str> {
+    mcp_file_tools(MCP_SERVER_NAME)
+}
+
+/// A `Vec` copy of a constant list.
+pub fn str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+/// `SERVER_TOOL_TYPE` (tools.ts): `/^web_(search|fetch)_\d+$/`.
+pub fn is_server_tool_type(t: str) -> bool {
+    let rest: str = if t.starts_with("web_search_") {
+        t[11..].clone()
+    } else if t.starts_with("web_fetch_") {
+        t[10..].clone()
+    } else {
+        return false
+    }
+    if rest.is_empty() {
+        return false
+    }
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// `detectServerTools(tools)` (tools.ts): distinct native server-tool types,
+/// first-seen order.
+pub fn detect_server_tools(tools: std.json.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    let .List { items } = tools else { return found }
+    for i in 0..items.len() {
+        if str_prop(items[i], "type") is .Some(t) && is_server_tool_type(t) && !found.contains(t) {
+            found.push(t)
+        }
+    }
+    found
+}
+
+/// `serverToolErrorMessage(types)` (tools.ts).
+pub fn server_tool_error_message(types: Vec<str>) -> str {
+    let list = std.text.join(types, ", ")
+    "Anthropic server tools ($list) can't run through Meridian. Server-side web search/fetch is a raw Anthropic API feature (billed to an API key) that produces server_tool_use / web_search_tool_result blocks the Claude Max / Agent SDK path cannot emit. Point the plugin making this call at the real API instead — configure it with a separate provider using baseURL \"https://api.anthropic.com\" and your own ANTHROPIC_API_KEY, rather than routing it through Meridian."
+}
+
+// ---- fileChanges.ts ----
+
+/// `extractFileChange(toolName, toolInput, mcpPrefix)` (fileChanges.ts).
+pub fn extract_file_change(tool_name: str, tool_input: std.json.Value, mcp_prefix: str) -> Option<FileChange> {
+    if !tool_name.starts_with(mcp_prefix) {
+        return .None
+    }
+    let short: str = tool_name[mcp_prefix.len()..].clone()
+    let path = prop(tool_input, "path")
+    if short == "write" && js_truthy(path) {
+        return .Some(FileChange { operation: "wrote", path: js_string_of(path) })
+    }
+    if short == "edit" && js_truthy(path) {
+        return .Some(FileChange { operation: "edited", path: js_string_of(path) })
+    }
+    .None
+}
+
+/// The PostToolUse hook body of `createFileChangeHook` (fileChanges.ts): the
+/// changes one internal tool execution records.
+pub fn file_change_hook_changes(tool_name: str, tool_input: std.json.Value, mcp_prefix: str) -> Vec<FileChange> {
+    if extract_file_change(tool_name, tool_input, mcp_prefix) is .Some(c) {
+        return [c]
+    }
+    if tool_name == "${mcp_prefix}bash" {
+        let cmd = prop(tool_input, "command")
+        if js_truthy(cmd) {
+            return extract_file_changes_from_bash(js_string_of(cmd))
+        }
+    }
+    []
+}
+
+/// `isLikelyFilePath(s)` (fileChanges.ts).
+pub fn is_likely_file_path(s: str) -> bool {
+    if js_len16(s) > 4096 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '<' || c == '>' || c == '$' || c == '`' || c == '\\' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '=' {
+            return false
+        }
+    }
+    // /^-?\d+$/
+    let start: u64 = if s.len() > 0 && s.byte(0) == '-' { 1 } else { 0 }
+    if s.len() > start {
+        let all_digits = true
+        for i in start..s.len() {
+            let c = s.byte(i)
+            if c < '0' || c > '9' {
+                all_digits = false
+            }
+        }
+        if all_digits {
+            return false
+        }
+    }
+    if s.contains("/") {
+        return true
+    }
+    // /\.[A-Za-z0-9]{1,16}$/
+    let n: u64 = 0
+    let i = s.len()
+    while i > 0 {
+        let c = s.byte(i - 1)
+        let alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !alnum {
+            break
+        }
+        n += 1
+        i -= 1
+    }
+    // The run is at least 1; any suffix of 1..16 of it preceded by `.`
+    // matches only when the character before the run is `.` and the run is
+    // at most 16 long (a longer run puts an alphanumeric before the window).
+    n >= 1 && n <= 16 && i > 0 && s.byte(i - 1) == '.'
+}
+
+priv fn is_target_stop(c: u8) -> bool {
+    // [^\s'";&|)] — ASCII whitespace plus the listed punctuation. Non-ASCII
+    // whitespace is handled by the caller through js_is_space.
+    c == '\'' || c == '"' || c == ';' || c == '&' || c == '|' || c == ')'
+}
+
+/// Byte end of the `[^\s'";&|)]+` run starting at `at` (equal to `at` when
+/// the run is empty).
+priv fn target_run_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        if js_space_len_at(s, i) > 0 {
+            break
+        }
+        let c = s.byte(i)
+        if is_target_stop(c) {
+            break
+        }
+        let d = std.text.decode_char(s, i)
+        i += d.len
+    }
+    i
+}
+
+/// `['"]?([^\s'";&|)]+)['"]?` at `at`: the captured span, if any. The
+/// optional quote is taken first, as the greedy `?` does; since a quote is
+/// not in the capture class, giving it back never helps.
+priv fn quoted_target_at(s: str, at: u64) -> Option<(u64, u64)> {
+    let i = at
+    if i < s.len() && (s.byte(i) == '\'' || s.byte(i) == '"') {
+        i += 1
+    }
+    let end = target_run_end(s, i)
+    if end == i {
+        return .None
+    }
+    .Some((i, end))
+}
+
+priv fn add_change(mut changes: Vec<FileChange>, mut seen: Set<str>, operation: str, path: str) {
+    if path == "/dev/null" || path == "/dev/stderr" || path == "/dev/stdout" {
+        return
+    }
+    if js_trim(path).is_empty() {
+        return
+    }
+    let key = "$operation:$path"
+    if !seen.contains(key) {
+        seen.insert(key)
+        changes.push(FileChange { operation: operation.clone(), path: path.clone() })
+    }
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// `\b` before byte offset `i` where the next character is a word character.
+priv fn word_start(s: str, i: u64) -> bool {
+    i == 0 || !is_word_byte(s.byte(i - 1))
+}
+
+/// `extractFileChangesFromBash(command)` (fileChanges.ts).
+pub fn extract_file_changes_from_bash(command: str) -> Vec<FileChange> {
+    let changes: Vec<FileChange> = []
+    let seen: Set<str> = []
+    let s = command
+    // 1. /(?<![0-9=])>{1,2}\s*['"]?([^\s'";&|)]+)['"]?/g
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) != '>' {
+            at += 1
+            continue
+        }
+        if at > 0 {
+            let p = s.byte(at - 1)
+            if (p >= '0' && p <= '9') || p == '=' {
+                at += 1
+                continue
+            }
+        }
+        // `>{1,2}` is greedy: take a second `>` when present. If the rest
+        // fails after `>>`, backtracking to one `>` leaves `>` at the start of
+        // the target, which the capture class allows.
+        let gts: u64 = if at + 1 < s.len() && s.byte(at + 1) == '>' { 2 } else { 1 }
+        let m = redirect_target(s, at + gts)
+        let found: Option<(u64, u64)> = if m.is_some() { m } else if gts == 2 { redirect_target(s, at + 1) } else { .None }
+        if found is .Some(span) {
+            let target: str = s[span.0..span.1].clone()
+            if is_likely_file_path(target) {
+                add_change(mut changes, mut seen, "wrote", target)
+            }
+            // The regex resumes after the whole match, including an
+            // optional closing quote.
+            let next = span.1
+            at = if next < s.len() && (s.byte(next) == '\'' || s.byte(next) == '"') { next + 1 } else { next }
+        } else {
+            at += 1
+        }
+    }
+    // 2. /\btee\s+(?:-[a-zA-Z]\s+)*['"]?([^\s'";&|)]+)['"]?/g
+    at = 0
+    while at + 3 <= s.len() {
+        if !lit_at(s, at, "tee") || !word_start(s, at) {
+            at += 1
+            continue
+        }
+        let i = at + 3
+        let sp = js_skip_space(s, i)
+        if sp == i {
+            at += 1
+            continue
+        }
+        i = sp
+        // (?:-[a-zA-Z]\s+)* greedily, then backtracking one flag at a time:
+        // a target may itself be a flag-looking word (`tee -a` ends in `-a`).
+        let starts: Vec<u64> = [i]
+        loop {
+            if i + 1 < s.len() && s.byte(i) == '-' {
+                let c = s.byte(i + 1)
+                let alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                if alpha {
+                    let sp2 = js_skip_space(s, i + 2)
+                    if sp2 > i + 2 {
+                        i = sp2
+                        starts.push(i)
+                        continue
+                    }
+                }
+            }
+            break
+        }
+        let found: Option<(u64, u64)> = .None
+        let k = starts.len()
+        while k > 0 && found.is_none() {
+            k -= 1
+            found = quoted_target_at(s, starts[k])
+        }
+        if found is .Some(span) {
+            add_change(mut changes, mut seen, "wrote", s[span.0..span.1].clone())
+            let next = span.1
+            at = if next < s.len() && (s.byte(next) == '\'' || s.byte(next) == '"') { next + 1 } else { next }
+        } else {
+            at += 1
+        }
+    }
+    // 3. /\bsed\s+(?:-[a-zA-Z]*i[a-zA-Z]*|-i)\b.*?['"]?([^\s'";&|)]+)['"]?\s*$/gm
+    let lines = s.split("\n")
+    for line in lines {
+        if sed_in_place_target(line) is .Some(target) {
+            add_change(mut changes, mut seen, "edited", target)
+        }
+    }
+    changes
+}
+
+priv fn redirect_target(s: str, from: u64) -> Option<(u64, u64)> {
+    let i = js_skip_space(s, from)
+    quoted_target_at(s, i)
+}
+
+/// One line of the `sed -i` rule. With `m`, `$` is end of line and `.` stops
+/// at line terminators, so each line is matched on its own. The lazy `.*?`
+/// followed by `[^...]+['"]?\s*$` captures the last word of the line (minus
+/// one optional trailing quote), after the flag.
+priv fn sed_in_place_target(line: str) -> Option<str> {
+    let at: u64 = 0
+    while at + 3 <= line.len() {
+        if !lit_at(line, at, "sed") || !word_start(line, at) {
+            at += 1
+            continue
+        }
+        let i = js_skip_space(line, at + 3)
+        if i == at + 3 || i >= line.len() || line.byte(i) != '-' {
+            at += 1
+            continue
+        }
+        // -[a-zA-Z]*i[a-zA-Z]* then \b: a run of letters containing `i`.
+        let j = i + 1
+        let has_i = false
+        while j < line.len() {
+            let c = line.byte(j)
+            let alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            if !alpha {
+                break
+            }
+            if c == 'i' {
+                has_i = true
+            }
+            j += 1
+        }
+        if !has_i {
+            at += 1
+            continue
+        }
+        // \b after the letter run: next is a non-word character or end.
+        if j < line.len() && is_word_byte(line.byte(j)) {
+            at += 1
+            continue
+        }
+        return last_word_target(line, j)
+    }
+    .None
+}
+
+/// From `from`, the leftmost-shortest `.*?['"]?([^\s'";&|)]+)['"]?\s*$`:
+/// the capture is the maximal class run that, after an optional quote and
+/// trailing whitespace, reaches the end of the line.
+priv fn last_word_target(line: str, from: u64) -> Option<str> {
+    // Trim trailing \s, then one optional quote, then the run back to a stop.
+    let end = line.len()
+    loop {
+        if end == from {
+            return .None
+        }
+        let k = line.floor_char_boundary(end - 1)
+        let d = std.text.decode_char(line, k)
+        if !js_is_space(d.c) {
+            break
+        }
+        end = k
+    }
+    if end > from && (line.byte(end - 1) == '\'' || line.byte(end - 1) == '"') {
+        end -= 1
+    }
+    let start = end
+    while start > from {
+        let k = line.floor_char_boundary(start - 1)
+        let d = std.text.decode_char(line, k)
+        if js_is_space(d.c) || (d.c < 0x80 && is_target_stop(d.c.to_u8())) {
+            break
+        }
+        start = k
+    }
+    if start == end {
+        return .None
+    }
+    .Some(line[start..end].clone())
+}
+
+/// A tool-use to file-change mapping (`extractFileChangesFromToolUse`). Each
+/// variant is one adapter's mapping; upstream stores it as a closure.
+@derive(Copy, Eq, Show)
+pub enum FileChangeMapper {
+    /// OpenCode and its OpenAI-family re-identifications.
+    OpenCode
+    ClaudeCode
+    Crush
+    ForgeCode
+    Pi
+    Prime
+}
+
+priv fn first_present(input: std.json.Value, keys: [str]) -> Option<std.json.Value> {
+    // `a ?? b ?? c`: skips null and undefined only.
+    for k in keys {
+        if prop(input, k) is .Some(v) && !(v is .Null) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Run a file-change mapper on one `tool_use` block.
+pub fn map_file_changes(m: FileChangeMapper, tool_name: str, tool_input: std.json.Value) -> Vec<FileChange> {
+    match m {
+        .OpenCode => {
+            let fp = first_present(tool_input, ["filePath", "file_path", "path"])
+            lower_name_changes(tool_name, tool_input, fp, true)
+        },
+        .ClaudeCode => {
+            let fp = first_present(tool_input, ["file_path", "filePath", "path"])
+            lower_name_changes(tool_name, tool_input, fp, true)
+        },
+        .Crush => {
+            let fp = first_present(tool_input, ["file_path", "path"])
+            exact_name_changes(tool_name, tool_input, fp, "write", ["edit", "patch"], "bash")
+        },
+        .ForgeCode => {
+            let fp = first_present(tool_input, ["file_path", "filePath", "path"])
+            exact_name_changes(tool_name, tool_input, fp, "write", ["patch", "multi_patch"], "shell")
+        },
+        .Pi => {
+            let fp = first_present(tool_input, ["filePath", "file_path", "path"])
+            exact_name_changes(tool_name, tool_input, fp, "write", ["edit", "edit"], "bash")
+        },
+        .Prime => prime_file_changes(tool_name, tool_input),
+    }
+}
+
+priv fn lower_name_changes(tool_name: str, input: std.json.Value, fp: Option<std.json.Value>, _multi: bool) -> Vec<FileChange> {
+    let lower = js_lower(tool_name)
+    if lower == "write" && js_truthy(fp) {
+        return [FileChange { operation: "wrote", path: js_string_of(fp) }]
+    }
+    if (lower == "edit" || lower == "multiedit") && js_truthy(fp) {
+        return [FileChange { operation: "edited", path: js_string_of(fp) }]
+    }
+    let cmd = prop(input, "command")
+    if lower == "bash" && js_truthy(cmd) {
+        return extract_file_changes_from_bash(js_string_of(cmd))
+    }
+    []
+}
+
+priv fn exact_name_changes(tool_name: str, input: std.json.Value, fp: Option<std.json.Value>, write: str, edits: [str; 2], shell: str) -> Vec<FileChange> {
+    if tool_name == write && js_truthy(fp) {
+        return [FileChange { operation: "wrote", path: js_string_of(fp) }]
+    }
+    if (tool_name == edits[0] || tool_name == edits[1]) && js_truthy(fp) {
+        return [FileChange { operation: "edited", path: js_string_of(fp) }]
+    }
+    let cmd = prop(input, "command")
+    if tool_name == shell && js_truthy(cmd) {
+        return extract_file_changes_from_bash(js_string_of(cmd))
+    }
+    []
+}
+
+/// `extractFileChangesFromMessages(messages, extractFn)` (fileChanges.ts):
+/// changes from assistant `tool_use` blocks that have a `tool_result`.
+pub fn extract_file_changes_from_messages(messages: Vec<std.json.Value>, m: FileChangeMapper) -> Vec<FileChange> {
+    let executed: Set<str> = []
+    for msg in messages {
+        if !prop_is(msg, "role", "user") {
+            continue
+        }
+        for block in array_prop(msg, "content") ?? [] {
+            if prop_is(block, "type", "tool_result") {
+                let id = prop(block, "tool_use_id")
+                if js_truthy(id) {
+                    executed.insert(js_string_of(id))
+                }
+            }
+        }
+    }
+    let changes: Vec<FileChange> = []
+    for msg in messages {
+        if !prop_is(msg, "role", "assistant") {
+            continue
+        }
+        for block in array_prop(msg, "content") ?? [] {
+            if !prop_is(block, "type", "tool_use") {
+                continue
+            }
+            // `Set.has(block.id)`: ids are strings in practice; a missing id
+            // only matches when a tool_result named "undefined"... which the
+            // truthiness guard above never stores.
+            let .Some(id) = str_prop(block, "id") else { continue }
+            if !executed.contains(id) {
+                continue
+            }
+            let name = js_string_of(prop(block, "name"))
+            for c in map_file_changes(m, name, prop(block, "input") ?? .Null) {
+                changes.push(c.clone())
+            }
+        }
+    }
+    changes
+}
+
+/// `formatFileChangeSummary(changes)` (fileChanges.ts).
+pub fn format_file_change_summary(changes: Vec<FileChange>) -> Option<str> {
+    if changes.is_empty() {
+        return .None
+    }
+    let seen: Set<str> = []
+    let lines: Vec<str> = []
+    for c in changes {
+        let key = "${c.operation}:${c.path}"
+        if !seen.contains(key) {
+            seen.insert(key)
+            lines.push("- ${c.operation} ${c.path}")
+        }
+    }
+    .Some("\n\nFiles changed:\n${std.text.join(lines, "\n")}")
+}
+
+// ---- Prime Agent's ipython mapping (adapters/prime.ts) ----
+
+/// `.` in a JavaScript regex: anything but a line terminator.
+priv fn is_line_terminator(c: u32) -> bool {
+    c == 0x0A || c == 0x0D || c == 0x2028 || c == 0x2029
+}
+
+priv fn skip_blank(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
+/// `/^[ \t]*!(.+)$/` on one line: the command after `!`.
+priv fn shell_escape(line: str) -> Option<str> {
+    let i = skip_blank(line, 0)
+    if i >= line.len() || line.byte(i) != '!' {
+        return .None
+    }
+    let rest: str = line[i + 1..].clone()
+    if rest.is_empty() {
+        return .None
+    }
+    let at: u64 = 0
+    while at < rest.len() {
+        let d = std.text.decode_char(rest, at)
+        if is_line_terminator(d.c) {
+            return .None
+        }
+        at += d.len
+    }
+    .Some(rest)
+}
+
+/// `/\bedit\s*\(\s*path\s*=\s*(['"])(.+?)\1/g`: every edited path.
+priv fn edit_skill_paths(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at + 4 <= code.len() {
+        if !lit_at(code, at, "edit") || !word_start(code, at) {
+            at += 1
+            continue
+        }
+        let i = js_skip_space(code, at + 4)
+        if i >= code.len() || code.byte(i) != '(' {
+            at += 1
+            continue
+        }
+        i = js_skip_space(code, i + 1)
+        if i + 4 > code.len() || !lit_at(code, i, "path") {
+            at += 1
+            continue
+        }
+        i = js_skip_space(code, i + 4)
+        if i >= code.len() || code.byte(i) != '=' {
+            at += 1
+            continue
+        }
+        i = js_skip_space(code, i + 1)
+        if i >= code.len() || (code.byte(i) != '\'' && code.byte(i) != '"') {
+            at += 1
+            continue
+        }
+        let q = code.byte(i)
+        let start = i + 1
+        // `.+?` then the same quote: the first closing quote at least one
+        // character on, without crossing a line terminator.
+        let j = start
+        let found: Option<u64> = .None
+        while j < code.len() {
+            let d = std.text.decode_char(code, j)
+            if is_line_terminator(d.c) {
+                break
+            }
+            if j > start && code.byte(j) == q {
+                found = .Some(j)
+                break
+            }
+            j += d.len
+        }
+        if found is .Some(end) {
+            out.push(code[start..end].clone())
+            at = end + 1
+        } else {
+            at += 1
+        }
+    }
+    out
+}
+
+/// `extractFileChangesFromIpythonCell(code)` (adapters/prime.ts).
+pub fn extract_file_changes_from_ipython_cell(code: str) -> Vec<FileChange> {
+    let lines = code.split("\n")
+    let first: Option<u64> = .None
+    for i in 0..lines.len() {
+        if !js_trim(lines[i]).is_empty() {
+            first = .Some(i)
+            break
+        }
+    }
+    if first is .Some(fi) {
+        let l = lines[fi]
+        let k = skip_blank(l, 0)
+        // /^[ \t]*%%bash\b/
+        if l[k..].starts_with("%%bash") && (k + 6 >= l.len() || !is_word_byte(l.byte(k + 6))) {
+            let rest: Vec<str> = []
+            for x in fi + 1..lines.len() {
+                rest.push(lines[x].clone())
+            }
+            return extract_file_changes_from_bash(std.text.join(rest, "\n"))
+        }
+    }
+    let changes: Vec<FileChange> = []
+    for line in lines {
+        if shell_escape(line) is .Some(cmd) {
+            for c in extract_file_changes_from_bash(cmd) {
+                changes.push(c.clone())
+            }
+        }
+    }
+    for p in edit_skill_paths(code) {
+        changes.push(FileChange { operation: "edited", path: p.clone() })
+    }
+    changes
+}
+
+/// `extractPrimeFileChanges(toolName, toolInput)` (adapters/prime.ts).
+pub fn prime_file_changes(tool_name: str, input: std.json.Value) -> Vec<FileChange> {
+    if tool_name == "ipython" && str_prop(input, "code") is .Some(code) {
+        return extract_file_changes_from_ipython_cell(code)
+    }
+    let fp = first_present(input, ["path", "file_path", "filePath"])
+    if tool_name == "edit" && js_truthy(fp) {
+        return [FileChange { operation: "edited", path: js_string_of(fp) }]
+    }
+    if tool_name == "write" && js_truthy(fp) {
+        return [FileChange { operation: "wrote", path: js_string_of(fp) }]
+    }
+    let cmd = prop(input, "command")
+    if tool_name == "bash" && js_truthy(cmd) {
+        return extract_file_changes_from_bash(js_string_of(cmd))
+    }
+    []
+}

@@ -1,0 +1,602 @@
+namespace blood_meridian.session
+
+// Priority-route mutators of `src/proxy/sessionStore.ts`: durable attempt
+// claims, atomic mapping-plus-route publication, finalisation and rollback.
+// Same contract as session_rules.blood: `false` paths leave the document
+// untouched; a failure may leave it partly edited.
+
+/// `PriorityAttemptTurn`.
+pub struct PriorityAttemptTurn {
+    pub turn_id: str
+    pub issued_at: u64
+}
+
+/// `validatePriorityAttemptTurn(turn)`.
+pub fn validate_priority_attempt_turn(t: Option<PriorityAttemptTurn>) fails { StoreInputError } {
+    if t is .Some(turn) && (!is_turn_digest(turn.turn_id) || turn.issued_at > 9007199254740991) {
+        fail StoreInputError { why: "priority attempt requires a valid trusted turn" }
+    }
+}
+
+priv fn attempt_key(route: str) -> str {
+    "priority-attempt:$route"
+}
+
+/// The mutator of `claimPriorityAttempt`. `owner_token` is the token
+/// Meridian draws before the transaction; `claimed` receives the result.
+pub fn claim_priority_attempt(mut doc: StoreDocument, route: str, expected_assignment_generation: str, turn: Option<PriorityAttemptTurn>, owner_token: str, limits: StoreLimits, mut claimed: bool) -> bool needs { SessionEnv } fails { SlotExhausted } {
+    let assignment: Option<view PriorityAssignment> = if doc.meta.is_priority() { doc.meta.priority_assignments.get_view(route) } else { .None }
+    if priority_assignment_generation(route, assignment, doc.meta) != expected_assignment_generation {
+        return false
+    }
+    let floor_human: i64 = if assignment is .Some(a) { a.last_human_turn_issued_at.to_i64() } else { -1 }
+    if doc.meta.is_priority() && doc.meta.priority_attempts.get_view(route) is .Some(existing) {
+        let blocked: i64 = if existing.blocked_turn_issued_at is .Some(b) { b.to_i64() } else { -1 }
+        let pending: i64 = if existing.pending_turn_issued_at is .Some(p) { p.to_i64() } else { -1 }
+        let floor = std.num.max(floor_human, std.num.max(blocked, pending))
+        let .Some(t) = turn else {
+            return false
+        }
+        if t.issued_at.to_i64() <= floor {
+            return false
+        }
+    } else if doc.meta.is_priority() && doc.meta.priority_attempts.len() >= limits.max_priority_attempts {
+        return false
+    }
+    doc.meta.upgrade_to_priority()
+    let blocked = false
+    let blocked_digest: Option<str> = .None
+    let blocked_issued: Option<u64> = .None
+    if doc.meta.priority_attempts.get_view(route) is .Some(prev) {
+        blocked = prev.blocked
+        blocked_digest = prev.blocked_turn_digest.clone()
+        blocked_issued = prev.blocked_turn_issued_at
+        if prev.owner_token is .Some(_) {
+            blocked = true
+            if prev.pending_turn_issued_at is .Some(p) && (blocked_issued.is_none() || p > (blocked_issued ?? 0)) {
+                blocked_digest = prev.pending_turn_digest.clone()
+                blocked_issued = .Some(p)
+            }
+        }
+    }
+    let pending_digest: Option<str> = if turn is .Some(t) { .Some(t.turn_id.clone()) } else { .None }
+    let pending_issued: Option<u64> = if turn is .Some(t) { .Some(t.issued_at) } else { .None }
+    doc.meta.priority_attempts.set(route, PriorityAttempt {
+        blocked
+        blocked_turn_digest: blocked_digest
+        blocked_turn_issued_at: blocked_issued
+        pending_turn_digest: pending_digest
+        pending_turn_issued_at: pending_issued
+        owner_token: .Some(owner_token.clone())
+        generation_id: SessionEnv.uuid()
+        updated_at: SessionEnv.now_ms().to_u64()
+    })
+    advance_key_slot(attempt_key(route), mut doc.meta)?
+    claimed = true
+    true
+}
+
+/// How `settlePriorityAttempt` ends an attempt.
+pub enum AttemptSettlement {
+    Release
+    Block
+}
+
+/// The mutator of `releasePriorityAttempt` and `blockPriorityAttempt`.
+pub fn settle_priority_attempt(mut doc: StoreDocument, route: str, owner_token: str, how: AttemptSettlement, mut settled: bool) -> bool needs { SessionEnv } fails { SlotExhausted } {
+    if route.is_empty() || utf16_len(route) > 512 || !is_uuid_v4(owner_token) {
+        return false
+    }
+    if !doc.meta.is_priority() {
+        return false
+    }
+    let .Some(attempt) = doc.meta.priority_attempts.get_view(route) else {
+        return false
+    }
+    if !(attempt.owner_token is .Some(t) && t == owner_token) {
+        return false
+    }
+    let a = attempt.to_owned()
+    let block = how is .Block
+    if block {
+        a.blocked = true
+        if a.pending_turn_issued_at is .Some(p) && (a.blocked_turn_issued_at.is_none() || p > (a.blocked_turn_issued_at ?? 0)) {
+            a.blocked_turn_digest = a.pending_turn_digest.clone()
+            a.blocked_turn_issued_at = .Some(p)
+        }
+    }
+    if block || a.blocked {
+        a.pending_turn_digest = .None
+        a.pending_turn_issued_at = .None
+        a.owner_token = .None
+        a.generation_id = SessionEnv.uuid()
+        a.updated_at = SessionEnv.now_ms().to_u64()
+        doc.meta.priority_attempts.set(route, a)
+    } else {
+        let _ = doc.meta.priority_attempts.delete(route)
+    }
+    advance_key_slot(attempt_key(route), mut doc.meta)?
+    settled = true
+    true
+}
+
+/// `SharedSessionPriorityPublication`.
+pub struct PriorityPublication {
+    pub route_key: str
+    pub profile_id: str
+    pub last_human_turn_digest: str
+    pub last_human_turn_issued_at: u64
+    pub expected_assignment_generation: str
+}
+
+/// `SharedSessionAndPriorityAssignmentOptions`.
+pub struct PriorityStoreArgs {
+    pub key: str
+    pub claude_session_id: str
+    pub message_count: f64
+    pub lineage_hash: str
+    pub client_lineage_hash: Option<str> = .None
+    pub resume_context_hash: Option<str> = .None
+    pub message_hashes: Vec<str>
+    pub sdk_message_uuids: Option<Vec<Option<str>>> = .None
+    pub context_usage: Option<Json> = .None
+    pub message_block_hashes: Vec<Vec<str>>
+    /// `.Keep` and `.Clear` both leave the field out.
+    pub passthrough_tool_call_assistant_uuid: Patch<str> = .Keep
+    pub passthrough_tool_call_ids: Patch<Vec<str>> = .Keep
+    pub current_transcript: Option<TranscriptLocator> = .None
+    pub source_transcript: Option<TranscriptLocator> = .None
+    pub expected_mapping_generation: str
+    pub rollback_mapping_key: Option<str> = .None
+    pub attempt_owner_token: Option<str> = .None
+    pub priority: PriorityPublication
+}
+
+/// `SharedSessionAndPriorityAssignmentResult`.
+pub struct PriorityStoreResult {
+    pub mapping_generation: str
+    pub assignment_generation: str
+    pub previous_mapping: Option<JsMap<Json>>
+    pub previous_assignment: Option<PriorityAssignment>
+}
+
+/// `validatePriorityPublicationInput(options)`.
+pub fn validate_priority_publication(a: PriorityStoreArgs) fails { StoreInputError } {
+    if a.key.is_empty() || utf16_len(a.key) > 1024 {
+        fail StoreInputError { why: "priority publication requires a bounded mapping key" }
+    }
+    if a.priority.route_key.is_empty() || utf16_len(a.priority.route_key) > 512 {
+        fail StoreInputError { why: "priority publication requires a bounded route key" }
+    }
+    if a.priority.profile_id.is_empty() || utf16_len(a.priority.profile_id) > 128 {
+        fail StoreInputError { why: "priority publication requires a bounded profile ID" }
+    }
+    if !is_turn_digest(a.priority.last_human_turn_digest) {
+        fail StoreInputError { why: "priority publication requires a valid human-turn digest" }
+    }
+    if a.priority.last_human_turn_issued_at > 9007199254740991 {
+        fail StoreInputError { why: "priority publication requires a valid human-turn issue time" }
+    }
+    if a.attempt_owner_token is .Some(t) && !is_uuid_v4(t) {
+        fail StoreInputError { why: "priority publication requires a valid attempt owner token" }
+    }
+    if a.current_transcript is .Some(l) {
+        validate_transcript_locator(l, a.claude_session_id)?
+    }
+    if a.rollback_mapping_key is .Some(k) && (k.is_empty() || utf16_len(k) > 1024) {
+        fail StoreInputError { why: "priority publication requires a bounded rollback mapping key" }
+    }
+    if a.source_transcript is .Some(l) {
+        if !is_absolute_path(l.config_dir) {
+            fail StoreInputError { why: "sourceTranscript.configDir must be an absolute path" }
+        }
+        if l.project_dir is .Some(p) && !is_absolute_path(p) {
+            fail StoreInputError { why: "sourceTranscript.projectDir must be an absolute path" }
+        }
+    }
+}
+
+priv fn json_opt(v: Option<str>) -> Option<Json> {
+    if v is .Some(s) {
+        return .Some(Json.Str(s.clone()))
+    }
+    .None
+}
+
+priv fn put_opt(mut o: JsMap<Json>, k: str, move v: Option<Json>) {
+    if move v is .Some(x) {
+        o.set(k, x)
+    }
+}
+
+/// The mutator of `storeSharedSessionAndPriorityAssignment`.
+pub fn store_shared_session_and_priority_assignment(mut doc: StoreDocument, a: PriorityStoreArgs, limits: StoreLimits, mut result: Option<PriorityStoreResult>) -> bool needs { SessionEnv } fails { StoreInputError, SlotExhausted } {
+    let key = a.key.clone()
+    let route = a.priority.route_key.clone()
+    let existing: Option<JsMap<Json>> = if doc.sessions.get_view(key) is .Some(e) { .Some(e.to_owned()) } else { .None }
+    let actual_mapping_generation = key_generation(key, doc.sessions.get_view(key), doc.meta)
+    if actual_mapping_generation != a.expected_mapping_generation {
+        return false
+    }
+    if doc.meta.is_priority() {
+        let rb = doc.meta.priority_rollback_mappings
+        for i in 0..rb.len() {
+            if rb.value_at(i).mapping_key == key && rb.key_at(i) != route {
+                return false
+            }
+        }
+        if rb.get_view(route) is .Some(own) && own.mapping_key == key && own.mapping_generation != actual_mapping_generation {
+            return false
+        }
+    }
+    let existing_assignment: Option<PriorityAssignment> = if doc.meta.is_priority() && doc.meta.priority_assignments.get_view(route) is .Some(x) { .Some(x.to_owned()) } else { .None }
+    let actual_assignment_generation = if existing_assignment is .Some(x) { priority_assignment_generation_of(x, route) } else { absence_generation(priority_generation_key(route), doc.meta) }
+    if actual_assignment_generation != a.priority.expected_assignment_generation {
+        return false
+    }
+    let existing_attempt_owner: Option<Option<str>> = if doc.meta.is_priority() && doc.meta.priority_attempts.get_view(route) is .Some(t) { .Some(t.owner_token.clone()) } else { .None }
+    if a.attempt_owner_token is .Some(token) {
+        if !(existing_attempt_owner is .Some(o) && o is .Some(t) && t == token) {
+            return false
+        }
+    } else if existing_attempt_owner.is_some() {
+        return false
+    }
+    let existing_id: Option<str> = if existing is .Some(e) { obj_str(e, "claudeSessionId") } else { .None }
+    let session_id_changed = existing_id is .Some(id) && id != a.claude_session_id
+    if a.source_transcript is .Some(src) {
+        if !session_id_changed || !(existing_id is .Some(id) && src.session_id == id) {
+            fail StoreInputError { why: "sourceTranscript.sessionId must match the replaced claudeSessionId" }
+        }
+    }
+    let rollback_key: Option<str> = if a.rollback_mapping_key is .Some(k) { .Some(k.clone()) } else if existing_assignment is .Some(x) { .Some(x.mapping_key.clone()) } else { .None }
+    // The rollback mapping must exist and, when it is the route's current
+    // mapping, match the route's recorded generation.
+    let rollback_generation: Option<str> = .None
+    if rollback_key is .Some(rk) && rk != key {
+        let .Some(rm) = doc.sessions.get_view(rk) else {
+            fail StoreInputError { why: "priority rollback mapping disappeared before publication" }
+        }
+        let rg = stored_session_generation(rm, rk)
+        if existing_assignment is .Some(x) && x.mapping_key == rk && x.mapping_generation != rg {
+            return false
+        }
+        rollback_generation = .Some(rg)
+    }
+
+    // Build the mapping in Meridian's field order.
+    let ex: JsMap<Json> = existing.clone() ?? JsMap.new()
+    let now = SessionEnv.now_ms()
+    let stored: JsMap<Json> = JsMap.new()
+    stored.set("claudeSessionId", .Str(a.claude_session_id.clone()))
+    stored.set("revision", .Num((obj_num(ex, "revision") ?? 0.0) + 1.0))
+    stored.set("generationId", .Str(SessionEnv.uuid()))
+    let created = if ex.get_view("createdAt") is .Some(c) && c.truthy() { c.to_owned() } else { Json.Num(now) }
+    stored.set("createdAt", created)
+    stored.set("lastUsedAt", .Num(now))
+    stored.set("messageCount", .Num(a.message_count))
+    stored.set("lineageHash", .Str(a.lineage_hash.clone()))
+    put_opt(mut stored, "clientLineageHash", move json_opt(a.client_lineage_hash))
+    put_opt(mut stored, "resumeContextHash", move json_opt(a.resume_context_hash))
+    stored.set("messageHashes", json_strs(a.message_hashes))
+    stored.set("messageBlockHashes", json_str_rows(a.message_block_hashes))
+    if a.sdk_message_uuids is .Some(u) {
+        stored.set("sdkMessageUuids", json_opt_strs(u))
+    }
+    if a.passthrough_tool_call_assistant_uuid is .Set(u) {
+        stored.set("passthroughToolCallAssistantUuid", .Str(u.clone()))
+    }
+    if a.passthrough_tool_call_ids is .Set(ids) {
+        stored.set("passthroughToolCallIds", json_strs(ids))
+    }
+    if a.context_usage is .Some(u) {
+        stored.set("contextUsage", u.clone())
+    }
+    let arg_current: Option<Json> = if a.current_transcript is .Some(l) { .Some(l.to_json()) } else { .None }
+    let arg_source: Option<Json> = if a.source_transcript is .Some(l) { .Some(l.to_json()) } else { .None }
+    let stored_current: Option<Json> = if ex.get_view("currentTranscript") is .Some(c) { .Some(c.to_owned()) } else { .None }
+    let resolved_current: Option<Json> = if session_id_changed { arg_current } else if stored_current.is_some() { stored_current.clone() } else { arg_current }
+    let previous_transcript: Option<Json> = if session_id_changed {
+        if stored_current.is_some() { stored_current } else { arg_source }
+    } else if ex.get_view("previousTranscript") is .Some(p) {
+        .Some(p.to_owned())
+    } else {
+        .None
+    }
+    put_opt(mut stored, "currentTranscript", move resolved_current)
+    put_opt(mut stored, "previousTranscript", move previous_transcript)
+    let previous_id: Option<str> = if session_id_changed { existing_id } else { obj_str(ex, "previousClaudeSessionId") }
+    if previous_id is .Some(p) && !p.is_empty() {
+        stored.set("previousClaudeSessionId", .Str(p.clone()))
+    }
+    let mapping_generation = stored_session_generation(stored, key)
+    doc.sessions.set(key, stored)
+
+    doc.meta.upgrade_to_priority()
+    let assignment = PriorityAssignment {
+        profile_id: a.priority.profile_id.clone()
+        last_human_turn_digest: a.priority.last_human_turn_digest.clone()
+        last_human_turn_issued_at: a.priority.last_human_turn_issued_at
+        mapping_key: key.clone()
+        mapping_generation: mapping_generation.clone()
+        generation_id: SessionEnv.uuid()
+        updated_at: now.to_u64()
+    }
+    doc.meta.priority_assignments.set(route, assignment.clone())
+    if rollback_key is .Some(rk) && rk != key {
+        let keep_existing = doc.meta.priority_rollback_mappings.get_view(route) is .Some(r) && r.mapping_key == rk
+        if !keep_existing {
+            doc.meta.priority_rollback_mappings.set(route, RollbackMapping { mapping_key: rk.clone(), mapping_generation: rollback_generation ?? "" })
+        }
+    } else {
+        let _ = doc.meta.priority_rollback_mappings.delete(route)
+    }
+    advance_key_slot(priority_generation_key(route), mut doc.meta)?
+
+    // Evict unrelated routes, oldest first, until both bounds hold. The
+    // route being published and routes with a rollback marker never go.
+    let rows: Vec<(u64, u64)> = []
+    for i in 0..doc.meta.priority_assignments.len() {
+        let rk = doc.meta.priority_assignments.key_at(i)
+        if rk != route && !doc.meta.priority_rollback_mappings.has(rk) {
+            rows.push((doc.meta.priority_assignments.value_at(i).updated_at, i))
+        }
+    }
+    rows.sort_by { x, y => x.0.cmp(y.0) }
+    let sorted_routes: Vec<str> = []
+    for r in rows {
+        sorted_routes.push(doc.meta.priority_assignments.key_at(r.1).to_owned())
+    }
+    sorted_routes.reverse()
+    while doc.meta.priority_assignments.len() > limits.max_priority_assignments || referenced_mapping_count(doc.meta) > limits.max_sessions {
+        let .Some(victim) = (try sorted_routes.pop()).ok() else {
+            fail StoreInputError { why: "priority route bound cannot admit this publication" }
+        }
+        let _ = doc.meta.priority_assignments.delete(victim)
+        let _ = doc.meta.priority_rollback_mappings.delete(victim)
+        advance_key_slot(priority_generation_key(victim), mut doc.meta)?
+    }
+
+    let protected: Set<str> = Set.new()
+    for i in 0..doc.meta.priority_assignments.len() {
+        let _ = protected.insert(doc.meta.priority_assignments.value_at(i).mapping_key.clone())
+    }
+    let _ = protected.insert(key.clone())
+    for i in 0..doc.meta.priority_rollback_mappings.len() {
+        let _ = protected.insert(doc.meta.priority_rollback_mappings.value_at(i).mapping_key.clone())
+    }
+    prune_unprotected(mut doc, protected, limits.max_sessions)?
+
+    result = .Some(PriorityStoreResult {
+        mapping_generation
+        assignment_generation: priority_assignment_generation_of(assignment, route)
+        previous_mapping: existing
+        previous_assignment: existing_assignment
+    })
+    true
+}
+
+priv fn referenced_mapping_count(meta: StoreMeta) -> u64 {
+    let keys: Set<str> = Set.new()
+    for i in 0..meta.priority_assignments.len() {
+        let _ = keys.insert(meta.priority_assignments.value_at(i).mapping_key.clone())
+    }
+    keys.len()
+}
+
+/// Removes the oldest mappings outside `protected` until the store holds at
+/// most `max(max_sessions, protected mappings present)`.
+priv fn prune_unprotected(mut doc: StoreDocument, protected: Set<str>, max_sessions: u64) fails { SlotExhausted } {
+    let present: u64 = 0
+    for k in protected.items_view() {
+        if doc.sessions.has(k) {
+            present += 1
+        }
+    }
+    let limit = std.num.max(max_sessions, present)
+    if doc.sessions.len() <= limit {
+        return
+    }
+    let rows: Vec<(f64, u64)> = []
+    for i in 0..doc.sessions.len() {
+        if !protected.contains(doc.sessions.key_at(i)) {
+            rows.push((obj_num(doc.sessions.value_at(i), "lastUsedAt") ?? 0.0, i))
+        }
+    }
+    rows.sort_by { x, y => if x.0 < y.0 { Ordering.Less } else if x.0 > y.0 { Ordering.Greater } else { Ordering.Equal } }
+    let excess = doc.sessions.len() - limit
+    let victims: Vec<str> = []
+    for r in rows {
+        if victims.len() == excess {
+            break
+        }
+        victims.push(doc.sessions.key_at(r.1).to_owned())
+    }
+    let _ = doc.sessions.delete_all(victims.clone())
+    for v in victims {
+        advance_key_slot(v, mut doc.meta)?
+    }
+}
+
+/// `FinalizeSharedSessionAndPriorityAssignmentOptions`.
+pub struct PriorityFinalizeArgs {
+    pub key: str
+    pub route_key: str
+    pub expected_mapping_generation: str
+    pub expected_assignment_generation: str
+    pub rollback_mapping_key: Option<str> = .None
+    pub attempt_owner_token: Option<str> = .None
+}
+
+/// The mutator of `finalizeSharedSessionAndPriorityAssignment`.
+pub fn finalize_shared_session_and_priority_assignment(mut doc: StoreDocument, a: PriorityFinalizeArgs, limits: StoreLimits, mut finalized: bool) -> bool needs { SessionEnv } fails { SlotExhausted } {
+    if !doc.meta.is_priority() {
+        return false
+    }
+    let route = a.route_key.clone()
+    if key_generation(a.key, doc.sessions.get_view(a.key), doc.meta) != a.expected_mapping_generation {
+        return false
+    }
+    let .Some(assignment) = doc.meta.priority_assignments.get_view(route) else {
+        return false
+    }
+    if priority_assignment_generation_of(assignment, route) != a.expected_assignment_generation {
+        return false
+    }
+    let rollback_key: Option<str> = if doc.meta.priority_rollback_mappings.get_view(route) is .Some(r) { .Some(r.mapping_key.clone()) } else { .None }
+    if rollback_key != a.rollback_mapping_key {
+        return false
+    }
+    let attempt_owner: Option<Option<str>> = if doc.meta.priority_attempts.get_view(route) is .Some(t) { .Some(t.owner_token.clone()) } else { .None }
+    if a.attempt_owner_token is .Some(token) {
+        if !(attempt_owner is .Some(o) && o is .Some(t) && t == token) {
+            return false
+        }
+    } else if attempt_owner.is_some() {
+        return false
+    }
+    let _ = doc.meta.priority_rollback_mappings.delete(route)
+    if a.attempt_owner_token.is_some() {
+        let _ = doc.meta.priority_attempts.delete(route)
+        advance_key_slot(attempt_key(route), mut doc.meta)?
+    }
+    let uuid = SessionEnv.uuid()
+    let now = SessionEnv.now_ms().to_u64()
+    let _ = doc.meta.priority_assignments.update(route) { x =>
+        x.generation_id = uuid.clone()
+        x.updated_at = now
+    }
+    advance_key_slot(priority_generation_key(route), mut doc.meta)?
+    let protected = route_mapping_keys_of(doc.meta)
+    prune_unprotected(mut doc, protected, limits.max_sessions)?
+    finalized = true
+    true
+}
+
+priv fn route_mapping_keys_of(meta: StoreMeta) -> Set<str> {
+    let keys: Set<str> = Set.new()
+    for i in 0..meta.priority_assignments.len() {
+        let _ = keys.insert(meta.priority_assignments.value_at(i).mapping_key.clone())
+    }
+    for i in 0..meta.priority_rollback_mappings.len() {
+        let _ = keys.insert(meta.priority_rollback_mappings.value_at(i).mapping_key.clone())
+    }
+    keys
+}
+
+/// `RollbackSharedSessionAndPriorityAssignmentOptions` (and the recovery
+/// variant's `settlePendingAttempt`).
+pub struct PriorityRollbackArgs {
+    pub key: str
+    pub route_key: str
+    pub expected_mapping_generation: str
+    pub expected_assignment_generation: str
+    pub previous_mapping: Option<JsMap<Json>>
+    pub previous_assignment: Option<PriorityAssignment>
+    pub attempt_owner_token: Option<str> = .None
+}
+
+/// `RollbackSharedSessionAndPriorityAssignmentResult`.
+pub struct PriorityRollbackResult {
+    pub mapping_generation: str
+    pub assignment_generation: str
+    pub restored_mapping: Option<JsMap<Json>>
+    pub restored_assignment: Option<PriorityAssignment>
+}
+
+/// The mutator of `performSharedPriorityRollback`: plain rollback with
+/// `recovery` false, fence recovery (`recoverPriorityPublicationRollback`)
+/// with `recovery` true and `block_matching_attempt` from
+/// `settlePendingAttempt === "block"`.
+pub fn rollback_shared_session_and_priority_assignment(mut doc: StoreDocument, a: PriorityRollbackArgs, recovery: bool, block_matching_attempt: bool, mut result: Option<PriorityRollbackResult>) -> bool needs { SessionEnv } fails { SlotExhausted } {
+    if !doc.meta.is_priority() {
+        return false
+    }
+    let route = a.route_key.clone()
+    let key = a.key.clone()
+    if key_generation(key, doc.sessions.get_view(key), doc.meta) != a.expected_mapping_generation {
+        return false
+    }
+    if priority_assignment_generation(route, doc.meta.priority_assignments.get_view(route), doc.meta) != a.expected_assignment_generation {
+        return false
+    }
+    let attempt: Option<PriorityAttempt> = if doc.meta.priority_attempts.get_view(route) is .Some(t) { .Some(t.to_owned()) } else { .None }
+    let attempt_owner: Option<str> = if attempt is .Some(t) { t.owner_token.clone() } else { .None }
+    if recovery {
+        if a.attempt_owner_token is .Some(token) {
+            if attempt_owner is .Some(o) && o != token {
+                return false
+            }
+        } else if attempt.is_some() {
+            return false
+        }
+    } else if a.attempt_owner_token is .Some(token) {
+        if !(attempt_owner is .Some(o) && o == token) {
+            return false
+        }
+    } else if attempt.is_some() {
+        return false
+    }
+    let expected_rollback: Option<RollbackMapping> = if a.previous_assignment is .Some(p) && p.mapping_key != key {
+        .Some(RollbackMapping { mapping_key: p.mapping_key.clone(), mapping_generation: p.mapping_generation.clone() })
+    } else {
+        .None
+    }
+    let actual_rollback: Option<RollbackMapping> = if doc.meta.priority_rollback_mappings.get_view(route) is .Some(r) { .Some(r.to_owned()) } else { .None }
+    if actual_rollback != expected_rollback {
+        return false
+    }
+
+    // `{ ...previousMapping, revision, generationId }`.
+    let restored: Option<JsMap<Json>> = .None
+    if a.previous_mapping is .Some(prev) {
+        let m = prev.clone()
+        let revision = obj_num(m, "revision") ?? 0.0
+        m.set("revision", .Num(revision + 1.0))
+        m.set("generationId", .Str(SessionEnv.uuid()))
+        doc.sessions.set(key, m.clone())
+        restored = .Some(m)
+    } else {
+        let _ = doc.sessions.delete(key)
+        advance_key_slot(key, mut doc.meta)?
+    }
+    let mapping_generation = key_generation(key, doc.sessions.get_view(key), doc.meta)
+
+    let restored_assignment: Option<PriorityAssignment> = .None
+    if a.previous_assignment is .Some(prev) {
+        let x = prev.clone()
+        if x.mapping_key == key {
+            x.mapping_generation = mapping_generation.clone()
+        }
+        x.generation_id = SessionEnv.uuid()
+        x.updated_at = SessionEnv.now_ms().to_u64()
+        doc.meta.priority_assignments.set(route, x.clone())
+        restored_assignment = .Some(x)
+    } else {
+        let _ = doc.meta.priority_assignments.delete(route)
+    }
+    let _ = doc.meta.priority_rollback_mappings.delete(route)
+    if block_matching_attempt && a.attempt_owner_token is .Some(token) && attempt is .Some(t) && t.owner_token is .Some(o) && o == token {
+        let promote = t.pending_turn_issued_at is .Some(p) && (t.blocked_turn_issued_at.is_none() || p > (t.blocked_turn_issued_at ?? 0))
+        doc.meta.priority_attempts.set(route, PriorityAttempt {
+            blocked: true
+            blocked_turn_digest: if promote { t.pending_turn_digest.clone() } else { t.blocked_turn_digest.clone() }
+            blocked_turn_issued_at: if promote { t.pending_turn_issued_at } else { t.blocked_turn_issued_at }
+            pending_turn_digest: .None
+            pending_turn_issued_at: .None
+            owner_token: .None
+            generation_id: SessionEnv.uuid()
+            updated_at: SessionEnv.now_ms().to_u64()
+        })
+        advance_key_slot(attempt_key(route), mut doc.meta)?
+    }
+    advance_key_slot(priority_generation_key(route), mut doc.meta)?
+    let assignment_generation = priority_assignment_generation(route, doc.meta.priority_assignments.get_view(route), doc.meta)
+    result = .Some(PriorityRollbackResult {
+        mapping_generation
+        assignment_generation
+        restored_mapping: restored
+        restored_assignment
+    })
+    true
+}

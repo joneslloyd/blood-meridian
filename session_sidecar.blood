@@ -1,0 +1,845 @@
+namespace blood_meridian.session
+
+// `session-gc.json`, the transcript lifecycle sidecar: the codec of
+// `bookkeeping/legacyCodec.ts` and the pure selection rules of
+// `src/proxy/sessionLifecycle.ts` (reconcile, deletion claim and settlement,
+// tombstone pruning, admission). The sidecar lock and the SDK deletion child
+// are not ported here. Resources stay as parsed JSON and are edited in
+// place, as Meridian edits its parsed objects, so field order survives.
+
+pub const SIDECAR_NAME: str = "session-gc.json"
+pub const SIDECAR_VERSION: u64 = 2
+
+/// `SessionLifecycleCorruptError`.
+@derive(Show)
+pub struct SidecarCorrupt {
+    pub why: str
+}
+
+/// `SessionLifecycleError` / `SessionLifecycleBacklogError`.
+@derive(Show)
+pub struct LifecycleError {
+    pub why: str
+    pub backlog: bool
+}
+
+/// A parsed sidecar. `head` is the top-level object with its `resources`
+/// value held separately, so its key keeps its position.
+pub struct Sidecar {
+    pub head: JsMap<Json>
+    pub resources: JsMap<JsMap<Json>>
+}
+
+/// The sidecar `readSidecar` returns for a missing file.
+pub fn Sidecar.empty() -> Sidecar {
+    let head: JsMap<Json> = JsMap.new()
+    head.set("version", .Num(2.0))
+    let fence: JsMap<Json> = JsMap.new()
+    let meta: JsMap<Json> = JsMap.new()
+    meta.set("fenceSlots", .Obj(fence))
+    head.set("meta", .Obj(meta))
+    head.set("resources", .Null)
+    Sidecar { head, resources: JsMap.new() }
+}
+
+/// `serializeLegacySidecar(sidecar)`: compact JSON and one trailing newline.
+pub fn serialize_sidecar(s: Sidecar) -> str {
+    let out: str = "{"
+    for i in 0..s.head.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let k = s.head.key_at(i)
+        push_js_string(mut out, k)
+        out.push(":")
+        if k == "resources" {
+            out.push("{")
+            for j in 0..s.resources.len() {
+                if j > 0 {
+                    out.push(",")
+                }
+                push_js_string(mut out, s.resources.key_at(j))
+                out.push(":")
+                push_object(mut out, s.resources.value_at(j))
+            }
+            out.push("}")
+        } else {
+            push_json(mut out, s.head.value_at(i))
+        }
+    }
+    out.push("}\n")
+    out
+}
+
+// --- Validation ---
+
+/// `resourceKey(locator)`: SHA-256 of `configDir`, NUL, `sessionId`.
+pub fn transcript_resource_key(l: TranscriptLocator) -> str {
+    sha256_hex("${l.config_dir}\u{0}${l.session_id}")
+}
+
+/// `isValidLocator(value)`.
+pub fn is_valid_locator(v: Json) -> bool {
+    let .Obj(o) = v else {
+        return false
+    }
+    for i in 0..o.len() {
+        let k = o.key_at(i)
+        if k != "sessionId" && k != "configDir" && k != "projectDir" && k != "lifecycleGeneration" {
+            return false
+        }
+    }
+    let id_ok = v.str_field("sessionId") is .Some(id) && !id.is_empty()
+    let cfg_ok = v.str_field("configDir") is .Some(c) && is_absolute_path(c)
+    let pd_ok = !o.has("projectDir") || (v.str_field("projectDir") is .Some(p) && is_absolute_path(p))
+    let lg_ok = !o.has("lifecycleGeneration") || (v.str_field("lifecycleGeneration") is .Some(g) && !g.is_empty())
+    id_ok && cfg_ok && pd_ok && lg_ok
+}
+
+/// `isState(value)`.
+pub fn is_resource_state(s: str) -> bool {
+    s == "prepared" || s == "live" || s == "retired" || s == "deleting" || s == "deleted"
+}
+
+priv fn finite_field(o: JsMap<Json>, k: str) -> bool {
+    obj_num(o, k) is .Some(n) && is_finite(n)
+}
+
+priv fn incarnation_field_ok(o: JsMap<Json>, k: str) -> bool {
+    let .Some(v) = o.get_view(k) else {
+        return true
+    }
+    parse_process_incarnation(v).is_some()
+}
+
+/// `isValidActiveLeases(value)`.
+pub fn is_valid_active_leases(v: Json) -> bool {
+    let .Obj(leases) = v else {
+        return false
+    }
+    for i in 0..leases.len() {
+        let token = leases.key_at(i)
+        let lease = leases.value_at(i)
+        let .Obj(l) = lease else {
+            return false
+        }
+        if token.is_empty() || !(obj_str(l, "token") is .Some(t) && t == token) {
+            return false
+        }
+        let .Some(owner) = l.get_view("owner") else {
+            return false
+        }
+        if parse_process_incarnation(owner).is_none() {
+            return false
+        }
+        if l.get_view("purpose") is .Some(p) && !(p.as_str() is .Some(ps) && ps == "publication") {
+            return false
+        }
+        let publication = obj_str(l, "purpose") == .Some("publication")
+        if publication && (l.has("executor") || l.has("executorRecoverable")) {
+            return false
+        }
+        if !incarnation_field_ok(l, "executor") {
+            return false
+        }
+        if l.get_view("executorRecoverable") is .Some(r) && !(r is .Bool(_)) {
+            return false
+        }
+        if l.has("executorRecoverable") && !l.has("executor") {
+            return false
+        }
+        if !finite_field(l, "createdAt") {
+            return false
+        }
+    }
+    true
+}
+
+/// `hasValidTranscriptResourceFields(value, key)`.
+pub fn has_valid_resource_fields(v: Json, key: str) -> bool {
+    if !is_sha256_hex(key) {
+        return false
+    }
+    let .Obj(o) = v else {
+        return false
+    }
+    if obj_str(o, "key") != .Some(key.clone()) {
+        return false
+    }
+    let .Some(loc) = o.get_view("locator") else {
+        return false
+    }
+    if !is_valid_locator(loc) {
+        return false
+    }
+    let .Some(l) = TranscriptLocator.from_json(loc) else {
+        return false
+    }
+    if transcript_resource_key(l) != key {
+        return false
+    }
+    let state = obj_str(o, "state") ?? ""
+    if !is_resource_state(state) || !finite_field(o, "createdAt") || !finite_field(o, "updatedAt") {
+        return false
+    }
+    if !(obj_num(o, "attempts") is .Some(a) && is_safe_integer(a) && a >= 0.0) {
+        return false
+    }
+    if o.has("nextAttemptAt") && !finite_field(o, "nextAttemptAt") {
+        return false
+    }
+    for f in ["lastError", "deletionToken"] {
+        if o.get_view(f) is .Some(x) && !(x is .Str(_)) {
+            return false
+        }
+    }
+    if !incarnation_field_ok(o, "deletionOwner") || !incarnation_field_ok(o, "deletionExecutor") {
+        return false
+    }
+    if o.get_view("deletionProcessGroupId") is .Some(g) {
+        if !(g.as_num() is .Some(n) && is_safe_integer(n) && n > 0.0) {
+            return false
+        }
+    }
+    let deletion_fields = o.has("deletionToken") || o.has("deletionOwner") || o.has("deletionExecutor") || o.has("deletionProcessGroupId")
+    if state != "deleting" && deletion_fields {
+        return false
+    }
+    if o.has("deletionExecutor") && !o.has("deletionOwner") {
+        return false
+    }
+    if o.has("deletionProcessGroupId") && !o.has("deletionExecutor") {
+        return false
+    }
+    if o.get_view("activeLeases") is .Some(al) {
+        return is_valid_active_leases(al)
+    }
+    true
+}
+
+/// JavaScript `Number(text)` for the counter of a lifecycle generation:
+/// surrounding whitespace is ignored and an empty string is 0.
+priv fn js_number(text: str) -> f64 {
+    let t = text.trim()
+    if t.is_empty() {
+        return 0.0
+    }
+    if t.starts_with("0x") || t.starts_with("0X") {
+        let v: f64 = 0.0
+        for i in 2..t.len() {
+            let c = t.byte(i)
+            let d: f64 = if c >= '0' && c <= '9' { (c - '0').to_f64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_f64() + 10.0 } else if c >= 'A' && c <= 'F' { (c - 'A').to_f64() + 10.0 } else { return std.f64.NAN }
+            v = v * 16.0 + d
+        }
+        return if t.len() > 2 { v } else { std.f64.NAN }
+    }
+    if t == "Infinity" || t == "+Infinity" {
+        return std.f64.INFINITY
+    }
+    std.num.parse_f64(t) ?? std.f64.NAN
+}
+
+/// `lifecycleGenerationIsValid(value, key)`; the counter when valid.
+pub fn lifecycle_generation_counter(value: str, key: str) -> Option<f64> {
+    let prefix = "r:$key:"
+    if !value.starts_with(prefix) {
+        return .None
+    }
+    let n = js_number(value[prefix.len()..])
+    if is_safe_integer(n) && n > 0.0 {
+        return .Some(n)
+    }
+    .None
+}
+
+/// `fenceSlotForKey(key)`.
+pub fn fence_slot_for_key(key: str) -> str {
+    let n = std.num.min(4, key.len())
+    let head: view str = key[0..n]
+    head.to_owned()
+}
+
+/// `isValidSidecar(value)`.
+pub fn is_valid_sidecar(v: Json) -> bool {
+    if v.num_field("version") != .Some(2.0) {
+        return false
+    }
+    let meta = v.field("meta") ?? Json.Null
+    let .Some(Json.Obj(fence)) = meta.field("fenceSlots") else {
+        return false
+    }
+    if !(meta is .Obj(_)) {
+        return false
+    }
+    let .Some(Json.Obj(resources)) = v.field("resources") else {
+        return false
+    }
+    for i in 0..fence.len() {
+        let slot = fence.key_at(i)
+        let ok_slot = slot.len() == 4 && std.enc.is_lower_hex(slot)
+        let ok_counter = fence.value_at(i).as_num() is .Some(c) && is_safe_integer(c) && c > 0.0
+        if !ok_slot || !ok_counter {
+            return false
+        }
+    }
+    for i in 0..resources.len() {
+        let key = resources.key_at(i).to_owned()
+        let r = resources.value_at(i)
+        if !has_valid_resource_fields(r, key) {
+            return false
+        }
+        let .Some(g) = r.str_field("generation") else {
+            return false
+        }
+        let .Some(counter) = lifecycle_generation_counter(g, key) else {
+            return false
+        }
+        let slot_value = obj_num(fence, fence_slot_for_key(key)) ?? 0.0
+        if !(slot_value >= counter) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fence_slots_of(head: JsMap<Json>) -> JsMap<Json> {
+    if head.get_view("meta") is .Some(Json.Obj(m)) && m.get_view("fenceSlots") is .Some(Json.Obj(f)) {
+        return f.clone()
+    }
+    JsMap.new()
+}
+
+priv fn set_fence_slots(mut head: JsMap<Json>, fence: JsMap<Json>) {
+    let _ = head.update("meta") { m =>
+        if m is .Obj(mo) {
+            let next = mo.clone()
+            next.set("fenceSlots", .Obj(fence.clone()))
+            m = .Obj(next)
+        }
+    }
+}
+
+/// `allocateLifecycleGeneration(sidecar, key)`.
+pub fn allocate_lifecycle_generation(mut s: Sidecar, key: str) -> str fails { SidecarCorrupt } {
+    let slot = fence_slot_for_key(key)
+    let fence = fence_slots_of(s.head)
+    let current = obj_num(fence, slot) ?? 0.0
+    if !is_safe_integer(current) || current < 0.0 || current >= 9007199254740991.0 {
+        fail SidecarCorrupt { why: "lifecycle fence slot $slot is exhausted or corrupt" }
+    }
+    let next = current + 1.0
+    fence.set(slot, .Num(next))
+    set_fence_slots(mut s.head, fence)
+    "r:$key:${next.to_u64()}"
+}
+
+priv fn split_sidecar(v: Json) -> Sidecar {
+    let head: JsMap<Json> = JsMap.new()
+    let resources: JsMap<JsMap<Json>> = JsMap.new()
+    if v is .Obj(o) {
+        for i in 0..o.len() {
+            let k = o.key_at(i).to_owned()
+            if k == "resources" {
+                head.set(k, .Null)
+                if o.value_at(i) is .Obj(rs) {
+                    for j in 0..rs.len() {
+                        if rs.value_at(j) is .Obj(r) {
+                            resources.set(rs.key_at(j).to_owned(), r.clone())
+                        }
+                    }
+                }
+            } else {
+                head.set(k, o.value_at(i).to_owned())
+            }
+        }
+    }
+    Sidecar { head, resources }
+}
+
+/// `upgradeLegacySidecar(value)`: version 1 gains fence slots and a
+/// generation per resource. Anything else is returned unchanged.
+pub fn upgrade_legacy_sidecar(v: Json) -> Json {
+    if v.num_field("version") != .Some(1.0) {
+        return v.clone()
+    }
+    let .Some(Json.Obj(resources)) = v.field("resources") else {
+        return v.clone()
+    }
+    let up = Sidecar.empty()
+    for i in 0..resources.len() {
+        let key = resources.key_at(i).to_owned()
+        let raw = resources.value_at(i)
+        if !has_valid_resource_fields(raw, key) {
+            return v.clone()
+        }
+        let generation = allocate_lifecycle_generation(mut up, key) catch {
+            SidecarCorrupt { .. } => return v.clone()
+        }
+        let .Obj(r) = raw else {
+            return v.clone()
+        }
+        let entry = r.clone()
+        entry.set("key", .Str(key.clone()))
+        entry.set("generation", .Str(generation))
+        up.resources.set(key, entry)
+    }
+    sidecar_to_json(up)
+}
+
+/// The whole sidecar as one JSON value.
+pub fn sidecar_to_json(s: Sidecar) -> Json {
+    let o: JsMap<Json> = JsMap.new()
+    for i in 0..s.head.len() {
+        let k = s.head.key_at(i).to_owned()
+        if k == "resources" {
+            let rs: JsMap<Json> = JsMap.new()
+            for j in 0..s.resources.len() {
+                rs.set(s.resources.key_at(j).to_owned(), .Obj(s.resources.value_at(j).to_owned()))
+            }
+            o.set(k, .Obj(rs))
+        } else {
+            o.set(k, s.head.value_at(i).to_owned())
+        }
+    }
+    .Obj(o)
+}
+
+/// `parseLegacySidecar(raw, source)`.
+pub fn parse_sidecar(raw: str, source: str) -> Sidecar fails { SidecarCorrupt } {
+    let v = parse_json(raw) catch {
+        JsonBad { at, why } => fail SidecarCorrupt { why: "cannot parse $source: $why at $at" }
+    }
+    let upgraded = upgrade_legacy_sidecar(v)
+    if !is_valid_sidecar(upgraded) {
+        fail SidecarCorrupt { why: "invalid or unsupported $source" }
+    }
+    split_sidecar(upgraded)
+}
+
+// --- Selection rules ---
+
+/// The lifecycle's numeric options (`SessionLifecycleOptions`).
+@derive(Copy)
+pub struct LifecycleOptions {
+    pub max_pending: u64 = 256
+    pub max_tombstones: u64 = 256
+    pub max_deletes_per_run: u64 = 16
+    pub prepared_grace_ms: f64 = 300000.0
+    pub retired_grace_ms: f64 = 660000.0
+    pub unarmed_lease_ttl_ms: f64 = 660000.0
+    pub retry_base_ms: f64 = 5000.0
+    pub retry_max_ms: f64 = 3600000.0
+    /// `.None` derives `maxStoredSessions * 2 + maxPending`.
+    pub max_owned: Option<u64> = .None
+}
+
+priv fn state_of(r: JsMap<Json>) -> str {
+    obj_str(r, "state") ?? ""
+}
+
+/// `pendingResourceCount(sidecar)`.
+pub fn pending_resource_count(s: Sidecar) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.resources.len() {
+        let st = state_of(s.resources.value_at(i))
+        if st == "prepared" || st == "retired" || st == "deleting" {
+            n += 1
+        }
+    }
+    n
+}
+
+/// `PinIndex`: resource key to the lifecycle generations its pins name;
+/// `.None` is a legacy pin across generations. Pins must already be
+/// canonical (`canonicalizeLocator`, which resolves real paths).
+pub struct PinIndex {
+    priv keys: Map<str, Vec<Option<str>>>
+}
+
+/// `indexPins(pins)` over canonical locators.
+pub fn index_pins(pins: Vec<TranscriptLocator>) -> PinIndex {
+    let keys: Map<str, Vec<Option<str>>> = Map.new()
+    for p in pins {
+        let k = transcript_resource_key(p)
+        let gens: Vec<Option<str>> = keys.lookup(k) ?? []
+        gens.push(p.lifecycle_generation.clone())
+        keys.insert(k, gens)
+    }
+    PinIndex { keys }
+}
+
+/// `resourceIsPinned(resource, pins)`.
+pub fn resource_is_pinned(r: JsMap<Json>, pins: PinIndex) -> bool {
+    let key = obj_str(r, "key") ?? ""
+    let .Some(gens) = pins.keys.lookup(key) else {
+        return false
+    }
+    let generation = obj_str(r, "generation")
+    for g in gens {
+        if g.is_none() || g == generation {
+            return true
+        }
+    }
+    false
+}
+
+/// `hasActiveTranscriptLease(resource)`.
+pub fn has_active_lease(r: JsMap<Json>) -> bool {
+    r.get_view("activeLeases") is .Some(Json.Obj(l)) && l.len() > 0
+}
+
+/// `pruneDeadActiveLeases(resource, now, unarmedLeaseTtlMs)`. `is_dead`
+/// is `processIncarnationIsDead`; `predates_boot` is
+/// `processIncarnationPredatesBoot`.
+pub fn prune_dead_active_leases(mut r: JsMap<Json>, now: f64, ttl: f64, is_dead: ProcessIncarnation -> bool, predates_boot: ProcessIncarnation -> bool) -> bool {
+    let .Some(Json.Obj(leases)) = r.get_view("activeLeases") else {
+        return false
+    }
+    let next = leases.clone()
+    let victims: Vec<str> = []
+    for i in 0..next.len() {
+        let lease = next.value_at(i)
+        let executor: Option<ProcessIncarnation> = if lease.field("executor") is .Some(e) { parse_process_incarnation(e) } else { .None }
+        let has_executor = lease.field("executor").is_some()
+        let executor_dead = if executor is .Some(e) {
+            if lease.field("executorRecoverable") is .Some(Json.Bool(false)) { predates_boot(e) } else { is_dead(e) }
+        } else {
+            false
+        }
+        let created = lease.num_field("createdAt") ?? 0.0
+        let unarmed_expired = !has_executor && now - created > ttl
+        let owner: Option<ProcessIncarnation> = if lease.field("owner") is .Some(o) { parse_process_incarnation(o) } else { .None }
+        let owner_dead = match owner {
+            .Some(o) => is_dead(o)
+            .None => false
+        }
+        let unarmed_owner_dead = !has_executor && !unarmed_expired && owner_dead
+        if executor_dead || unarmed_owner_dead || unarmed_expired {
+            victims.push(next.key_at(i).to_owned())
+        }
+    }
+    if victims.is_empty() {
+        return false
+    }
+    let _ = next.delete_all(victims)
+    if next.len() == 0 {
+        let _ = r.delete("activeLeases")
+    } else {
+        r.set("activeLeases", .Obj(next))
+    }
+    true
+}
+
+/// `ReconcileResult`.
+@derive(Copy, Eq, Show)
+pub struct ReconcileResult {
+    pub prepared_retired: u64 = 0
+    pub live_retired: u64 = 0
+    pub resources_pinned: u64 = 0
+    pub deleting_recovered: u64 = 0
+}
+
+priv fn edit_resource(mut s: Sidecar, i: u64, f: (mut JsMap<Json>) -> ()) {
+    s.resources.update_at(i, f)
+}
+
+/// The body of `reconcileUnderLock`. Returns whether the sidecar changed
+/// and must be written. `group_empty` is `processGroupIsEmpty`;
+/// `is_win32` skips the group check as Meridian does there.
+pub fn reconcile_sidecar(mut s: Sidecar, pins: PinIndex, o: LifecycleOptions, now: f64, is_dead: ProcessIncarnation -> bool, predates_boot: ProcessIncarnation -> bool, group_empty: u64 -> bool, is_win32: bool, mut result: ReconcileResult) -> bool fails { LifecycleError } {
+    let pinned: Set<str> = Set.new()
+    for i in 0..s.resources.len() {
+        if resource_is_pinned(s.resources.value_at(i), pins) {
+            let _ = pinned.insert(s.resources.key_at(i).to_owned())
+        }
+    }
+    let prepared_cutoff = now - o.prepared_grace_ms
+    let changed = false
+    for i in 0..s.resources.len() {
+        let key = s.resources.key_at(i).to_owned()
+        let r = s.resources.value_at(i).to_owned()
+        if prune_dead_active_leases(mut r, now, o.unarmed_lease_ttl_ms, is_dead, predates_boot) {
+            s.resources.set(key, r)
+            changed = true
+        }
+    }
+    let pending = pending_resource_count(s)
+    let passive_limit = if o.max_pending > 1 { o.max_pending - 1 } else { o.max_pending }
+
+    for i in 0..s.resources.len() {
+        let r = s.resources.value_at(i)
+        if state_of(r) != "deleting" {
+            continue
+        }
+        let owner: Option<ProcessIncarnation> = if r.get_view("deletionOwner") is .Some(j) { parse_process_incarnation(j) } else { .None }
+        let owner_dead = match owner {
+            .Some(ow) => is_dead(ow)
+            .None => false
+        }
+        if !owner_dead {
+            continue
+        }
+        let executor: Option<ProcessIncarnation> = if r.get_view("deletionExecutor") is .Some(j) { parse_process_incarnation(j) } else { .None }
+        let group = obj_num(r, "deletionProcessGroupId")
+        let executor_dead = match executor {
+            .Some(e) => match group {
+                .Some(g) => is_dead(e) && (is_win32 || group_empty(g.to_u64()))
+                .None => false
+            }
+            .None => false
+        }
+        let owner_died_before_handshake = !r.has("deletionExecutor")
+        if !executor_dead && !owner_died_before_handshake {
+            continue
+        }
+        s.resources.update_at(i) { x =>
+            x.set("state", .Str("retired"))
+            x.set("updatedAt", .Num(now))
+            x.set("nextAttemptAt", .Num(now))
+            let _ = x.delete("deletionToken")
+            let _ = x.delete("deletionOwner")
+            let _ = x.delete("deletionExecutor")
+            let _ = x.delete("deletionProcessGroupId")
+        }
+        result.deleting_recovered += 1
+        changed = true
+    }
+
+    // Rescue durable pins first, releasing pending capacity.
+    for i in 0..s.resources.len() {
+        let key = s.resources.key_at(i).to_owned()
+        if !pinned.contains(key) {
+            continue
+        }
+        result.resources_pinned += 1
+        let st = state_of(s.resources.value_at(i))
+        if st == "deleted" {
+            fail LifecycleError { why: "pinned transcript $key was already deleted", backlog: false }
+        }
+        if st == "prepared" || st == "retired" {
+            s.resources.update_at(i) { x =>
+                x.set("state", .Str("live"))
+                x.set("updatedAt", .Num(now))
+                let _ = x.delete("nextAttemptAt")
+                let _ = x.delete("lastError")
+            }
+            pending -= 1
+            changed = true
+        }
+    }
+
+    for i in 0..s.resources.len() {
+        let key = s.resources.key_at(i).to_owned()
+        let r = s.resources.value_at(i)
+        if pinned.contains(key) || has_active_lease(r) {
+            continue
+        }
+        let st = state_of(r)
+        let updated = obj_num(r, "updatedAt") ?? 0.0
+        if st == "prepared" && updated <= prepared_cutoff {
+            retire(mut s, i, now, o.retired_grace_ms)
+            result.prepared_retired += 1
+            changed = true
+        } else if st == "live" && pending < passive_limit {
+            retire(mut s, i, now, o.retired_grace_ms)
+            result.live_retired += 1
+            pending += 1
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn retire(mut s: Sidecar, i: u64, now: f64, grace: f64) {
+    s.resources.update_at(i) { x =>
+        x.set("state", .Str("retired"))
+        x.set("updatedAt", .Num(now))
+        x.set("nextAttemptAt", .Num(now + grace))
+    }
+}
+
+/// Orders resources by `updatedAt`, then key (`localeCompare` agrees with
+/// byte order on lowercase hex keys). `newest_first` reverses `updatedAt`.
+priv fn ordered_positions(s: Sidecar, positions: Vec<u64>, newest_first: bool) -> Vec<u64> {
+    let rows: Vec<(f64, str, u64)> = []
+    for i in positions {
+        let r = s.resources.value_at(i)
+        rows.push((obj_num(r, "updatedAt") ?? 0.0, s.resources.key_at(i).to_owned(), i))
+    }
+    rows.sort_by { a, b =>
+        let by_time = if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+        let t = if newest_first { by_time.reverse() } else { by_time }
+        if t is .Equal { a.1.cmp(b.1) } else { t }
+    }
+    let out: Vec<u64> = []
+    for r in rows {
+        out.push(r.2)
+    }
+    out
+}
+
+/// `claimDeletion`'s candidate: the oldest retired, unpinned, unleased
+/// resource whose retry time has come.
+pub fn select_deletion_candidate(s: Sidecar, pins: PinIndex, now: f64) -> Option<str> {
+    let eligible: Vec<u64> = []
+    for i in 0..s.resources.len() {
+        let r = s.resources.value_at(i)
+        if state_of(r) == "retired" && !resource_is_pinned(r, pins) && !has_active_lease(r) && (obj_num(r, "nextAttemptAt") ?? 0.0) <= now {
+            eligible.push(i)
+        }
+    }
+    let ordered = ordered_positions(s, eligible, false)
+    if ordered.get_view(0) is .Some(i) {
+        return .Some(s.resources.key_at(i).to_owned())
+    }
+    .None
+}
+
+/// Marks the candidate `deleting` under `deletion_token` and `owner`, as
+/// `claimDeletion` does.
+pub fn claim_deletion(mut s: Sidecar, key: str, now: f64, deletion_token: str, owner: ProcessIncarnation) -> bool {
+    let .Some(i) = s.resources.position(key) else {
+        return false
+    }
+    s.resources.update_at(i) { x =>
+        x.set("state", .Str("deleting"))
+        x.set("updatedAt", .Num(now))
+        x.set("deletionToken", .Str(deletion_token.clone()))
+        x.set("deletionOwner", owner.to_json())
+        let _ = x.delete("deletionExecutor")
+        let _ = x.delete("deletionProcessGroupId")
+    }
+    true
+}
+
+/// `finishDeletion`: settles a claimed deletion. `failure` is the error
+/// message of a failed attempt.
+pub fn finish_deletion(mut s: Sidecar, key: str, deletion_token: str, failure: Option<str>, o: LifecycleOptions, now: f64) fails { LifecycleError } {
+    let .Some(i) = s.resources.position(key) else {
+        fail LifecycleError { why: "deletion lease for $key was lost", backlog: false }
+    }
+    let r = s.resources.value_at(i)
+    if state_of(r) != "deleting" || obj_str(r, "deletionToken") != .Some(deletion_token.clone()) {
+        fail LifecycleError { why: "deletion lease for $key was lost", backlog: false }
+    }
+    s.resources.update_at(i) { x =>
+        x.set("updatedAt", .Num(now))
+        let _ = x.delete("deletionToken")
+        let _ = x.delete("deletionOwner")
+        let _ = x.delete("deletionExecutor")
+        let _ = x.delete("deletionProcessGroupId")
+        if failure is .Some(message) {
+            x.set("state", .Str("retired"))
+            let attempts = (obj_num(x, "attempts") ?? 0.0) + 1.0
+            x.set("attempts", .Num(attempts))
+            x.set("lastError", .Str(js_slice_utf16(message, 1000)))
+            let exponent = std.num.min(attempts - 1.0, 20.0)
+            let factor: f64 = 1.0
+            for _ in 0..exponent.to_u64() {
+                factor *= 2.0
+            }
+            let delay = std.num.min(o.retry_max_ms, o.retry_base_ms * factor)
+            x.set("nextAttemptAt", .Num(now + delay))
+        } else {
+            x.set("state", .Str("deleted"))
+            let _ = x.delete("nextAttemptAt")
+            let _ = x.delete("lastError")
+        }
+    }
+    prune_tombstones(mut s, o)
+}
+
+/// `string.slice(0, n)` in UTF-16 units, never splitting a character.
+pub fn js_slice_utf16(s: str, n: u64) -> str {
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let w: u64 = if b >= 0xF0 { 2 } else { 1 }
+        let step: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        if units + w > n {
+            break
+        }
+        units += w
+        i += step
+    }
+    let head: view str = s[0..i]
+    head.to_owned()
+}
+
+/// `pruneTombstones(sidecar, options)`: keeps the newest `maxTombstones`
+/// deleted resources.
+pub fn prune_tombstones(mut s: Sidecar, o: LifecycleOptions) {
+    let deleted: Vec<u64> = []
+    for i in 0..s.resources.len() {
+        if state_of(s.resources.value_at(i)) == "deleted" {
+            deleted.push(i)
+        }
+    }
+    let ordered = ordered_positions(s, deleted, true)
+    if ordered.len() <= o.max_tombstones {
+        return
+    }
+    let victims: Vec<str> = []
+    for k in o.max_tombstones..ordered.len() {
+        victims.push(s.resources.key_at(ordered[k]).to_owned())
+    }
+    let _ = s.resources.delete_all(victims)
+}
+
+/// `deferRetirementForAdmission(sidecar, options, now)`.
+pub fn defer_retirement_for_admission(mut s: Sidecar, o: LifecycleOptions, now: f64) {
+    let pending = pending_resource_count(s)
+    if pending + 1 <= o.max_pending {
+        return
+    }
+    let excess = pending + 1 - o.max_pending
+    let retired: Vec<u64> = []
+    for i in 0..s.resources.len() {
+        if state_of(s.resources.value_at(i)) == "retired" {
+            retired.push(i)
+        }
+    }
+    for i in ordered_positions(s, retired, true) {
+        if excess == 0 {
+            return
+        }
+        s.resources.update_at(i) { x =>
+            x.set("state", .Str("live"))
+            x.set("updatedAt", .Num(now))
+            let _ = x.delete("nextAttemptAt")
+            let _ = x.delete("lastError")
+        }
+        excess -= 1
+    }
+}
+
+/// `assertResourceCapacity(sidecar, options, nextState)`.
+pub fn assert_resource_capacity(s: Sidecar, o: LifecycleOptions, max_stored_sessions: u64, next_is_prepared: bool) fails { LifecycleError } {
+    let owned: u64 = 0
+    for i in 0..s.resources.len() {
+        if state_of(s.resources.value_at(i)) != "deleted" {
+            owned += 1
+        }
+    }
+    let max_owned = o.max_owned ?? std.num.min(9007199254740991, max_stored_sessions * 2 + o.max_pending)
+    if owned >= max_owned {
+        fail LifecycleError { why: "session transcript ownership capacity is full", backlog: true }
+    }
+    if next_is_prepared && pending_resource_count(s) >= o.max_pending {
+        fail LifecycleError { why: "session transcript ownership backlog is full", backlog: true }
+    }
+}
+
+/// `countDeferred`: retired or deleting resources no pin holds.
+pub fn count_deferred(s: Sidecar, pins: PinIndex) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.resources.len() {
+        let r = s.resources.value_at(i)
+        let st = state_of(r)
+        if (st == "retired" || st == "deleting") && !resource_is_pinned(r, pins) {
+            n += 1
+        }
+    }
+    n
+}

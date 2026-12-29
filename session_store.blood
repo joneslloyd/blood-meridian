@@ -1,0 +1,908 @@
+namespace blood_meridian.session
+
+// The JSON session store on disk: `src/proxy/sessionStore.ts`'s lock
+// protocol, durable writes, file-identity cache and locked mutations, plus
+// `recoveryClaim.ts` and `liveLockTokens.ts`. It shares `sessions.json` and
+// `sessions.json.lock` with a running Meridian:
+//
+// - The lock is a file holding the owner's JSON record. It is published by
+//   hard-linking a fully written, fsynced candidate
+//   (`sessions.json.lock.candidate-<pid>-<uuid>`), so a reader never sees a
+//   partial owner, and `link(2)` fails with EEXIST while another holds it.
+// - A lock is recovered only when its owner is provably dead and it is older
+//   than 30 s, or when this process left it behind (its token is no longer
+//   held here). Recovery goes through a `.recover-<sha256(owner)>` claim
+//   directory and an identity recheck, as Meridian's does.
+// - Writes go to `sessions.json.tmp-<pid>-<uuid>` (mode 0600), are fsynced,
+//   renamed over the store, and the directory is fsynced.
+//
+// Deviations, all toward safety: fsync is `F_FULLFSYNC` on macOS where Node
+// issues a plain fsync; a release that fails is not retried in the
+// background (the token is dropped, so this process's next acquire reclaims
+// the lock at once, and other processes wait for the owner's death as they
+// do for Meridian's own leaked locks).
+
+pub const STALE_LOCK_THRESHOLD_MS: f64 = 30000.0
+pub const DEFAULT_LOCK_WAIT_MS: u64 = 10000
+pub const LOCK_RETRY_MS: u64 = 10
+pub const RECOVERY_CLAIM_VERSION: u64 = 2
+
+/// A store operation failed: I/O, a corrupt document, or a refused input.
+@derive(Show)
+pub struct StoreError {
+    pub why: str
+}
+
+/// `SessionStoreLockTimeoutError`: no mutation was admitted.
+@derive(Show)
+pub struct StoreLockTimeout {
+    pub path: str
+}
+
+/// `liveLockTokens.ts`: the owner tokens of locks and claims an operation in
+/// this process is taking or holding.
+pub struct LockRegistry {
+    pub id: str
+    priv held: Set<str>
+}
+
+pub fn LockRegistry.new() -> LockRegistry needs { SessionEnv } {
+    LockRegistry { id: SessionEnv.uuid(), held: Set.new() }
+}
+
+pub fn LockRegistry.hold(mut r: LockRegistry, token: str) {
+    let _ = r.held.insert(token.clone())
+}
+
+pub fn LockRegistry.drop_token(mut r: LockRegistry, token: str) {
+    let _ = r.held.remove(token)
+}
+
+pub fn LockRegistry.is_held(r: LockRegistry, token: str) -> bool {
+    r.held.contains(token)
+}
+
+/// Where the store lives and how it behaves: from `Config.paths` /
+/// `io_session_dir` and `Config.session` (see `StoreConfig.from_config`).
+pub struct StoreConfig {
+    pub dir: str
+    /// `~/.cache/opencode-claude-max-proxy` when the default directory should
+    /// become a symlink to it (`getDefaultCacheDir`).
+    pub link_from_legacy: Option<str> = .None
+    pub limits: StoreLimits = StoreLimits {}
+    pub lock_wait_ms: u64 = DEFAULT_LOCK_WAIT_MS
+    pub host_id_pin: Option<str> = .None
+}
+
+/// Builds the store settings from C1's resolved configuration.
+pub fn StoreConfig.from_config(plan: blood_meridian.config.SessionDirPlan, session: blood_meridian.config.SessionConfig, move host_id_pin: Option<str>) -> StoreConfig {
+    StoreConfig {
+        dir: plan.dir.clone()
+        link_from_legacy: plan.link_from_legacy.clone()
+        limits: StoreLimits {
+            max_sessions: positive_or(session.max_stored_sessions, DEFAULT_MAX_STORED_SESSIONS)
+            max_priority_assignments: positive_or(session.max_priority_assignments, DEFAULT_MAX_PRIORITY_ASSIGNMENTS)
+            max_priority_attempts: positive_or(session.max_priority_attempts, DEFAULT_MAX_PRIORITY_ATTEMPTS)
+        }
+        lock_wait_ms: if session.lock_timeout_ms < 0 { DEFAULT_LOCK_WAIT_MS } else { session.lock_timeout_ms.to_u64() }
+        host_id_pin
+    }
+}
+
+priv fn positive_or(v: i64, fallback: u64) -> u64 {
+    if v > 0 { v.to_u64() } else { fallback }
+}
+
+/// The identity a cached document was read from (`StoreFileIdentity`).
+@derive(Eq, Copy)
+pub struct FileIdentity {
+    pub dev: u64
+    pub ino: u64
+    pub ino_hi: u64
+    pub size: u64
+    pub mtime_ns: i64
+    pub ctime_ns: i64
+}
+
+pub fn FileIdentity.of(st: std.sys.Stat) -> FileIdentity {
+    FileIdentity { dev: st.dev, ino: st.inode, ino_hi: st.inode_hi, size: st.len, mtime_ns: st.modified.ns, ctime_ns: st.changed.ns }
+}
+
+priv struct CachedDocument {
+    path: str
+    /// `.None` when the file did not exist.
+    identity: Option<FileIdentity>
+    doc: StoreDocument
+}
+
+/// One process's handle on a JSON session store directory.
+pub struct JsonStore {
+    pub config: StoreConfig
+    pub host: HostIdentity
+    pub registry: LockRegistry
+    priv cache: Option<CachedDocument>
+}
+
+pub fn JsonStore.open(move config: StoreConfig) -> JsonStore needs { SessionEnv, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let host = HostIdentity.capture(config.host_id_pin)
+    JsonStore { config, host, registry: LockRegistry.new(), cache: .None }
+}
+
+priv fn io(e: std.sys.IoError, what: str) -> StoreError {
+    StoreError { why: "[sessionStore] $what failed: ${e.kind.message()} (${e.path})" }
+}
+
+priv fn is_not_found(e: std.sys.IoError) -> bool {
+    e.kind is .NotFound
+}
+
+// --- Paths ---
+
+/// `getStorePath()`: creates the directory 0700 when missing, makes it 0700
+/// either way, and performs the legacy symlink migration.
+pub fn JsonStore.store_path(mut s: JsonStore) -> str needs { std.sys.Fs } fails { StoreError } {
+    let dir = s.config.dir.clone()
+    if s.config.link_from_legacy is .Some(old) {
+        // getDefaultCacheDir: a failed symlink falls back to the old dir.
+        let linked = try std.sys.Fs.symlink(old, dir)
+        if linked.is_err() && !(std.sys.Fs.exists(dir) ?? false) {
+            s.config.dir = old.clone()
+        }
+        s.config.link_from_legacy = .None
+    }
+    let dir2 = s.config.dir.clone()
+    if !(std.sys.Fs.exists(dir2) ?? false) {
+        std.sys.Fs.make_dir_all(dir2) catch {
+            e => fail io(e, "store directory create")
+        }
+    }
+    chmod_path(dir2, 0o700) catch {
+        e => fail io(e, "store directory chmod")
+    }
+    std.path.join(dir2, "sessions.json")
+}
+
+priv fn chmod_path(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let r = try std.sys.set_file_mode(fd, mode)
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+/// Flushes a directory's entries (`syncDirectoryDurably`).
+pub fn sync_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let r = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+/// Creates `path` exclusively with mode 0600, writes `bytes` and fsyncs it.
+priv fn write_new_file_durably(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    let r = try {
+        std.sys.set_file_mode(fd, 0o600)?
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+priv fn remove_quietly(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove(path) catch {
+        e => {
+            if !is_not_found(e) {
+                std.sys.Stdio.eprintln("[sessionStore] cleanup failed: ${e.kind.message()} ($path)")
+            }
+        }
+    }
+}
+
+/// `readFileSync(path, "utf8")`: invalid UTF-8 reads as U+FFFD, never fails.
+priv fn read_text_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    decode_utf8_lossy(bytes.view_of())
+}
+
+priv fn now_wall_ms() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_f64() / 1000000.0
+}
+
+// --- Lock owners ---
+
+/// `CanonicalStoreLockOwner`.
+pub struct StoreLockOwner {
+    pub pid: f64
+    pub hostname: str
+    pub token: str
+    pub lock_registry_id: Option<str>
+    pub incarnation: ProcessIncarnation
+}
+
+/// `parseCanonicalStoreLockOwner(contents)`.
+pub fn parse_store_lock_owner(contents: str) -> Option<StoreLockOwner> {
+    let v = parse_json(contents) ?? Json.Null
+    let .Some(pid) = v.num_field("pid") else {
+        return .None
+    }
+    let hostname = v.str_field("hostname") ?? ""
+    let token = v.str_field("token") ?? ""
+    let inc = v.field("incarnation") ?? Json.Null
+    let .Some(incarnation) = parse_process_incarnation(inc) else {
+        return .None
+    }
+    if pid.trunc() != pid || pid <= 0.0 || hostname.is_empty() || token.is_empty() {
+        return .None
+    }
+    .Some(StoreLockOwner { pid, hostname, token, lock_registry_id: v.str_field("lockRegistryId"), incarnation })
+}
+
+/// The owner record Meridian writes into the lock:
+/// `JSON.stringify({ pid, hostname, token, lockRegistryId, incarnation })`.
+pub fn store_lock_contents(pid: u64, hostname: str, token: str, registry_id: str, inc: ProcessIncarnation) -> str {
+    let o: JsMap<Json> = JsMap.new()
+    o.set("pid", .Num(pid.to_f64()))
+    o.set("hostname", .Str(hostname.clone()))
+    o.set("token", .Str(token.clone()))
+    o.set("lockRegistryId", .Str(registry_id.clone()))
+    o.set("incarnation", inc.to_json())
+    stringify(.Obj(o))
+}
+
+/// `abandonedBySelf(owner)`.
+priv fn abandoned_by_self(s: JsonStore, token: str, registry_id: Option<str>, inc: ProcessIncarnation) -> bool {
+    if registry_id != .Some(s.registry.id.clone()) || s.registry.is_held(token) {
+        return false
+    }
+    s.host.current is .Some(c) && same_process_incarnation(inc, c)
+}
+
+/// `storeLockIsAbandoned(contents, mtimeMs, staleMs)`.
+pub fn JsonStore.lock_is_abandoned(s: JsonStore, contents: str, mtime_ms: f64, stale_ms: f64) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(owner) = parse_store_lock_owner(contents) else {
+        return false
+    }
+    if abandoned_by_self(s, owner.token, owner.lock_registry_id, owner.incarnation) {
+        return true
+    }
+    now_wall_ms() - mtime_ms > stale_ms && process_incarnation_is_dead(s.host, owner.incarnation)
+}
+
+// --- Recovery claims (recoveryClaim.ts) ---
+
+/// `RecoveryClaimOwner`.
+pub struct RecoveryClaimOwner {
+    pub generation: str
+    pub token: str
+    pub lock_registry_id: Option<str>
+    pub pid: f64
+    pub hostname: str
+    pub created_at: f64
+    pub incarnation: ProcessIncarnation
+}
+
+/// `JSON.stringify(owner)` in `RecoveryClaimOwner` field order.
+pub fn RecoveryClaimOwner.to_text(o: RecoveryClaimOwner) -> str {
+    let m: JsMap<Json> = JsMap.new()
+    m.set("version", .Num(2.0))
+    m.set("generation", .Str(o.generation.clone()))
+    m.set("token", .Str(o.token.clone()))
+    if o.lock_registry_id is .Some(r) {
+        m.set("lockRegistryId", .Str(r.clone()))
+    }
+    m.set("pid", .Num(o.pid))
+    m.set("hostname", .Str(o.hostname.clone()))
+    m.set("createdAt", .Num(o.created_at))
+    m.set("incarnation", o.incarnation.to_json())
+    stringify(.Obj(m))
+}
+
+/// `parseRecoveryClaimOwnerJson(raw)`.
+pub fn parse_recovery_claim_owner(raw: str) -> Option<RecoveryClaimOwner> {
+    let v = parse_json(raw) ?? Json.Null
+    if v.num_field("version") != .Some(2.0) {
+        return .None
+    }
+    let generation = v.str_field("generation") ?? ""
+    let token = v.str_field("token") ?? ""
+    let hostname = v.str_field("hostname") ?? ""
+    let .Some(pid) = v.num_field("pid") else {
+        return .None
+    }
+    let .Some(created_at) = v.num_field("createdAt") else {
+        return .None
+    }
+    let .Some(incarnation) = parse_process_incarnation(v.field("incarnation") ?? Json.Null) else {
+        return .None
+    }
+    if generation.is_empty() || token.is_empty() || hostname.is_empty() || pid.trunc() != pid || pid <= 0.0 || !is_finite(created_at) {
+        return .None
+    }
+    .Some(RecoveryClaimOwner { generation, token, lock_registry_id: v.str_field("lockRegistryId"), pid, hostname, created_at, incarnation })
+}
+
+/// `getRecoveryClaimPath(lockPath, generation)`.
+pub fn recovery_claim_path(lock_path: str, generation: str) -> str {
+    "$lock_path.recover-${sha256_hex(generation)}"
+}
+
+/// `getRecoveryClaimTombstonePath(claimPath, claimToken)`.
+pub fn recovery_claim_tombstone_path(claim_path: str, token: str) -> str {
+    "$claim_path.orphan-${sha256_hex(token)}"
+}
+
+priv struct ClaimSnapshot {
+    dev: u64
+    ino: u64
+    owner: Option<RecoveryClaimOwner>
+}
+
+priv fn snapshot_claim(path: str) -> Option<ClaimSnapshot> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        e => {
+            if is_not_found(e) {
+                return .None
+            }
+            fail e
+        }
+    }
+    if !(st.kind is .Dir) {
+        return .Some(ClaimSnapshot { dev: st.dev, ino: st.inode, owner: .None })
+    }
+    let raw = read_text_lossy(std.path.join(path, "owner.json")) catch {
+        e => {
+            if is_not_found(e) {
+                return .Some(ClaimSnapshot { dev: st.dev, ino: st.inode, owner: .None })
+            }
+            fail e
+        }
+    }
+    .Some(ClaimSnapshot { dev: st.dev, ino: st.inode, owner: parse_recovery_claim_owner(raw) })
+}
+
+priv fn rename_was_blocked(e: std.sys.IoError) -> bool {
+    e.kind is .Exists | .NotEmpty | .NotDir | .IsDir
+}
+
+/// `recoveryClaimIsAbandoned(owner)`.
+priv fn claim_is_abandoned(s: JsonStore, o: RecoveryClaimOwner) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    abandoned_by_self(s, o.token, o.lock_registry_id, o.incarnation) || process_incarnation_is_dead(s.host, o.incarnation)
+}
+
+/// `createRecoveryClaimOwner(generation)`.
+priv fn new_claim_owner(s: JsonStore, generation: str) -> RecoveryClaimOwner needs { SessionEnv } fails { StoreError } {
+    let .Some(inc) = s.host.current else {
+        fail StoreError { why: "cannot capture recovery owner process incarnation" }
+    }
+    RecoveryClaimOwner {
+        generation: generation.clone()
+        token: SessionEnv.uuid()
+        lock_registry_id: .Some(s.registry.id.clone())
+        pid: s.host.pid.to_f64()
+        hostname: s.host.hostname.clone()
+        created_at: SessionEnv.now_ms()
+        incarnation: inc.clone()
+    }
+}
+
+/// `publishStoreRecoveryClaim(claimPath, owner)`.
+priv fn publish_claim(mut s: JsonStore, claim_path: str, owner: RecoveryClaimOwner) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.registry.hold(owner.token)
+    let candidate = "$claim_path.candidate-${s.host.pid}-${owner.token}"
+    let claimed = false
+    let published = false
+    let r = try {
+        std.sys.Fs.create_dir_mode(candidate, 0o700)?
+        write_new_file_durably(std.path.join(candidate, "owner.json"), std.bytes.of_str(owner.to_text()))?
+        sync_directory(candidate)?
+        let exists = std.sys.Fs.exists(claim_path)?
+        if exists {
+            false
+        } else {
+            let moved = try std.sys.Fs.rename(candidate, claim_path)
+            match moved {
+                .Ok(_) => {
+                    published = true
+                    sync_directory(std.path.parent(claim_path) ?? ".")?
+                    claimed = true
+                    true
+                }
+                .Err(e) => {
+                    if rename_was_blocked(e) {
+                        false
+                    } else {
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+    if !claimed {
+        s.registry.drop_token(owner.token)
+    }
+    if !published {
+        std.sys.Fs.remove_tree(candidate) ?? ()
+    }
+    r?
+}
+
+/// `retireDeadStoreRecoveryClaim(claimPath, generation)`.
+priv fn retire_dead_claim(s: JsonStore, claim_path: str, generation: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, StoreError } {
+    let .Some(observed) = snapshot_claim(claim_path)? else {
+        return true
+    }
+    let .Some(owner) = observed.owner else {
+        return false
+    }
+    if owner.generation != generation || !claim_is_abandoned(s, owner) {
+        return false
+    }
+    let tombstone = recovery_claim_tombstone_path(claim_path, owner.token)
+    if std.sys.Fs.exists(tombstone)? {
+        return false
+    }
+    let current = snapshot_claim(claim_path)?
+    let .Some(cur) = current else {
+        return true
+    }
+    let same = cur.dev == observed.dev && cur.ino == observed.ino && (cur.owner is .Some(co) && co.token == owner.token && co.generation == generation && claim_is_abandoned(s, co))
+    if !same {
+        return false
+    }
+    std.sys.Fs.rename(claim_path, tombstone) catch {
+        e => {
+            if is_not_found(e) {
+                return true
+            }
+            if rename_was_blocked(e) {
+                return false
+            }
+            fail e
+        }
+    }
+    let moved = snapshot_claim(tombstone)?
+    let ok = moved is .Some(m) && m.dev == observed.dev && m.ino == observed.ino && (m.owner is .Some(mo) && mo.token == owner.token && mo.generation == generation)
+    if !ok {
+        fail StoreError { why: "recovery claim identity changed during retirement" }
+    }
+    true
+}
+
+priv fn release_claim(claim_path: str, owner: RecoveryClaimOwner) needs { std.sys.Fs, std.sys.Stdio } {
+    let snap = snapshot_claim(claim_path) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("[sessionStore] stale recovery claim cleanup failed: ${kind.message()}")
+            .None
+        }
+    }
+    if snap is .Some(c) && c.owner is .Some(o) && o.token == owner.token && o.generation == owner.generation {
+        std.sys.Fs.remove_tree(claim_path) catch {
+            e => std.sys.Stdio.eprintln("[sessionStore] stale recovery claim cleanup failed: ${e.kind.message()}")
+        }
+    }
+}
+
+priv fn cleanup_tombstones(claim_path: str) needs { std.sys.Fs } {
+    let dir = std.path.parent(claim_path) ?? "."
+    let prefix = "${std.path.file_name(claim_path) ?? claim_path}.orphan-"
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.name.starts_with(prefix) {
+            let p = std.path.join(dir, e.name)
+            if (std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => continue }).kind is .Dir {
+                std.sys.Fs.remove_tree(p) ?? ()
+            }
+        }
+    }
+}
+
+// --- The store lock ---
+
+/// A held `sessions.json.lock`.
+pub struct StoreLock {
+    pub path: str
+    pub contents: str
+    pub owner_token: str
+}
+
+priv fn read_lock(path: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = read_text_lossy(path) catch {
+        e => {
+            if is_not_found(e) {
+                return .None
+            }
+            fail e
+        }
+    }
+    let st = std.sys.Fs.stat(path) catch {
+        e => {
+            if is_not_found(e) {
+                return .None
+            }
+            fail e
+        }
+    }
+    .Some((text, st))
+}
+
+/// `retireStaleLock(lockPath, staleMs)`: whether the lock is gone now.
+pub fn JsonStore.retire_stale_lock(mut s: JsonStore, lock_path: str, stale_ms: f64) -> bool needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError } {
+    let first = read_lock(lock_path) catch {
+        e => fail StoreError { why: "[sessionStore] stale lock inspection failed: ${e.kind.message()}" }
+    }
+    let .Some(seen) = first else {
+        return true
+    }
+    let token = seen.0
+    let info = seen.1
+    if !s.lock_is_abandoned(token, info.modified.ns.to_f64() / 1000000.0, stale_ms) {
+        return false
+    }
+    let claim_path = recovery_claim_path(lock_path, token)
+    let owner = new_claim_owner(s, token)?
+    let won = try {
+        if publish_claim(mut s, claim_path, owner)? {
+            true
+        } else if !retire_dead_claim(s, claim_path, token)? {
+            false
+        } else {
+            publish_claim(mut s, claim_path, owner)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail StoreError { why: "[sessionStore] stale recovery claim failed: ${kind.message()}" }
+        e => fail e
+    }
+    if !won {
+        return false
+    }
+    let resolved = false
+    let outcome = try {
+        let again = read_lock(lock_path)?
+        if again is .Some(cur) {
+            if cur.0 != token || cur.1.dev != info.dev || cur.1.inode != info.inode {
+                resolved = true
+                true
+            } else if !s.lock_is_abandoned(cur.0, cur.1.modified.ns.to_f64() / 1000000.0, stale_ms) {
+                false
+            } else {
+                let retired = "$lock_path.stale-${s.host.pid}-${SessionEnv.uuid()}"
+                std.sys.Fs.rename(lock_path, retired)?
+                resolved = true
+                let moved = read_text_lossy(retired) ?? ""
+                if moved != cur.0 {
+                    std.sys.Stdio.eprintln("[sessionStore] stale lock cleanup failed: claimed lock identity changed during stale recovery")
+                } else {
+                    remove_quietly(retired)
+                }
+                true
+            }
+        } else {
+            resolved = true
+            true
+        }
+    }
+    release_claim(claim_path, owner)
+    s.registry.drop_token(owner.token)
+    if resolved {
+        cleanup_tombstones(claim_path)
+    }
+    match outcome {
+        .Ok(v) => v
+        .Err(e) => {
+            if is_not_found(e) {
+                cleanup_tombstones(claim_path)
+                return true
+            }
+            fail StoreError { why: "[sessionStore] stale lock recovery failed: ${e.kind.message()}" }
+        }
+    }
+}
+
+priv fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1000000).to_i64() })
+}
+
+/// `acquireLock(lockPath, waitMs, staleMs)`.
+pub fn JsonStore.acquire_lock(mut s: JsonStore, lock_path: str, wait_ms: u64, stale_ms: f64) -> StoreLock needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout } {
+    let .Some(inc) = s.host.current else {
+        fail StoreError { why: "[sessionStore] cannot capture lock owner process incarnation" }
+    }
+    let owner_token = SessionEnv.uuid()
+    let contents = store_lock_contents(s.host.pid, s.host.hostname, owner_token, s.registry.id, inc)
+    let deadline = std.sys.Clock.now() + wait_ms * 1000000
+    let staging = "$lock_path.candidate-${s.host.pid}-${SessionEnv.uuid()}"
+    write_new_file_durably(staging, std.bytes.of_str(contents)) catch {
+        e => {
+            remove_quietly(staging)
+            fail StoreError { why: "[sessionStore] lock acquire failed: ${e.kind.message()}" }
+        }
+    }
+    s.registry.hold(owner_token)
+    let linked = try s.link_until(staging, lock_path, deadline, stale_ms)
+    remove_quietly(staging)
+    let acquired = match linked {
+        .Ok(v) => v
+        .Err(e) => {
+            s.registry.drop_token(owner_token)
+            fail e
+        }
+    }
+    if !acquired {
+        s.registry.drop_token(owner_token)
+        fail StoreLockTimeout { path: lock_path.clone() }
+    }
+    StoreLock { path: lock_path.clone(), contents, owner_token }
+}
+
+/// The retry loop of `acquireLock`: `true` once the candidate is linked as
+/// the lock, `false` at the deadline.
+priv fn JsonStore.link_until(mut s: JsonStore, staging: str, lock_path: str, deadline: u64, stale_ms: f64) -> bool needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError } {
+    loop {
+        let linked = try std.os.link(staging, lock_path)
+        match linked {
+            .Ok(_) => return true
+            .Err(e) => {
+                if e.code != std.os.EEXIST {
+                    fail StoreError { why: "[sessionStore] lock acquire failed: ${e.message()}" }
+                }
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        if s.retire_stale_lock(lock_path, stale_ms)? {
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return false
+        }
+        sleep_ms(std.num.min(LOCK_RETRY_MS, (deadline - now) / 1000000 + 1))
+    }
+}
+
+/// `releaseLock(lock)`.
+pub fn JsonStore.release_lock(mut s: JsonStore, lock: StoreLock) needs { std.sys.Fs, std.sys.Stdio } {
+    let current = read_text_lossy(lock.path) catch {
+        e => {
+            if !is_not_found(e) {
+                std.sys.Stdio.eprintln("[sessionStore] lock release failed: ${e.kind.message()}")
+            }
+            s.registry.drop_token(lock.owner_token)
+            return
+        }
+    }
+    if current != lock.contents {
+        std.sys.Stdio.eprintln("[sessionStore] lock ownership changed before release")
+    } else {
+        std.sys.Fs.remove(lock.path) catch {
+            e => {
+                if !is_not_found(e) {
+                    std.sys.Stdio.eprintln("[sessionStore] lock release failed: ${e.kind.message()}")
+                }
+            }
+        }
+    }
+    s.registry.drop_token(lock.owner_token)
+}
+
+// --- Reading and writing the document ---
+
+priv const MAX_STORE_BYTES: u64 = 17179869184
+
+/// `readStoreDocumentCached(path)`: keeps the cached document when the
+/// file's identity is unchanged, else parses the bytes read from the same
+/// descriptor the identity came from. A missing file is the empty document.
+pub fn JsonStore.refresh(mut s: JsonStore, path: str) needs { std.sys.Fs } fails { StoreError } {
+    let st = std.sys.Fs.stat(path) catch {
+        e => {
+            if is_not_found(e) {
+                s.cache = .Some(CachedDocument { path: path.clone(), identity: .None, doc: StoreDocument.empty() })
+                return
+            }
+            fail io(e, "read")
+        }
+    }
+    if s.cache is .Some(c) && c.path == path && c.identity == .Some(FileIdentity.of(st)) {
+        return
+    }
+    s.cache = .None
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        e => {
+            if is_not_found(e) {
+                s.cache = .Some(CachedDocument { path: path.clone(), identity: .None, doc: StoreDocument.empty() })
+                return
+            }
+            fail io(e, "read")
+        }
+    }
+    let read = try {
+        let identity = FileIdentity.of(std.sys.Fs.stat_fd(fd)?)
+        let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_STORE_BYTES)?
+        (identity, decode_utf8_lossy(bytes.view_of()))
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let got = match read {
+        .Ok(v) => v
+        .Err(e) => fail io(e, "read")
+    }
+    let doc = parse_store_document(got.1) catch {
+        StoreCorrupt { why } => fail StoreError { why }
+    }
+    s.cache = .Some(CachedDocument { path: path.clone(), identity: .Some(got.0), doc })
+}
+
+/// The document `refresh` loaded.
+pub fn JsonStore.document(s: JsonStore) -> Option<view StoreDocument> from { s } {
+    if s.cache is .Some(c) {
+        return .Some(c.doc)
+    }
+    .None
+}
+
+/// `writeStore(path, document)`: temp file, fsync, rename.
+pub fn JsonStore.write_document(s: JsonStore, path: str, text: str) needs { SessionEnv, std.sys.Fs, std.sys.Stdio } fails { StoreError } {
+    let tmp = "$path.tmp-${s.host.pid}-${SessionEnv.uuid()}"
+    let r = try {
+        write_new_file_durably(tmp, std.bytes.of_str(text))?
+        std.sys.Fs.rename(tmp, path)?
+    }
+    if r is .Err(e) {
+        remove_quietly(tmp)
+        fail StoreError { why: "[sessionStore] write failed: ${e.kind.message()}" }
+    }
+}
+
+/// `mutateStore(mutator)`: lock, refresh, mutate the cached document in
+/// place, and when the mutator reports a change, write it, re-key the cache
+/// to the new file's identity and flush the directory; then release. A
+/// failing mutator leaves no cache, since it may have edited partway.
+pub fn JsonStore.mutate(mut s: JsonStore, f: (mut StoreDocument) -> bool fails E) -> bool needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, E } {
+    let path = s.store_path()?
+    let lock_path = "$path.lock"
+    let lock = s.acquire_lock(lock_path, s.config.lock_wait_ms, STALE_LOCK_THRESHOLD_MS)?
+    defer {
+        s.release_lock(lock)
+    }
+    s.mutate_locked(path, f)?
+}
+
+priv fn JsonStore.mutate_locked(mut s: JsonStore, path: str, f: (mut StoreDocument) -> bool fails E) -> bool needs { SessionEnv, std.sys.Fs, std.sys.Stdio } fails { StoreError, E } {
+    s.refresh(path)?
+    let .Some(cached) = std.mem.take(mut s.cache) else {
+        fail StoreError { why: "[sessionStore] read failed: no document" }
+    }
+    let doc = cached.doc
+    let changed = f(mut doc)?
+    if !changed {
+        s.cache = .Some(CachedDocument { path: cached.path, identity: cached.identity, doc })
+        return false
+    }
+    s.write_document(path, serialize_store(doc))?
+    let st = try std.sys.Fs.stat(path)
+    if st is .Ok(info) {
+        s.cache = .Some(CachedDocument { path: path.clone(), identity: .Some(FileIdentity.of(info)), doc })
+    }
+    sync_directory(s.config.dir) ?? ()
+    true
+}
+
+// --- The public operations (sessionStore.ts exports) ---
+
+/// `lookupSharedSessionResult(key)`; `.Err` is the `error` status.
+pub fn JsonStore.lookup_shared_session(mut s: JsonStore, key: str) -> SessionLookup needs { std.sys.Fs, std.sys.Stdio } fails { StoreError } {
+    let path = s.store_path()?
+    s.refresh(path)?
+    let .Some(doc) = s.document() else {
+        fail StoreError { why: "[sessionStore] read failed: no document" }
+    }
+    lookup_shared_session(doc, key)
+}
+
+/// `readSessionStoreSnapshot()` (strict: failures propagate).
+pub fn JsonStore.snapshot(mut s: JsonStore) -> StoreDocument needs { std.sys.Fs, std.sys.Stdio } fails { StoreError } {
+    let path = s.store_path()?
+    s.refresh(path)?
+    let .Some(doc) = s.document() else {
+        fail StoreError { why: "[sessionStore] read failed: no document" }
+    }
+    doc.to_owned()
+}
+
+/// `storeSharedSession(...)`: the new generation, or `.None` for `false`.
+pub fn JsonStore.store_shared_session(mut s: JsonStore, move a: StoreSessionArgs) -> Option<str> needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
+    validate_store_session_args(a)?
+    let limits = s.config.limits
+    let generation: Option<str> = .None
+    let args: Option<StoreSessionArgs> = .Some(a)
+    let _ = s.mutate { doc =>
+        let taken = std.mem.take(mut args)
+        match move taken {
+            .Some(x) => store_shared_session(mut doc, move x, limits, mut generation)?
+            .None => false
+        }
+    }?
+    generation
+}
+
+/// `evictSharedSession(key, expectedGeneration)`.
+pub fn JsonStore.evict_shared_session(mut s: JsonStore, key: str, expected: Option<str>) -> bool needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, SlotExhausted } {
+    let evicted = false
+    let _ = s.mutate { doc => evict_shared_session(mut doc, key, expected.clone(), mut evicted)? }?
+    evicted
+}
+
+/// `clearSharedSessions()`.
+pub fn JsonStore.clear_shared_sessions(mut s: JsonStore) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, SlotExhausted } {
+    let _ = s.mutate { doc => clear_shared_sessions(mut doc)? }?
+}
+
+/// `attachSharedTranscriptLocator(...)`.
+pub fn JsonStore.attach_shared_transcript_locator(mut s: JsonStore, key: str, expected_claude_session_id: str, l: TranscriptLocator, expected: Option<str>) -> Option<str> needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
+    validate_transcript_locator(l, expected_claude_session_id)?
+    let generation: Option<str> = .None
+    let _ = s.mutate { doc => attach_shared_transcript_locator(mut doc, key, expected_claude_session_id, l, expected.clone(), mut generation)? }?
+    generation
+}
+
+/// `claimPriorityAttempt(options)`: the owner token, or `.None` for `false`.
+pub fn JsonStore.claim_priority_attempt(mut s: JsonStore, route: str, expected_assignment_generation: str, turn: Option<PriorityAttemptTurn>) -> Option<str> needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
+    if route.is_empty() || utf16_len(route) > 512 {
+        fail StoreInputError { why: "priority attempt requires a bounded route key" }
+    }
+    validate_priority_attempt_turn(turn)?
+    let token = SessionEnv.uuid()
+    let limits = s.config.limits
+    let claimed = false
+    let _ = s.mutate { doc => claim_priority_attempt(mut doc, route, expected_assignment_generation, turn, token, limits, mut claimed)? }?
+    if claimed { .Some(token) } else { .None }
+}
+
+/// `releasePriorityAttempt` / `blockPriorityAttempt`.
+pub fn JsonStore.settle_priority_attempt(mut s: JsonStore, route: str, owner_token: str, block: bool) -> bool needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, SlotExhausted } {
+    let settled = false
+    let _ = s.mutate { doc =>
+        let how: AttemptSettlement = if block { .Block } else { .Release }
+        settle_priority_attempt(mut doc, route, owner_token, how, mut settled)?
+    }?
+    settled
+}
+
+/// `storeSharedSessionAndPriorityAssignment(options)`.
+pub fn JsonStore.store_shared_session_and_priority_assignment(mut s: JsonStore, a: PriorityStoreArgs) -> Option<PriorityStoreResult> needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
+    validate_priority_publication(a)?
+    let limits = s.config.limits
+    let result: Option<PriorityStoreResult> = .None
+    let _ = s.mutate { doc => store_shared_session_and_priority_assignment(mut doc, a, limits, mut result)? }?
+    result
+}
+
+/// `finalizeSharedSessionAndPriorityAssignment(options)`.
+pub fn JsonStore.finalize_shared_session_and_priority_assignment(mut s: JsonStore, a: PriorityFinalizeArgs) -> bool needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, SlotExhausted } {
+    let limits = s.config.limits
+    let done = false
+    let _ = s.mutate { doc => finalize_shared_session_and_priority_assignment(mut doc, a, limits, mut done)? }?
+    done
+}
+
+/// `rollbackSharedSessionAndPriorityAssignment(options)`, or with
+/// `recovery` the fence-recovery variant `recoverPriorityPublicationRollback`.
+pub fn JsonStore.rollback_shared_session_and_priority_assignment(mut s: JsonStore, a: PriorityRollbackArgs, recovery: bool, block_pending_attempt: bool) -> Option<PriorityRollbackResult> needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, SlotExhausted } {
+    let result: Option<PriorityRollbackResult> = .None
+    let _ = s.mutate { doc => rollback_shared_session_and_priority_assignment(mut doc, a, recovery, block_pending_attempt, mut result)? }?
+    result
+}
+
+/// `pruneSupersededProfileCopies(options)`: selects from the cached document
+/// first, so the common no-op sweep takes no lock.
+pub fn JsonStore.prune_superseded_profile_copies(mut s: JsonStore, options: ProfileCopyPruneOptions, is_active: str -> bool) -> u64 needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, SlotExhausted } {
+    let now = SessionEnv.now_ms()
+    let snapshot = s.snapshot()?
+    if select_superseded_profile_copies(snapshot, options, now, is_active).is_empty() {
+        return 0
+    }
+    let pruned: u64 = 0
+    let _ = s.mutate { doc => prune_superseded_profile_copies(mut doc, options, SessionEnv.now_ms(), is_active, mut pruned)? }?
+    pruned
+}

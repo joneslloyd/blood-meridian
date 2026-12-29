@@ -1,0 +1,182 @@
+namespace blood_meridian.adapters
+
+// OpenCode-specific logic from upstream src/proxy/adapters/opencode.ts,
+// opencodeAgentContext.ts and opencodeSourceFeatures.ts. The adapter's
+// dispatch arms live in adapter_dispatch.blood.
+
+/// `/^\s*<user-prompt-submit-hook>\s*([\s\S]*?)\s*<\/user-prompt-submit-hook>\s*$/`:
+/// the trimmed inner text. Anchored at both ends, so the closing tag is the
+/// one followed only by whitespace, and the lazy capture loses its
+/// surrounding whitespace to the two `\s*`.
+pub fn user_prompt_hook_inner(text: str) -> Option<str> {
+    let open = "<user-prompt-submit-hook>"
+    let close = "</user-prompt-submit-hook>"
+    let at = js_skip_space(text, 0)
+    if !text[at..].starts_with(open) {
+        return .None
+    }
+    let t = js_trim(text[at..])
+    if !t.ends_with(close) || t.len() < open.len() + close.len() {
+        return .None
+    }
+    .Some(js_trim(t[open.len()..t.len() - close.len()]))
+}
+
+/// `isTransientUserPromptHook(block)` (opencode.ts).
+pub fn is_transient_user_prompt_hook(block: std.json.Value) -> bool {
+    if !is_record(block) || !prop_is(block, "type", "text") {
+        return false
+    }
+    let .Some(text) = str_prop(block, "text") else { return false }
+    let .Some(inner) = user_prompt_hook_inner(text) else { return false }
+    if inner.is_empty() {
+        return false
+    }
+    let .Some(parsed) = js_parse(inner) else { return false }
+    if !is_record(parsed) {
+        return false
+    }
+    if prop(parsed, "hookSpecificOutput") is .Some(h) && is_record(h) {
+        return prop_is(h, "hookEventName", "UserPromptSubmit") && str_prop(h, "additionalContext").is_some()
+    }
+    let keys = js_object_keys(parsed)
+    if keys.is_empty() {
+        return false
+    }
+    for k in keys {
+        let v = prop(parsed, k) ?? .Null
+        let ok = if k == "continue" || k == "suppressOutput" {
+            v is .Bool { .. }
+        } else if k == "stopReason" || k == "systemMessage" || k == "reason" {
+            v is .Str { .. }
+        } else if k == "decision" {
+            v == jstr("approve") || v == jstr("block")
+        } else {
+            false
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// `PREFILL_RECOVERY_TEXT` (opencode.ts), oh-my-openagent's synthetic turn.
+pub const PREFILL_RECOVERY_TEXT: str = "[internal] Continue from the previous assistant state."
+
+priv fn is_transient_prefill_recovery(block: std.json.Value) -> bool {
+    is_record(block) && prop_is(block, "type", "text") && prop_is(block, "text", PREFILL_RECOVERY_TEXT)
+}
+
+/// `canonicalizeOpenCodeMessagesForLineage(messages)` (opencode.ts): message
+/// count and order preserved; only user block content is filtered.
+pub fn canonicalize_opencode_messages(messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for m in messages {
+        if !prop_is(m, "role", "user") {
+            out.push(m.clone())
+            continue
+        }
+        let .Some(original) = array_prop(m, "content") else {
+            out.push(m.clone())
+            continue
+        }
+        let content: Vec<std.json.Value> = []
+        for b in original {
+            if !is_transient_user_prompt_hook(b) {
+                content.push(b.clone())
+            }
+        }
+        let n = content.len()
+        if n > 1 && is_transient_prefill_recovery(content[n - 1]) {
+            let all_results = true
+            for i in 0..n - 1 {
+                if !(is_record(content[i]) && prop_is(content[i], "type", "tool_result")) {
+                    all_results = false
+                }
+            }
+            if all_results {
+                content.truncate(n - 1)
+            }
+        }
+        if content.is_empty() || content.len() == original.len() {
+            out.push(m.clone())
+            continue
+        }
+        out.push(with_prop(m, "content", jlist(move content)))
+    }
+    out
+}
+
+/// `openCodeAdapter.getSessionId(c)`: the raw key for primary agents, scoped
+/// `<key>#<agent>` for a plugin-declared subagent.
+pub fn opencode_session_id(h: Headers) -> Option<str> {
+    // `??` keeps an empty `x-opencode-session`; `!base` then rejects it.
+    let .Some(b) = first_defined(move h.get("x-opencode-session"), move h.get("x-session-affinity")) else { return .None }
+    if b.is_empty() {
+        return .None
+    }
+    if h.get("x-opencode-agent-mode") != .Some("subagent") {
+        return .Some(b)
+    }
+    let agent = js_trim(h.get("x-opencode-agent-name") ?? "")
+    if agent.is_empty() {
+        return .Some(b)
+    }
+    .Some("$b#$agent")
+}
+
+/// `a ?? b` for header values.
+pub fn first_defined(move a: Option<str>, move b: Option<str>) -> Option<str> {
+    if a.is_some() { a } else { b }
+}
+
+/// `openCodeAdapter.getRoutingTurnIdentity(c)`: only a verified final-hook
+/// attestation of an OpenCode generation for this session and agent.
+pub fn opencode_routing_turn_identity(h: Headers, env: AdapterEnv) -> Option<RoutingTurnIdentity> {
+    if h.get("x-meridian-profile").is_some() {
+        return .None
+    }
+    let session = h.get("x-opencode-session") ?? ""
+    let agent = h.get("x-opencode-agent-name") ?? ""
+    if session.is_empty() || agent.is_empty() || h.get("x-opencode-agent-mode") != .Some("primary") {
+        return .None
+    }
+    let .Some(a) = verify_priority_attestation(h.get(PRIORITY_ATTESTATION_HEADER), env.attestation_key, env.now_seconds) else { return .None }
+    if a.generation == "pi1" || a.session_id != session || a.agent_id != agent {
+        return .None
+    }
+    let generation = if a.generation == "oc1" {
+        "opencode-v1"
+    } else if a.generation == "oc2b18314" {
+        "opencode-v2-beta-18314"
+    } else {
+        "opencode-v2-2.0.16"
+    }
+    .Some(RoutingTurnIdentity { turn_id: a.turn_id, issued_at: a.issued_at, generation })
+}
+
+/// `openCodePrimaryAgentContextHash(mode, name, includeClientPrompt)`
+/// (opencodeAgentContext.ts).
+pub fn opencode_primary_agent_context_hash(mode: Option<str>, name: Option<str>, include_client_prompt: bool) -> Option<str> {
+    let agent = js_trim(name ?? "")
+    if !include_client_prompt || mode != .Some("primary") || agent.is_empty() {
+        return .None
+    }
+    .Some(sha256_hex(agent))
+}
+
+/// `requiresOpenCodeAgentReplay(storedHash, currentHash)`.
+pub fn requires_opencode_agent_replay(stored: Option<str>, current: Option<str>) -> bool {
+    current.is_some() && stored != current
+}
+
+/// `getOpenCodeSourceFeatureOverrides(requestSource, includeClientPrompt)`
+/// (opencodeSourceFeatures.ts): a partial features object.
+pub fn opencode_source_feature_overrides(request_source: Option<str>, include_client_prompt: bool) -> std.json.Value {
+    let src = request_source ?? ""
+    if include_client_prompt && (src == "subagent-title" || src == "subagent-summary") {
+        return obj([("codeSystemPrompt", .Bool(false))])
+    }
+    obj([])
+}

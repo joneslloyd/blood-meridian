@@ -1,0 +1,184 @@
+namespace blood_meridian.adapters
+
+// Port of the types in upstream src/proxy/adapter.ts and fileChanges.ts, plus
+// the minimal request inputs the pure adapter logic needs.
+//
+// Upstream adapters are objects of methods, built with object spread
+// (`{ ...openCodeAdapter, name: "openai", getSessionId }`). Blood has no trait
+// objects, so an adapter is an `Adapter` value whose `kind` selects the
+// behaviour; each behaviour function dispatches on `kind`, and the kinds that
+// spread another adapter fall through to that adapter's arm, which keeps the
+// inherited methods (and their quirks) exactly where upstream has them.
+
+/// Request headers as Hono reads them: names are case-insensitive.
+/// The HTTP layer (P3) fills this; the adapters only read it.
+pub struct Headers {
+    priv names: Vec<str> = []
+    priv values: Vec<str> = []
+}
+
+/// No headers.
+pub fn Headers.new() -> Headers {
+    Headers {}
+}
+
+/// Set `name` (any case) to `value`, replacing an earlier value.
+pub fn Headers.set(mut h: Headers, name: str, value: str) {
+    let lower = std.text.lower(name)
+    for i in 0..h.names.len() {
+        if h.names[i] == lower {
+            h.values[i] = value.clone()
+            return
+        }
+    }
+    h.names.push(lower)
+    h.values.push(value.clone())
+}
+
+/// `c.req.header(name)`: the value, or `.None` (`undefined`).
+pub fn Headers.get(h: Headers, name: str) -> Option<str> {
+    let lower = std.text.lower(name)
+    for i in 0..h.names.len() {
+        if h.names[i] == lower {
+            return .Some(h.values[i].clone())
+        }
+    }
+    .None
+}
+
+/// The lower-cased header names, in arrival order.
+pub fn Headers.names_view(h: Headers) -> [str] from { h } {
+    h.names.view_of()
+}
+
+/// Every built-in adapter (upstream `ADAPTER_MAP` values).
+@derive(Copy, Eq, Show)
+pub enum AdapterKind {
+    OpenCode
+    Droid
+    Crush
+    Passthrough
+    Pi
+    Prime
+    ForgeCode
+    ClaudeCode
+    Cherry
+    Polytoken
+    OpenAi
+    Jcode
+    Letta
+    Codex
+    Zed
+}
+
+/// The canonical `adapter.name` of a built-in adapter.
+pub fn AdapterKind.canonical_name(k: AdapterKind) -> str {
+    match k {
+        .OpenCode => "opencode",
+        .Droid => "droid",
+        .Crush => "crush",
+        .Passthrough => "passthrough",
+        .Pi => "pi",
+        .Prime => "prime",
+        .ForgeCode => "forgecode",
+        .ClaudeCode => "claude-code",
+        .Cherry => "cherry",
+        .Polytoken => "polytoken",
+        .OpenAi => "openai",
+        .Jcode => "jcode",
+        .Letta => "letta",
+        .Codex => "codex",
+        .Zed => "zed",
+    }
+}
+
+/// A selected adapter: a built-in, or an adapter instance (#476) that runs a
+/// built-in's behaviour under its own name.
+pub struct Adapter {
+    pub kind: AdapterKind
+    /// `adapter.name`: the instance name for an instance.
+    pub name: str
+    /// `adapter.baseName`: the base's canonical name, for instances only.
+    pub base_name: Option<str> = .None
+    /// `adapter.instanceFeatures`: a partial `AdapterFeatures` object.
+    pub instance_features: Option<std.json.Value> = .None
+    /// `adapter.instancePassthrough`.
+    pub instance_passthrough: Option<bool> = .None
+}
+
+/// The built-in adapter of `kind`.
+pub fn Adapter.builtin(kind: AdapterKind) -> Adapter {
+    Adapter { kind, name: kind.canonical_name() }
+}
+
+/// `adapter.baseName ?? adapter.name`: the name behaviour is keyed by.
+pub fn Adapter.behavior_name(a: Adapter) -> str {
+    if a.base_name is .Some(b) {
+        return b.clone()
+    }
+    a.name.clone()
+}
+
+/// Process-level inputs that upstream reads from `process.env`, the config
+/// directory or the clock while handling a request. The caller resolves them
+/// once (C1 owns the environment, P1/P3 own files and time) and passes them
+/// in, so every adapter function stays pure.
+pub struct AdapterEnv {
+    /// `process.env.MERIDIAN_DEFAULT_AGENT` (unset is `""`).
+    pub default_agent: str = ""
+    /// `env("PASSTHROUGH")`: `MERIDIAN_PASSTHROUGH ?? CLAUDE_PROXY_PASSTHROUGH`.
+    pub passthrough: Option<str> = .None
+    /// `loadAdapterInstances()`, already parsed (see `parse_adapter_instances`).
+    pub instances: Vec<AdapterInstance> = []
+    /// `loadPriorityAttestationKey()`; empty when there is none.
+    pub attestation_key: Vec<u8> = []
+    /// `Math.floor(Date.now() / 1000)`.
+    pub now_seconds: u64 = 0
+    /// `neutralWorkingDirectory()` (src/proxy/cwd.ts), which creates a
+    /// directory, so the caller supplies its result.
+    pub neutral_working_directory: Option<str> = .None
+}
+
+/// The environment-derived parts of `AdapterEnv`, from C1's environment
+/// snapshot. `instances_text` is the adapter-instances JSON the caller
+/// resolved (`ModelsConfig.adapter_instances_json`, else the contents of
+/// `<config>/adapter-instances.json`); key, clock and neutral directory are
+/// I/O and left for the caller to fill.
+pub fn AdapterEnv.from_config(env: blood_meridian.config.Env, instances_text: Option<str>) -> AdapterEnv {
+    AdapterEnv {
+        default_agent: env.raw("MERIDIAN_DEFAULT_AGENT") ?? "",
+        passthrough: env.alias("PASSTHROUGH"),
+        instances: parse_adapter_instances(instances_text),
+    }
+}
+
+/// `resolvePassthrough(defaultValue)` (src/env.ts).
+pub fn resolve_passthrough(env: AdapterEnv, default_value: bool) -> bool {
+    if env.passthrough is .Some(v) {
+        if v == "1" || v == "true" || v == "yes" {
+            return true
+        }
+        if v == "0" || v == "false" || v == "no" {
+            return false
+        }
+    }
+    default_value
+}
+
+/// `RoutingTurnIdentity` (adapter.ts): a verified human turn.
+pub struct RoutingTurnIdentity {
+    /// Always `"human"`.
+    pub kind: str = "human"
+    pub turn_id: str
+    pub issued_at: u64
+    /// `"opencode-v1" | "opencode-v2-beta-18314" | "opencode-v2-2.0.16" | "pi-1"`.
+    pub generation: str
+}
+
+/// `FileChange` (fileChanges.ts).
+@derive(Eq, Show)
+pub struct FileChange {
+    /// `"wrote"` or `"edited"`.
+    pub operation: str
+    pub path: str
+}

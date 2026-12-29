@@ -1,0 +1,45 @@
+namespace blood_meridian.adapters
+
+// Test-only helpers shared by the adapter, transform and message tests.
+
+/// Parse JSON test input; a typo fails loudly as `null`.
+priv fn j(text: str) -> std.json.Value {
+    let .Some(v) = js_parse(text) else {
+        assert false
+        return .Null
+    }
+    v
+}
+
+/// The elements of a JSON array literal.
+priv fn jv(text: str) -> Vec<std.json.Value> {
+    items_of(j(text))
+}
+
+/// Compact JavaScript serialisation, for `toEqual` comparisons.
+priv fn js(v: std.json.Value) -> str {
+    js_stringify(v)
+}
+
+/// A JSON array of values, serialised.
+priv fn jsv(vs: Vec<std.json.Value>) -> str {
+    js_stringify(jlist(vs.clone()))
+}
+
+/// Headers from `name: value` pairs.
+priv fn hdrs(pairs: Vec<(str, str)>) -> Headers {
+    let h = Headers.new()
+    for p in pairs {
+        h.set(p.0, p.1)
+    }
+    h
+}
+
+/// `"x".repeat(n)`.
+priv fn rep(s: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(s)
+    }
+    out
+}

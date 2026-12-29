@@ -1,0 +1,191 @@
+namespace blood_meridian.adapters
+
+// Ported from upstream src/__tests__/adapter-detection.test.ts,
+// polytoken-detection.test.ts and adapter-instances.test.ts.
+
+priv fn ua_ctx(ua: str, extra: Vec<(str, str)>) -> Headers {
+    let h = Headers.new()
+    if !ua.is_empty() {
+        h.set("user-agent", ua)
+    }
+    for p in extra {
+        h.set(p.0, p.1)
+    }
+    h
+}
+
+priv fn detected(ua: str, extra: Vec<(str, str)>) -> str {
+    detect_adapter(ua_ctx(ua, extra), AdapterEnv {}).name
+}
+
+priv fn detected_env(ua: str, extra: Vec<(str, str)>, default_agent: str) -> str {
+    detect_adapter(ua_ctx(ua, extra), AdapterEnv { default_agent: default_agent.clone() }).name
+}
+
+test "detectAdapter Droid, Crush and Claude Code User-Agents" {
+    assert detected("factory-cli/0.89.0", []) == "droid"
+    assert detected("factory-cli/0.89.0 (darwin; arm64)", []) == "droid"
+    assert detected("Charm-Crush/v0.51.2 (https://charm.land/crush)", []) == "crush"
+    assert detected("claude-cli/2.0.0", []) == "claude-code"
+    assert detected("claude-cli/2.0.0 (linux; x64)", []) == "claude-code"
+}
+
+test "detectAdapter Pi own-UA detection (0.87+)" {
+    assert detected("pi (linux 7.2.3-arch1-3; x64)", []) == "pi"
+    assert detected("pi/0.87.1", []) == "pi"
+    assert detected("pixie/1.0.0", []) == "opencode"
+    assert detected("ping (monitor)", []) == "opencode"
+    assert detected("pip/24.0", []) == "opencode"
+    assert detected_env("claude-cli/2.0.0", [], "pi") == "pi"
+    assert detected("pi (linux; x64)", [("x-meridian-agent", "opencode")]) == "opencode"
+    assert detected("pi (linux; x64)", [("x-session-affinity", "s1")]) == "pi"
+    assert detected("pi/0.87.1", [("x-session-affinity", "s1")]) == "pi"
+    assert detected("curl/8.0", [("x-session-affinity", "s1")]) == "opencode"
+}
+
+test "detectAdapter claude-cli + MERIDIAN_DEFAULT_AGENT tiebreaker" {
+    assert detected_env("claude-cli/2.0.0", [], "PI") == "pi"
+    assert detected_env("claude-cli/2.0.0", [], "") == "claude-code"
+    assert detected_env("claude-cli/2.0.0", [], "claude-code") == "claude-code"
+    assert detected_env("claude-cli/2.0.0", [], "claudecode") == "claude-code"
+    assert detected_env("claude-cli/2.0.0", [], "nonsense-agent") == "claude-code"
+    assert detected_env("opencode/1.5.0", [], "pi") == "opencode"
+    assert detected_env("factory-cli/0.89.0", [], "pi") == "droid"
+    assert detected_env("claude-cli/2.0.0", [("x-meridian-agent", "claude-code")], "pi") == "claude-code"
+    assert detected_env("claude-cli/2.0.0", [], "prime-agent") == "prime"
+}
+
+test "detectAdapter Jcode detection" {
+    assert detected("", [("x-meridian-agent", "jcode")]) == "jcode"
+    assert detected("jcode/0.1.0", [("x-jcode-session", "session_123")]) == "jcode"
+    assert detected("jcode/0.1.0", []) == "opencode"
+    assert detected("jcode/0.1.0", [("x-jcode-session", "bad session")]) == "opencode"
+    assert detected("factory-cli/1.0.0", [("x-jcode-session", "session_123")]) == "droid"
+}
+
+test "detectAdapter Zed detection" {
+    assert detected("Zed/1.25.3 (windows; x86_64)", []) == "zed"
+    assert detected("curl/8.0.0", [("x-meridian-agent", "zed")]) == "zed"
+    assert detected("Zedd/1.0.0", []) == "opencode"
+    assert detected("my-zed-client/1.0", []) == "opencode"
+}
+
+test "detectAdapter OpenCode fallback" {
+    assert detected("", []) == "opencode"
+    assert detected("opencode/1.0", []) == "opencode"
+    assert detected("curl/7.88.0", []) == "opencode"
+    assert detected("factory/1.0.0", []) == "opencode"
+    assert detected("my-app factory-cli/0.89.0", []) == "opencode"
+}
+
+test "detectAdapter x-meridian-agent header override" {
+    for k in ["pi", "crush", "opencode", "droid", "passthrough", "forgecode", "claude-code", "codex", "openai", "letta", "cherry", "polytoken", "prime"] {
+        assert detected("", [("x-meridian-agent", k.clone())]) == k.clone()
+    }
+    assert detected("", [("x-meridian-agent", "claudecode")]) == "claude-code"
+    assert detected("", [("x-meridian-agent", "cherrystudio")]) == "cherry"
+    assert detected("", [("x-meridian-agent", "prime-agent")]) == "prime"
+    assert detected("", [("x-meridian-agent", "PI")]) == "pi"
+    assert detected("", [("x-meridian-agent", "ForgeCode")]) == "forgecode"
+    assert detected("factory-cli/1.0.0", [("x-meridian-agent", "pi")]) == "pi"
+    assert detected("", [("x-meridian-agent", "pi"), ("x-opencode-session", "sess-123")]) == "pi"
+    assert detected("factory-cli/1.0.0", [("x-meridian-agent", "unknown")]) == "droid"
+}
+
+test "detectAdapter OpenCode detection by headers" {
+    assert detected("", [("x-opencode-session", "sess-abc")]) == "opencode"
+    assert detected("", [("x-session-affinity", "ses_2a50aeb32ffe")]) == "opencode"
+    assert detected("Charm-Crush/v0.87.0 (https://charm.land/crush)", [("x-session-affinity", "s"), ("x-session-id", "s")]) == "crush"
+    assert detected("factory-cli/1.0.0", [("x-session-affinity", "s")]) == "droid"
+    assert detected("Charm-Crush/v0.87.0", [("x-opencode-session", "s")]) == "opencode"
+    assert detected("claude-cli/1.0.0", [("x-opencode-session", "sess-xyz")]) == "opencode"
+    assert detected("", [("x-opencode-session", "")]) == "opencode"
+}
+
+test "detectAdapter LiteLLM and default agent" {
+    assert detected("litellm/1.0", []) == "passthrough"
+    assert detected("python-httpx/0.27", [("X-LiteLLM-Trace", "1")]) == "passthrough"
+    assert detected_env("curl/8", [], "Crush") == "crush"
+    assert detected_env("curl/8", [], "bogus") == "opencode"
+}
+
+test "detectAdapter Polytoken native headers and User-Agent" {
+    assert detected("claude-cli/2.0.0", [("x-polytoken-session", "abc")]) == "polytoken"
+    assert detected("opencode/1.0", [("x-polytoken-conversation", " c1 ")]) == "polytoken"
+    assert detected("", [("x-polytoken-session", "   ")]) == "opencode"
+    assert detected("Polytoken v0.8.3", []) == "polytoken"
+    assert detected("Polytoken/0.8.3", []) == "polytoken"
+    assert detected("Polytoken", []) == "polytoken"
+    assert detected("PolytokenImpostor", []) == "opencode"
+    assert detected("Polytoken/0.8.3", [("x-session-affinity", "s")]) == "polytoken"
+    assert detected("", [("x-meridian-agent", "opencode"), ("x-polytoken-session", "abc")]) == "opencode"
+}
+
+test "detectAdapter adapter contracts" {
+    let droid = detect_adapter(ua_ctx("factory-cli/0.89.0", []), AdapterEnv {})
+    let body = j(r#"{"messages":[{"role":"user","content":[{"type":"text","text":"<system-reminder>\n% pwd\n/tmp/test-project\n</system-reminder>"}]}]}"#)
+    assert droid.extract_working_directory(body, AdapterEnv {}) == .Some("/tmp/test-project")
+    assert droid.session_id(ua_ctx("factory-cli/0.89.0", []), .Null).is_none()
+    let oc = detect_adapter(ua_ctx("", []), AdapterEnv {})
+    assert oc.extract_working_directory(j(r#"{"system":"<env>\n  Working directory: /Users/test/project\n</env>"}"#), AdapterEnv {}) == .Some("/Users/test/project")
+    let h = ua_ctx("opencode/1.0", [("x-opencode-session", "sess-42")])
+    assert detect_adapter(h, AdapterEnv {}).session_id(h, .Null) == .Some("sess-42")
+}
+
+test "listAdapterNames derives canonical names from the map" {
+    assert std.text.join(list_adapter_names(), ",") == "opencode,droid,crush,passthrough,pi,prime,forgecode,claude-code,cherry,polytoken,openai,jcode,letta,codex,zed"
+}
+
+test "ADAPTER_MAP keys agree with the config inventory's ADAPTER_KEYS" {
+    assert ADAPTER_MAP.len() == blood_meridian.config.ADAPTER_KEYS.len()
+    for i in 0..ADAPTER_MAP.len() {
+        assert ADAPTER_MAP[i].0 == blood_meridian.config.ADAPTER_KEYS[i]
+    }
+}
+
+// adapter-instances.test.ts
+test "parseAdapterInstances drops malformed input and invalid entries" {
+    assert parse_adapter_instances(.None).is_empty()
+    assert parse_adapter_instances(.Some("not json")).is_empty()
+    assert parse_adapter_instances(.Some("[1]")).is_empty()
+    let xs = parse_adapter_instances(.Some(r#"{"ok":{"base":"opencode","features":{"thinking":"enabled"}},"nobase":{},"badfeat":{"base":"pi","features":[1]},"badmatch":{"base":"pi","match":"x"},"pt":{"base":"passthrough","passthrough":true,"match":{"userAgentPrefix":"litellm/"}},"ptstr":{"base":"pi","passthrough":"yes"}}"#))
+    assert xs.len() == 3
+    assert xs[0].name == "ok" && xs[1].name == "pt" && xs[2].name == "ptstr"
+    assert xs[1].passthrough == .Some(true)
+    assert xs[2].passthrough.is_none()
+}
+
+test "matchesInstance header and User-Agent rules" {
+    let xs = parse_adapter_instances(.Some(r#"{"a":{"base":"opencode"},"b":{"base":"opencode","match":{}},"c":{"base":"opencode","match":{"header":{"X-Team":"red"},"userAgentPrefix":"curl/"}},"d":{"base":"opencode","match":{"header":{"x-n":5}}}}"#))
+    assert !matches_instance(xs[0], ua_ctx("curl/1", [("x-team", "red")]))
+    assert !matches_instance(xs[1], ua_ctx("curl/1", []))
+    assert matches_instance(xs[2], ua_ctx("curl/1", [("x-team", "red")]))
+    assert !matches_instance(xs[2], ua_ctx("wget/1", [("x-team", "red")]))
+    assert !matches_instance(xs[2], ua_ctx("curl/1", [("x-team", "Red")]))
+    assert !matches_instance(xs[3], ua_ctx("curl/1", [("x-n", "5")]))
+}
+
+test "detectAdapter instances: explicit, match rules, unknown base, built-in names reserved" {
+    let env = AdapterEnv { instances: parse_adapter_instances(.Some(r#"{"oc-thinky":{"base":"OpenCode","features":{"thinking":"enabled"}},"lite-plain":{"base":"passthrough","passthrough":true,"match":{"userAgentPrefix":"litellm/"}},"broken":{"base":"nope","match":{"userAgentPrefix":"curl/"}},"pi":{"base":"crush"},"Caps":{"base":"crush"}}"#)) }
+    let a = detect_adapter(ua_ctx("", [("x-meridian-agent", "OC-Thinky")]), env)
+    assert a.name == "oc-thinky" && a.kind == AdapterKind.OpenCode && a.base_name == .Some("opencode")
+    assert a.behavior_name() == "opencode"
+    assert a.instance_features == .Some(j(r#"{"thinking":"enabled"}"#))
+    let b = detect_adapter(ua_ctx("litellm/1.2", []), env)
+    assert b.name == "lite-plain" && b.instance_passthrough == .Some(true)
+    assert detect_adapter(ua_ctx("curl/8", []), env).name == "opencode"
+    assert detect_adapter(ua_ctx("", [("x-meridian-agent", "pi")]), env).name == "pi"
+    assert detect_adapter(ua_ctx("", [("x-meridian-agent", "Caps")]), env).name == "opencode"
+    // Match rules outrank User-Agent heuristics but not native Polytoken headers.
+    assert detect_adapter(ua_ctx("litellm/1.2", [("x-polytoken-session", "p")]), env).name == "polytoken"
+}
+
+test "AdapterEnv.from_config reads C1's environment snapshot" {
+    let e = blood_meridian.config.Env.from_pairs([("MERIDIAN_DEFAULT_AGENT", "Pi"), ("CLAUDE_PROXY_PASSTHROUGH", "0")])
+    let env = AdapterEnv.from_config(e, .Some(r#"{"x":{"base":"pi"}}"#))
+    assert env.default_agent == "Pi"
+    assert env.passthrough == .Some("0")
+    assert env.instances.len() == 1
+    assert detect_adapter(ua_ctx("curl/1", []), env).name == "pi"
+    assert !resolve_passthrough(env, true)
+}

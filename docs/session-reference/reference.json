@@ -1,0 +1,267 @@
+{
+  "digests": {
+    "": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "ses_alpha": "761e48ac259824c0f9963516cb5a477a2ed0b9ef59e1bf1ecdb71579ef1cfb7d",
+    "work:ses_alpha": "2f9985505fc6208304c9d49478086a6969770ca668be73bca6b5d52100879a35",
+    "ünï🦀": "0f5c7522c3fada464981ce6f5dc620932a87abf175da9123b68302bc0cea6697",
+    "priority:route-1": "5ae1b00266f23672b3dfa68663a04afc7ad2d7686d67ba30afa10bf31446a1d4",
+    "\u0000": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+  },
+  "legacyGeneration": "p:8254c329a92850f6d539dd376f4816ee2764517da5e0235514af433164480d7a:legacy-0fae4616e324b3541d2011c059eee31e116993498440160ec5092523c6ce9cd6",
+  "v1Generations": {
+    "42": "p:73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049:0206676c-3766-498f-93c0-5cfe56878220",
+    "ses_alpha": "p:761e48ac259824c0f9963516cb5a477a2ed0b9ef59e1bf1ecdb71579ef1cfb7d:7dca7b58-cc79-4904-833e-7687b89d1f29",
+    "work:ses_alpha": "a:2f9985505fc6208304c9d49478086a6969770ca668be73bca6b5d52100879a35:1",
+    "ünï🦀\"\\\n\u0001": "p:45853049d954674dcfc26b8469377e2c7c0ca10bc29742985d530f9ffe54a5e6:8de0dbce-73df-4bf3-8bff-15fd81429b9b",
+    "missing": "a:ffa63583dfa6706b87d284b86b0d693a161e4840aad2c5cf6b5d27c3b9621f7d:0"
+  },
+  "v1Snapshot": {
+    "ses_alpha": "p:761e48ac259824c0f9963516cb5a477a2ed0b9ef59e1bf1ecdb71579ef1cfb7d:7dca7b58-cc79-4904-833e-7687b89d1f29",
+    "work:ses_alpha": "a:2f9985505fc6208304c9d49478086a6969770ca668be73bca6b5d52100879a35:1",
+    "home:ses_alpha": "a:6fb45ab7d5eb7aed6dc774af4227bea2ac531ee1a1abee716f7a6d94901e7e18:0"
+  },
+  "legacyGenerations": {
+    "seven": "p:7902699be42c8a8e46fbbb4501726517e86b22c56a189f7625a6da49081b2451:legacy-a143c843d284cc2648530789f02175b0315577760553ff00df774591a73ee981",
+    "plain": "p:a116c9ed46d6207734a43317d30fd88f52ac8634c37d904bbf4e41d865f90475:legacy-24f1a6b1a9cd964ec03fd4b2c5ffeadc95d0cc52694cb5d06c5ba1210542c7cd"
+  },
+  "assignmentAfterGeneration": "r:5ae1b00266f23672b3dfa68663a04afc7ad2d7686d67ba30afa10bf31446a1d4:39dc1231-ae06-4297-ba77-656e9ede3c83",
+  "resourceKey": "4918206b7b678dfea34bbb980a3b1be36cc3fc3e866021cc81a28290bc51961a",
+  "resourceKeyWithProject": "deb5c5a152ddea8c01c35808bab4a6f21275923b1ce88e30244a995a7f777fd7",
+  "claimPath": "/s/sessions.json.lock.recover-f9c847ee871d34aa27c6f004881f418dfc3788195af4c86e27dc81093c8bbe55",
+  "tombstonePath": "/s/sessions.json.lock.recover-f9c847ee871d34aa27c6f004881f418dfc3788195af4c86e27dc81093c8bbe55.orphan-1a7674eb4ee78df7e1ac439a93c3fa8e3c945784d4dec9fd8e3011738b2f1d62",
+  "lineage": {
+    "plain": {
+      "history": "f5102d11189eee96ea0a11036f4d2632",
+      "messages": [
+        "ddbfc920bb42222a31577ac54dd35fab",
+        "de89611b60e2576ba8cdae4dae8c3efc"
+      ],
+      "blocks": [
+        [
+          "a6c6a2888a5b0438134682f87b0b0d01"
+        ],
+        [
+          "38c09281658f7badbad471130c2f6e16"
+        ]
+      ]
+    },
+    "structured": {
+      "history": "a5486be8b42d80bea74cdc39600c4127",
+      "messages": [
+        "f53a3c6fd79f75d52c2256904924f5fb",
+        "293c094d3545fdda5c247a58a781c0b7",
+        "959d503ff3e86f01107199366819e9a8"
+      ],
+      "blocks": [
+        [
+          "1e00ced59a9bef5dce25fbf02c7ea678",
+          "46acdee9d47d5e6f9eb35669d85f692b"
+        ],
+        [
+          "eafd1330aa776e3942b65dfa28fa3ef4",
+          "dd7788a151eccf5d95ac431eff019921"
+        ],
+        [
+          "7dd9beb8dfc3e744254b851072e16990",
+          "e667ed3f32c3c3f145fc33f0b8b73306",
+          "f484d5ac5c9af3b9d43451af6fe51667"
+        ]
+      ]
+    },
+    "odd": {
+      "history": "a284740151fe14f915f9f02d5677cf87",
+      "messages": [
+        "f1143b38e2e5e1c4f26a701171282716",
+        "2bc1e020d4c3c8ba151a4a8c2fa8b51d",
+        "aee74e9638eb3e539d768674578508e0",
+        "5ddbaa05710062a4cc41a29ab6d46db1",
+        "7b16c97c01d927607ed0d4d25720ca14"
+      ],
+      "blocks": [
+        [
+          "d34b287a4b066c29f49f04405ddab223",
+          "ef1f49c26b8711c0daf937538aa0dae0",
+          "107cecbd82eea3a58592cc2cc5d5b898",
+          "a47ca7e059b6bc715f60ed49a5420ca7",
+          "4a9abb9b01f8c5e4805bdec8ee54a9bc",
+          "9500f280d2b6d24299cd75c8f275f0aa",
+          "923fff9157477dfc947be55b50027216"
+        ],
+        [
+          "cc0b7141b886f173456ea6461df37567"
+        ],
+        [
+          "a3315090646aed75a521279db59a7da0"
+        ],
+        [
+          "4f26cf79ab05344a384d497ff0a8c8e5",
+          "08f400987667d297d55eebf0bbe91d9a"
+        ],
+        [
+          "5add454c354e24269691c826103c1344"
+        ]
+      ]
+    }
+  },
+  "overlaps": {
+    "prefix": 2,
+    "suffix": 1
+  },
+  "conversations": {
+    "plain": [
+      {
+        "role": "user",
+        "content": "hello"
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "hi there"
+          }
+        ]
+      }
+    ],
+    "structured": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "<system-reminder>noise</system-reminder>look<system-reminder>a\nb</system-reminder>!"
+          },
+          {
+            "type": "image",
+            "source": {
+              "type": "base64",
+              "media_type": "image/png",
+              "data": "AAAA"
+            },
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "thinking",
+            "thinking": "hidden",
+            "signature": "sig"
+          },
+          {
+            "type": "text",
+            "text": "calling"
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "read",
+            "input": {
+              "2": false,
+              "10": true,
+              "z": 1,
+              "a": {
+                "y": [
+                  1,
+                  2.5,
+                  null
+                ],
+                "b": "é"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": "file body"
+          },
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_2",
+            "is_error": true,
+            "content": [
+              {
+                "type": "text",
+                "text": "bad"
+              },
+              {
+                "type": "image",
+                "source": {}
+              }
+            ]
+          },
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_3",
+            "is_error": null
+          }
+        ]
+      }
+    ],
+    "odd": [
+      {
+        "role": "user",
+        "content": [
+          null,
+          0,
+          "",
+          false,
+          "raw",
+          [
+            1,
+            2
+          ],
+          {
+            "type": "redacted_thinking",
+            "data": "x"
+          },
+          {
+            "b": 1,
+            "a": 2,
+            "￿": 3,
+            "𐀀": 4
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": {
+          "5": 1,
+          "not": "an array"
+        }
+      },
+      {
+        "role": "user"
+      },
+      {
+        "role": "system",
+        "content": [
+          {
+            "type": "text"
+          },
+          {
+            "type": "tool_use"
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "<system-reminder>unterminated"
+          }
+        ]
+      }
+    ]
+  }
+}

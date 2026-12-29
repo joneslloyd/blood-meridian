@@ -1,0 +1,382 @@
+namespace blood_meridian.adapters
+
+// The `AgentAdapter` methods of every built-in adapter (upstream
+// src/proxy/adapters/*.ts), dispatched on `Adapter.kind`.
+//
+// Optional upstream methods return `Option`: `.None` means the adapter does
+// not define the method, which is how the server reads them
+// (`adapter.m?.(x) ?? fallback`). Spread-based adapters inherit exactly what
+// upstream's object spread gives them:
+//
+// - `openai`: OpenCode with its own `getSessionId`.
+// - `codex`: OpenCode with `getSessionId` and `usesPassthrough() => true`.
+// - `jcode`: openai with `getSessionId` and `extractWorkingDirectory`; it
+//   keeps OpenCode's `extractClientWorkingDirectory` (the `<env>` parse).
+// - `letta`: openai with `getSessionId`.
+// - `zed`: openai with session, auxiliary, both cwd methods, passthrough,
+//   setting sources, thinking and file-change tracking overridden.
+// - `cherry`: OpenCode with passthrough off, thinking off and its own tool
+//   lists; it keeps OpenCode's session identity and Task-tool agents.
+
+/// Whether `kind` spreads `openCodeAdapter` (directly or through openai).
+pub fn AdapterKind.is_opencode_family(k: AdapterKind) -> bool {
+    k is .OpenCode | .OpenAi | .Codex | .Jcode | .Letta | .Zed | .Cherry
+}
+
+/// `getSessionId(c, body)`.
+pub fn Adapter.session_id(a: Adapter, h: Headers, body: std.json.Value) -> Option<str> {
+    match a.kind {
+        .OpenCode | .Cherry => opencode_session_id(h),
+        .OpenAi => openai_session_id(h),
+        .Codex => h.get("x-codex-session"),
+        .Jcode => normalize_jcode_session_id(h.get("x-jcode-session")),
+        .Letta => {
+            let n = normalize_letta_conversation_id(h.get(LETTA_CONVERSATION_HEADER))
+            if n.is_some() { n } else { extract_letta_conversation_id(body) }
+        },
+        .Zed => {
+            let n = normalize_zed_session_id(h.get(ZED_SESSION_HEADER))
+            if n.is_some() { n } else { extract_zed_session_id(body) }
+        },
+        .ClaudeCode => claude_code_session_key(h.get(CLAUDE_CODE_AGENT_ID_HEADER), body),
+        .Passthrough => h.get("x-litellm-session-id"),
+        .Crush => first_defined(move h.get("x-session-id"), move h.get("x-session-affinity")),
+        .Droid | .ForgeCode => .None,
+        .Pi | .Prime => pi_session_key(h, body),
+        .Polytoken => polytoken_session_id(h, body),
+    }
+}
+
+/// `getParentSessionId(c, body)`.
+pub fn Adapter.parent_session_id(a: Adapter, h: Headers, body: std.json.Value) -> Option<str> {
+    match a.kind {
+        .ClaudeCode => extract_claude_code_parent_session_id(body),
+        .Prime => {
+            if !(h.get("x-session-affinity") ?? "").is_empty() {
+                return .None
+            }
+            extract_claude_code_parent_session_id(body)
+        },
+        _ => .None,
+    }
+}
+
+/// `getRootSessionId(c, body)`.
+pub fn Adapter.root_session_id(a: Adapter, _h: Headers, body: std.json.Value) -> Option<str> {
+    if a.kind is .ClaudeCode {
+        return extract_claude_code_session_id(body)
+    }
+    .None
+}
+
+/// `rootSessionIdOf(adapter, c, body)` (adapter.ts): the account-routing key.
+pub fn Adapter.root_session_id_of(a: Adapter, h: Headers, body: std.json.Value) -> Option<str> {
+    let r = a.root_session_id(h, body)
+    if r.is_some() {
+        return r
+    }
+    a.session_id(h, body)
+}
+
+/// `getExtendedContextBenchParentSessionId(c, body)` (Pi only).
+pub fn Adapter.bench_parent_session_id(a: Adapter, h: Headers, body: std.json.Value) -> Option<str> {
+    if !(a.kind is .Pi) || h.get("x-meridian-source") != .Some("fork-side-call") {
+        return .None
+    }
+    let parent = js_trim(h.get("x-parent-session-id") ?? "")
+    if parent.is_empty() {
+        return .None
+    }
+    if pi_session_key(h, body) == Option.Some(parent.clone()) { .None } else { .Some(parent) }
+}
+
+/// `getAgentMode(c, body)` (OpenCode family).
+pub fn Adapter.agent_mode(a: Adapter, h: Headers) -> Option<str> {
+    if a.kind.is_opencode_family() { h.get("x-opencode-agent-mode") } else { .None }
+}
+
+/// `runsConcurrentTurnsPerSessionKey === true`.
+pub fn Adapter.runs_concurrent_turns_per_session_key(a: Adapter) -> bool {
+    a.kind is .ClaudeCode | .Pi
+}
+
+/// `isAuxiliaryRequest(c, body)`; `.None` when the adapter has no such method.
+pub fn Adapter.is_auxiliary_request(a: Adapter, h: Headers, body: std.json.Value) -> Option<bool> {
+    match a.kind {
+        .ClaudeCode => .Some(is_claude_code_auxiliary_request(h.get(CLAUDE_CODE_REQUEST_CLASS_HEADER), body, h.get(CLAUDE_CODE_AGENT_ID_HEADER), is_claude_code_client(h))),
+        .Pi => .Some(is_oh_my_pi_side_call(h.get("x-claude-code-session-id"), pi_session_key(h, body))),
+        .Zed => .Some(extract_zed_system_text(body).is_empty()),
+        _ => .None,
+    }
+}
+
+/// `forksAuxiliaryRequests === true`.
+pub fn Adapter.forks_auxiliary_requests(a: Adapter) -> bool {
+    a.kind is .Pi
+}
+
+/// `getRoutingTurnIdentity(c, body)`.
+pub fn Adapter.routing_turn_identity(a: Adapter, h: Headers, env: AdapterEnv) -> Option<RoutingTurnIdentity> {
+    if a.kind.is_opencode_family() {
+        return opencode_routing_turn_identity(h, env)
+    }
+    if a.kind is .Pi {
+        return pi_routing_turn_identity(h, env)
+    }
+    .None
+}
+
+/// `extractWorkingDirectory(body)`: the SDK subprocess cwd candidate.
+pub fn Adapter.extract_working_directory(a: Adapter, body: std.json.Value, env: AdapterEnv) -> Option<str> {
+    match a.kind {
+        .OpenCode | .OpenAi | .Codex | .Letta | .Cherry => extract_client_cwd(body),
+        .Jcode => extract_jcode_working_directory(body),
+        .Zed => env.neutral_working_directory.clone(),
+        .Passthrough => extract_passthrough_cwd(body),
+        .Droid => extract_droid_cwd(body),
+        .ForgeCode => extract_forgecode_cwd(body),
+        .Pi => extract_pi_cwd(body),
+        .Prime => extract_prime_cwd(body),
+        .Crush | .ClaudeCode | .Polytoken => .None,
+    }
+}
+
+/// `extractClientWorkingDirectory?.(body)`.
+pub fn Adapter.extract_client_working_directory(a: Adapter, body: std.json.Value) -> Option<str> {
+    match a.kind {
+        .OpenCode | .OpenAi | .Codex | .Letta | .Cherry | .Jcode => extract_client_cwd(body),
+        .Zed => extract_zed_root_directory(body),
+        .ClaudeCode => extract_claude_code_client_cwd(body),
+        .Pi => extract_pi_cwd(body),
+        .Prime => extract_prime_cwd(body),
+        _ => .None,
+    }
+}
+
+/// `clientEnvironmentMayDifferFromProxy === true`.
+pub fn Adapter.client_environment_may_differ_from_proxy(a: Adapter) -> bool {
+    a.kind.is_opencode_family() || a.kind is .ClaudeCode | .Polytoken | .Pi
+}
+
+/// `normalizeContent(content)`: every adapter uses the shared normaliser.
+pub fn Adapter.normalize_content(_a: Adapter, content: Option<std.json.Value>) -> str {
+    normalize_content(content)
+}
+
+/// `canonicalizeMessagesForLineage?.(messages)`.
+pub fn Adapter.canonicalize_messages_for_lineage(a: Adapter, messages: Vec<std.json.Value>) -> Option<Vec<std.json.Value>> {
+    if a.kind.is_opencode_family() {
+        return .Some(canonicalize_opencode_messages(messages))
+    }
+    if a.kind is .ClaudeCode {
+        return .Some(canonicalize_claude_code_messages(messages))
+    }
+    .None
+}
+
+/// `getMcpServerName()`.
+pub fn Adapter.mcp_server_name(a: Adapter) -> str {
+    match a.kind {
+        .Passthrough => "litellm",
+        .Crush => "crush",
+        .Droid => "droid",
+        .ForgeCode => "forgecode",
+        .Pi => "pi",
+        .Prime => "prime",
+        .Polytoken => "polytoken",
+        _ => MCP_SERVER_NAME,
+    }
+}
+
+/// `getPassthroughMcpName?.() ?? PASSTHROUGH_MCP_NAME`.
+pub fn Adapter.passthrough_mcp_name(a: Adapter) -> str {
+    if a.kind is .Passthrough { "litellm" } else { PASSTHROUGH_MCP_NAME }
+}
+
+/// `CHERRY_WEB_TOOLS` (cherry.ts).
+pub const CHERRY_WEB_TOOLS: [str; 2] = ["WebSearch", "WebFetch"]
+
+priv fn without_web_tools(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        if x != "WebSearch" && x != "WebFetch" {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+/// `CHERRY_BLOCKED_BUILTIN_TOOLS` (cherry.ts).
+pub fn cherry_blocked_builtin_tools() -> Vec<str> {
+    without_web_tools(BLOCKED_BUILTIN_TOOLS)
+}
+
+/// `CHERRY_INCOMPATIBLE_TOOLS` (cherry.ts).
+pub fn cherry_incompatible_tools() -> Vec<str> {
+    without_web_tools(CLAUDE_CODE_ONLY_TOOLS)
+}
+
+/// `getBlockedBuiltinTools()`.
+pub fn Adapter.blocked_builtin_tools(a: Adapter) -> Vec<str> {
+    match a.kind {
+        .Passthrough | .Polytoken => [],
+        .Cherry => cherry_blocked_builtin_tools(),
+        _ => str_vec(BLOCKED_BUILTIN_TOOLS),
+    }
+}
+
+/// `getAgentIncompatibleTools()`.
+pub fn Adapter.incompatible_tools(a: Adapter) -> Vec<str> {
+    match a.kind {
+        .Passthrough | .Polytoken => [],
+        .Cherry => cherry_incompatible_tools(),
+        _ => str_vec(CLAUDE_CODE_ONLY_TOOLS),
+    }
+}
+
+/// `getAllowedMcpTools()`.
+pub fn Adapter.allowed_mcp_tools(a: Adapter) -> Vec<str> {
+    match a.kind {
+        .Polytoken => [],
+        .Cherry => str_vec(CHERRY_WEB_TOOLS),
+        .Passthrough | .Crush | .Droid | .ForgeCode | .Pi | .Prime => mcp_file_tools(a.mcp_server_name()),
+        _ => allowed_mcp_tools(),
+    }
+}
+
+/// OpenCode's `buildSdkAgents(body, mcpToolNames)`: parses the `task`/`Task`
+/// tool. Shared by the adapter method and the `opencode-core` transform.
+pub fn opencode_sdk_agents(body: std.json.Value, mcp_tool_names: Vec<str>) -> AgentDefs {
+    let .Some(tools) = array_prop(body, "tools") else { return AgentDefs.new() }
+    for t in tools {
+        // `t.name === "task"`: `t` null throws upstream; skipped here.
+        if prop_is(t, "name", "task") || prop_is(t, "name", "Task") {
+            return build_agent_definitions_from_tool(t, mcp_tool_names, map_model_tier(str_prop(body, "model")))
+        }
+    }
+    AgentDefs.new()
+}
+
+/// `buildSdkAgents?.(body, mcpToolNames)`.
+pub fn Adapter.build_sdk_agents(a: Adapter, body: std.json.Value, mcp_tool_names: Vec<str>) -> Option<AgentDefs> {
+    if a.kind.is_opencode_family() {
+        return .Some(opencode_sdk_agents(body, mcp_tool_names))
+    }
+    if a.kind is .ClaudeCode {
+        return .None
+    }
+    .Some(AgentDefs.new())
+}
+
+/// The SDK hooks an adapter asks for. Upstream builds closures; the only
+/// hook any adapter builds is OpenCode's `PreToolUse` on `Task`, which
+/// rewrites `tool_input.subagent_type` with `fuzzy_match_agent_name` against
+/// these names (the transport applies it).
+pub struct SdkHooks {
+    pub task_agent_names: Vec<str>
+}
+
+/// The `PreToolUse` hook's output for one Task call: `{ ...tool_input,
+/// subagent_type: fuzzyMatchAgentName(String(tool_input?.subagent_type || ""), names) }`.
+pub fn SdkHooks.rewrite_task_input(hooks: SdkHooks, tool_input: std.json.Value) -> std.json.Value {
+    let st = prop(tool_input, "subagent_type")
+    let raw = if js_truthy(st) { js_string_of(st) } else { "" }
+    let fixed = fuzzy_match_agent_name(raw, hooks.task_agent_names)
+    let base = if is_record(tool_input) { tool_input.clone() } else { obj([]) }
+    with_prop(base, "subagent_type", jstr(fixed))
+}
+
+/// `buildSdkHooks?.(body, sdkAgents)`.
+pub fn Adapter.build_sdk_hooks(a: Adapter, agents: AgentDefs) -> Option<SdkHooks> {
+    if !a.kind.is_opencode_family() || agents.len() == 0 {
+        return .None
+    }
+    .Some(SdkHooks { task_agent_names: agents.keys() })
+}
+
+/// `buildSystemContextAddendum?.(body, sdkAgents)`.
+pub fn Adapter.system_context_addendum(a: Adapter, agents: AgentDefs) -> Option<str> {
+    if a.kind is .ClaudeCode {
+        return .None
+    }
+    if !a.kind.is_opencode_family() || agents.len() == 0 {
+        return .Some("")
+    }
+    .Some("\n\n${agent_name_hint(agents.keys())}")
+}
+
+/// `prefersStreaming?.(body)`.
+pub fn Adapter.prefers_streaming(a: Adapter, body: std.json.Value) -> Option<bool> {
+    if a.kind is .Passthrough { .Some(prop_true(body, "stream")) } else { .None }
+}
+
+/// `usesPassthrough?.()`.
+pub fn Adapter.uses_passthrough(a: Adapter, env: AdapterEnv) -> Option<bool> {
+    match a.kind {
+        .Codex | .Passthrough | .Polytoken => .Some(true),
+        .Cherry => .Some(false),
+        .Droid => .Some(resolve_passthrough(env, false)),
+        .Crush | .ForgeCode => .None,
+        _ => .Some(resolve_passthrough(env, true)),
+    }
+}
+
+/// `["read", "write", "edit", "bash", "glob", "grep"]`.
+pub fn opencode_core_tool_names() -> Vec<str> {
+    ["read", "write", "edit", "bash", "glob", "grep"]
+}
+
+/// `["Read", "Write", "Edit", "Bash", "Glob", "Grep"]`.
+pub fn claude_code_core_tool_names() -> Vec<str> {
+    ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]
+}
+
+/// `getCoreToolNames?.()`.
+pub fn Adapter.core_tool_names(a: Adapter) -> Option<Vec<str>> {
+    match a.kind {
+        .Cherry | .Polytoken => .Some([]),
+        .ClaudeCode => .Some(claude_code_core_tool_names()),
+        .OpenCode | .OpenAi | .Codex | .Jcode | .Letta | .Zed => .Some(opencode_core_tool_names()),
+        _ => .None,
+    }
+}
+
+/// `getSettingSources?.()`.
+pub fn Adapter.setting_sources(a: Adapter) -> Option<Vec<str>> {
+    if a.kind is .Zed { .Some([]) } else { .None }
+}
+
+/// `supportsThinking?.()`.
+pub fn Adapter.supports_thinking(a: Adapter) -> Option<bool> {
+    match a.kind {
+        .Cherry => .Some(false),
+        .Passthrough | .Droid | .ForgeCode => .None,
+        _ => .Some(true),
+    }
+}
+
+/// `shouldTrackFileChanges?.()`.
+pub fn Adapter.should_track_file_changes(a: Adapter) -> Option<bool> {
+    if a.kind.is_opencode_family() || a.kind is .ClaudeCode | .Polytoken {
+        return .Some(false)
+    }
+    .None
+}
+
+/// `leaksCwdViaSystemReminder?.()`.
+pub fn Adapter.leaks_cwd_via_system_reminder(a: Adapter) -> Option<bool> {
+    if a.kind is .Droid { .Some(true) } else { .None }
+}
+
+/// `extractFileChangesFromToolUse` as a mapper, or `.None` when undefined.
+pub fn Adapter.file_change_mapper(a: Adapter) -> Option<FileChangeMapper> {
+    match a.kind {
+        .ClaudeCode => .Some(.ClaudeCode),
+        .Crush => .Some(.Crush),
+        .ForgeCode => .Some(.ForgeCode),
+        .Pi => .Some(.Pi),
+        .Prime => .Some(.Prime),
+        .Passthrough | .Droid | .Polytoken => .None,
+        _ => .Some(.OpenCode),
+    }
+}

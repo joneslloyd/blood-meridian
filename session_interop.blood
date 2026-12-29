@@ -1,0 +1,124 @@
+namespace blood_meridian.session
+
+// A small command runner for the interoperability checks in
+// docs/session-reference/interop.ts, which drive this store and Meridian's
+// own sessionStore.ts against the same temporary directory. Not wired into
+// the server; a test binary calls `interop_run` from its `main`.
+//
+//   identity                      print this process's incarnation record
+//   roundtrip <file>              parse and re-serialise a sessions.json
+//   store <dir> <prefix> <n>      store n mappings <prefix>-0 .. <prefix>-(n-1)
+//   hold <dir> <ms>               take sessions.json.lock, hold it, release it
+//   lookup <dir> <key>            print the Claude session ID, or "missing"
+
+priv fn say(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? ()
+    std.sys.Stdio.write_out("\n") ?? ()
+}
+
+pub fn interop_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random } {
+    provide { SessionEnv.Live } {
+        interop_dispatch(args)
+    }
+}
+
+priv fn arg_at(args: Vec<str>, i: u64) -> str {
+    if args.get_view(i) is .Some(a) {
+        return a.to_owned()
+    }
+    ""
+}
+
+priv fn interop_dispatch(args: Vec<str>) -> u8 needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let cmd = arg_at(args, 0)
+    if cmd == "identity" {
+        let h = HostIdentity.capture(std.sys.Env.var("MERIDIAN_HOST_ID"))
+        let .Some(inc) = h.current else {
+            say("no incarnation")
+            return 1
+        }
+        say(stringify(inc.to_json()))
+        return 0
+    }
+    if cmd == "roundtrip" {
+        let text = std.sys.Fs.read_text(arg_at(args, 1)) ?? ""
+        let doc = parse_store_document(text) catch {
+            StoreCorrupt { why } => {
+                say("corrupt: $why")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(serialize_store(doc)) ?? ()
+        return 0
+    }
+    let s = JsonStore.open(StoreConfig { dir: arg_at(args, 1), lock_wait_ms: 10000 })
+    if cmd == "store" {
+        let prefix = arg_at(args, 2)
+        let n = std.num.parse_u64(arg_at(args, 3)) ?? 0
+        for i in 0..n {
+            let ok = s.store_shared_session(StoreSessionArgs { key: "$prefix-$i", claude_session_id: "blood-$prefix-$i", message_count: .Some(i.to_f64()) }) catch {
+                StoreError { why } => {
+                    say("error: $why")
+                    return 1
+                }
+                StoreLockTimeout { path } => {
+                    say("timeout: $path")
+                    return 1
+                }
+                StoreInputError { why } => {
+                    say("input: $why")
+                    return 1
+                }
+                SlotExhausted { slot } => {
+                    say("slot: $slot")
+                    return 1
+                }
+            }
+            if ok.is_none() {
+                say("rejected $prefix-$i")
+                return 1
+            }
+        }
+        say("stored $n")
+        return 0
+    }
+    if cmd == "hold" {
+        let ms = std.num.parse_u64(arg_at(args, 2)) ?? 0
+        let path = s.store_path() catch {
+            StoreError { why } => {
+                say("error: $why")
+                return 1
+            }
+        }
+        let lock = s.acquire_lock("$path.lock", 10000, STALE_LOCK_THRESHOLD_MS) catch {
+            StoreError { why } => {
+                say("error: $why")
+                return 1
+            }
+            StoreLockTimeout { path } => {
+                say("timeout: $path")
+                return 1
+            }
+        }
+        say("held ${s.host.pid}")
+        std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1000000).to_i64() })
+        s.release_lock(lock)
+        say("released")
+        return 0
+    }
+    if cmd == "lookup" {
+        let r = s.lookup_shared_session(arg_at(args, 2)) catch {
+            StoreError { why } => {
+                say("error: $why")
+                return 1
+            }
+        }
+        match r {
+            .Found { session, .. } => say(obj_str(session, "claudeSessionId") ?? "")
+            .Missing { .. } => say("missing")
+        }
+        return 0
+    }
+    say("unknown command")
+    2
+}

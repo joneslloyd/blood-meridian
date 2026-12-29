@@ -1,0 +1,265 @@
+namespace blood_meridian.session
+
+// Process incarnations: `src/proxy/session/processIncarnation.ts`. A lock or
+// lease records the incarnation of the process that holds it; recovery acts
+// only on a provably dead one. This file holds the record, its JSON shape
+// and the pure decision; session_os.blood captures and probes on the host.
+
+pub const PROCESS_INCARNATION_VERSION: u64 = 1
+
+/// `ProcessIncarnation`.
+@derive(Eq, Show)
+pub struct ProcessIncarnation {
+    pub pid: u64
+    pub host_id: str
+    pub boot_id: str
+    pub start_id: str
+    pub start_id_kind: str
+}
+
+/// `LocalBootIdentity`.
+@derive(Eq, Show)
+pub struct LocalBootIdentity {
+    pub host_id: str
+    pub boot_id: str
+}
+
+/// `ProcessStartObservation`.
+pub enum StartObservation {
+    Found { start_id: str, kind: str }
+    Missing
+    Indeterminate
+}
+
+/// `ProcessIncarnationProbe`.
+@derive(Eq, Show, Copy)
+pub enum Liveness {
+    Alive
+    Dead
+    Indeterminate
+}
+
+/// `UUID_PATTERN` in processIncarnation.ts: any lowercase UUID shape.
+pub fn is_lower_uuid(s: str) -> bool {
+    if s.len() != 36 {
+        return false
+    }
+    for i in 0..36 {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' {
+                return false
+            }
+        } else if !std.enc.is_lower_hex_byte(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn in_list(s: view str, items: [str]) -> bool {
+    for x in items {
+        if s == x {
+            return true
+        }
+    }
+    false
+}
+
+priv fn digit_in(c: u8, lo: u8, hi: u8) -> bool {
+    c >= lo && c <= hi
+}
+
+/// `DARWIN_START_PATTERN`: `ps -o lstart=` under `LC_ALL=C`, for example
+/// `Mon Jan  5 10:00:00 2026`.
+pub fn is_darwin_start(s: str) -> bool {
+    if s.len() != 24 {
+        return false
+    }
+    let day: view str = s[0..3]
+    let month: view str = s[4..7]
+    if !in_list(day, ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]) {
+        return false
+    }
+    if !in_list(month, ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]) {
+        return false
+    }
+    let b = s.byte(8)
+    s.byte(3) == ' ' && s.byte(7) == ' '
+        && (b == ' ' || digit_in(b, '0', '3')) && digit_in(s.byte(9), '0', '9')
+        && s.byte(10) == ' '
+        && digit_in(s.byte(11), '0', '2') && digit_in(s.byte(12), '0', '9') && s.byte(13) == ':'
+        && digit_in(s.byte(14), '0', '5') && digit_in(s.byte(15), '0', '9') && s.byte(16) == ':'
+        && digit_in(s.byte(17), '0', '6') && digit_in(s.byte(18), '0', '9')
+        && s.byte(19) == ' '
+        && digit_in(s.byte(20), '0', '9') && digit_in(s.byte(21), '0', '9') && digit_in(s.byte(22), '0', '9') && digit_in(s.byte(23), '0', '9')
+}
+
+/// `/^[1-9][0-9]{0,31}$/` (Linux start ticks, Windows ticks).
+pub fn is_start_ticks(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 || !digit_in(s.byte(0), '1', '9') {
+        return false
+    }
+    for i in 1..s.len() {
+        if !digit_in(s.byte(i), '0', '9') {
+            return false
+        }
+    }
+    true
+}
+
+/// `validStartId(kind, value)`.
+pub fn valid_start_id(kind: str, value: str) -> bool {
+    if kind == "linux-proc-start-ticks" || kind == "windows-start-ticks" {
+        return is_start_ticks(value)
+    }
+    if kind == "darwin-ps-lstart" {
+        return is_darwin_start(value)
+    }
+    false
+}
+
+/// `parseProcessIncarnation(value)`.
+pub fn parse_process_incarnation(v: Json) -> Option<ProcessIncarnation> {
+    if !(v is .Obj(_)) {
+        return .None
+    }
+    if v.num_field("version") != .Some(1.0) {
+        return .None
+    }
+    let .Some(pid) = v.num_field("pid") else {
+        return .None
+    }
+    if !is_safe_integer(pid) || pid <= 0.0 {
+        return .None
+    }
+    let host = v.str_field("hostId") ?? ""
+    let boot = v.str_field("bootId") ?? ""
+    let start = v.str_field("startId")
+    let kind = v.str_field("startIdKind") ?? ""
+    if !is_sha256_hex(host) || !is_lower_uuid(boot) {
+        return .None
+    }
+    let .Some(sid) = start else {
+        return .None
+    }
+    if !valid_start_id(kind, sid) {
+        return .None
+    }
+    .Some(ProcessIncarnation { pid: pid.to_u64(), host_id: host, boot_id: boot, start_id: sid, start_id_kind: kind })
+}
+
+/// The incarnation as Meridian serialises it: `version`, `pid`, then the
+/// boot identity and start fields.
+pub fn ProcessIncarnation.to_json(p: ProcessIncarnation) -> Json {
+    let o: JsMap<Json> = JsMap.new()
+    o.set("version", .Num(1.0))
+    o.set("pid", .Num(p.pid.to_f64()))
+    o.set("hostId", .Str(p.host_id.clone()))
+    o.set("bootId", .Str(p.boot_id.clone()))
+    o.set("startId", .Str(p.start_id.clone()))
+    o.set("startIdKind", .Str(p.start_id_kind.clone()))
+    .Obj(o)
+}
+
+/// `sameProcessIncarnation(left, right)` (liveLockTokens.ts).
+pub fn same_process_incarnation(a: ProcessIncarnation, b: ProcessIncarnation) -> bool {
+    a.pid == b.pid && a.host_id == b.host_id && a.boot_id == b.boot_id && a.start_id == b.start_id && a.start_id_kind == b.start_id_kind
+}
+
+/// `evaluateProcessIncarnation(owner, localBoot, observedStart)`: only
+/// `Dead` permits recovery. Darwin's one-second start times can never prove
+/// a process alive.
+pub fn evaluate_process_incarnation(owner: ProcessIncarnation, local: Option<LocalBootIdentity>, observed: Option<StartObservation>) -> Liveness {
+    if parse_process_incarnation(owner.to_json()).is_none() {
+        return .Indeterminate
+    }
+    let .Some(boot) = local else {
+        return .Indeterminate
+    }
+    if !is_sha256_hex(boot.host_id) || !is_lower_uuid(boot.boot_id) || owner.host_id != boot.host_id {
+        return .Indeterminate
+    }
+    if owner.boot_id != boot.boot_id {
+        return .Dead
+    }
+    match observed {
+        .None => .Indeterminate
+        .Some(StartObservation.Indeterminate) => .Indeterminate
+        .Some(StartObservation.Missing) => .Dead
+        .Some(StartObservation.Found { start_id, kind }) => {
+            if !valid_start_id(kind, start_id) || kind != owner.start_id_kind {
+                return .Indeterminate
+            }
+            if start_id != owner.start_id {
+                return .Dead
+            }
+            if owner.start_id_kind == "linux-proc-start-ticks" { .Alive } else { .Indeterminate }
+        }
+    }
+}
+
+/// `pinnedHostIdFor(pin)` (`MERIDIAN_HOST_ID`).
+pub fn pinned_host_id_for(pin: Option<str>) -> Option<str> {
+    let .Some(p) = pin else {
+        return .None
+    }
+    let t = p.trim()
+    if t.is_empty() {
+        return .None
+    }
+    .Some(sha256_hex("pinned:$t"))
+}
+
+/// `parseLinuxProcStatStartId(raw, expectedPid)`: field 22, robust to a
+/// `)` inside the command name.
+pub fn parse_linux_proc_stat_start_id(raw: str, pid: u64) -> Option<str> {
+    let prefix = "$pid ("
+    if !raw.starts_with(prefix) {
+        return .None
+    }
+    let close: u64 = 0
+    let found = false
+    for i in 0..raw.len() {
+        if raw.byte(i) == ')' {
+            close = i
+            found = true
+        }
+    }
+    if !found || close < prefix.len() || close + 1 >= raw.len() || raw.byte(close + 1) != ' ' {
+        return .None
+    }
+    let tail: view str = raw[close + 2..]
+    let fields: Vec<str> = []
+    for f in tail.trim().split(" ") {
+        if !f.is_empty() {
+            fields.push(f.clone())
+        }
+    }
+    let .Some(start) = fields.get_view(19) else {
+        return .None
+    }
+    if is_start_ticks(start) {
+        return .Some(start.to_owned())
+    }
+    .None
+}
+
+/// `BOOT_CLOCK_TOLERANCE_MS`.
+pub const BOOT_CLOCK_TOLERANCE_MS: f64 = 5000.0
+
+/// `predatesBoot(timeMs, bootTimeMs)`.
+pub fn predates_boot(time_ms: f64, boot_time_ms: f64) -> bool {
+    time_ms < boot_time_ms - BOOT_CLOCK_TOLERANCE_MS
+}
+
+/// `uuidFromIdentity(value)` (Windows boot identity).
+pub fn uuid_from_identity(value: str) -> str {
+    let h = sha256_hex(value)
+    let a: view str = h[0..8]
+    let b: view str = h[8..12]
+    let c: view str = h[12..16]
+    let d: view str = h[16..20]
+    let e: view str = h[20..32]
+    "$a-$b-$c-$d-$e"
+}

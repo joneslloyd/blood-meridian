@@ -1,0 +1,204 @@
+namespace blood_meridian.adapters
+
+// Ported from upstream src/__tests__/transform-pipeline.test.ts,
+// transform-parity.test.ts and codex-transform-core-tools.test.ts.
+
+priv fn make_ctx(adapter: str, body: std.json.Value, env: AdapterEnv) -> RequestContext {
+    create_request_context(RequestParams {
+        adapter: adapter.clone(),
+        body: body.clone(),
+        headers: Headers.new(),
+        model: "sonnet",
+        messages: [],
+        working_directory: "/tmp",
+        env: env.clone(),
+    })
+}
+
+priv fn run_builtin(adapter: str, body: std.json.Value, env: AdapterEnv) -> RequestContext {
+    let failures: Vec<HookFailure> = []
+    run_request_hook(get_adapter_transforms(adapter), make_ctx(adapter, body, env), adapter, mut failures)
+}
+
+priv fn set_model_a(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.model = "${ctx.model}-a"
+    c.metadata = with_prop(ctx.metadata, "a", .Bool(true))
+    .Ok(c)
+}
+
+priv fn set_model_b(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.model = "${ctx.model}-b"
+    c.metadata = with_prop(ctx.metadata, "b", .Bool(true))
+    .Ok(c)
+}
+
+priv fn throws(_ctx: RequestContext) -> Result<RequestContext, str> {
+    .Err("boom")
+}
+
+priv fn observe_err(_ctx: TelemetryContext) -> Result<(), str> {
+    .Err("seen")
+}
+
+test "runTransformHook returns context unchanged when no transforms have the hook" {
+    let failures: Vec<HookFailure> = []
+    let out = run_request_hook([Transform { name: "noop" }], make_ctx("opencode", j("{}"), AdapterEnv {}), "opencode", mut failures)
+    assert out.model == "sonnet" && failures.is_empty()
+}
+
+test "runTransformHook chains transforms in order and preserves metadata" {
+    let failures: Vec<HookFailure> = []
+    let ts = [Transform { name: "a", on_request: .Some(set_model_a) }, Transform { name: "b", on_request: .Some(set_model_b) }]
+    let out = run_request_hook(ts, make_ctx("opencode", j("{}"), AdapterEnv {}), "opencode", mut failures)
+    assert out.model == "sonnet-a-b"
+    assert js(out.metadata) == r#"{"a":true,"b":true}"#
+}
+
+test "runTransformHook scopes transforms by adapter name" {
+    let failures: Vec<HookFailure> = []
+    let scoped_t = [Transform { name: "a", adapters: .Some(["crush"]), on_request: .Some(set_model_a) }]
+    assert run_request_hook(scoped_t, make_ctx("opencode", j("{}"), AdapterEnv {}), "opencode", mut failures).model == "sonnet"
+    assert run_request_hook(scoped_t, make_ctx("crush", j("{}"), AdapterEnv {}), "crush", mut failures).model == "sonnet-a"
+    let any = [Transform { name: "a", on_request: .Some(set_model_a) }]
+    assert run_request_hook(any, make_ctx("droid", j("{}"), AdapterEnv {}), "droid", mut failures).model == "sonnet-a"
+}
+
+test "runTransformHook keeps the previous context when a transform throws" {
+    let failures: Vec<HookFailure> = []
+    let ts = [Transform { name: "a", on_request: .Some(set_model_a) }, Transform { name: "bad", on_request: .Some(throws) }, Transform { name: "b", on_request: .Some(set_model_b) }]
+    let out = run_request_hook(ts, make_ctx("opencode", j("{}"), AdapterEnv {}), "opencode", mut failures)
+    assert out.model == "sonnet-a-b"
+    assert failures.len() == 1
+    assert failures[0].log_line() == "[PLUGIN] Transform \"bad\" threw in onRequest: boom"
+}
+
+test "runObserveHook calls all matching transforms" {
+    let failures: Vec<HookFailure> = []
+    let ts = [Transform { name: "x", on_telemetry: .Some(observe_err) }, Transform { name: "y", adapters: .Some(["pi"]), on_telemetry: .Some(observe_err) }]
+    let t = TelemetryContext { adapter: "opencode", model: "m", request_id: "r", duration_ms: 1.0, input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0, cache_hit_rate: 0.0 }
+    run_telemetry_hook(ts, t, "opencode", mut failures)
+    assert failures.len() == 1 && failures[0].transform == "x" && failures[0].hook == "onTelemetry"
+}
+
+test "buildPipeline orders adapter transforms before plugin transforms" {
+    let p = build_pipeline([Transform { name: "adapter" }], [Transform { name: "plugin" }])
+    assert p.len() == 2 && p[0].name == "adapter" && p[1].name == "plugin"
+    assert build_pipeline([], []).is_empty()
+}
+
+test "createRequestContext sets defaults for SDK configuration fields" {
+    let c = make_ctx("opencode", j("{}"), AdapterEnv {})
+    assert c.blocked_tools.is_empty() && c.incompatible_tools.is_empty() && c.allowed_mcp_tools.is_empty()
+    assert c.sdk_agents.len() == 0
+    assert !c.supports_thinking && c.should_track_file_changes && !c.leaks_cwd_via_system_reminder
+    assert c.passthrough.is_none() && c.core_tool_names.is_none()
+    assert js(c.metadata) == "{}"
+}
+
+// transform-parity.test.ts: the transform and the adapter agree.
+test "transform parity with the adapter methods for every registered adapter" {
+    for kind in [AdapterKind.OpenCode, AdapterKind.OpenAi, AdapterKind.Jcode, AdapterKind.Letta, AdapterKind.Crush, AdapterKind.Droid, AdapterKind.Pi, AdapterKind.Prime, AdapterKind.ForgeCode, AdapterKind.Passthrough, AdapterKind.ClaudeCode, AdapterKind.Cherry, AdapterKind.Polytoken, AdapterKind.Codex, AdapterKind.Zed] {
+        for pt in [Option<str>.None, Option.Some("0"), Option.Some("1")] {
+            let env = AdapterEnv { passthrough: pt.clone() }
+            let a = Adapter.builtin(kind)
+            let ctx = run_builtin(a.name, j("{}"), env)
+            assert ctx.blocked_tools == a.blocked_builtin_tools()
+            assert ctx.incompatible_tools == a.incompatible_tools()
+            assert ctx.allowed_mcp_tools == a.allowed_mcp_tools()
+            assert ctx.passthrough == a.uses_passthrough(env)
+            if a.supports_thinking() is .Some(t) {
+                assert ctx.supports_thinking == t
+            }
+            if a.should_track_file_changes() is .Some(t) {
+                assert ctx.should_track_file_changes == t
+            }
+            if !(kind is .Codex | .Zed) {
+                assert ctx.core_tool_names == a.core_tool_names()
+                // Upstream quirk: Cherry's adapter spreads OpenCode's mapper,
+                // but `cherry-core` never sets one, so the pipeline has none.
+                if kind is .Cherry {
+                    assert ctx.file_change_mapper.is_none()
+                } else {
+                    assert ctx.file_change_mapper == a.file_change_mapper()
+                }
+            }
+            assert ctx.leaks_cwd_via_system_reminder == (a.leaks_cwd_via_system_reminder() ?? false)
+        }
+    }
+}
+
+test "OpenCode transform parity: SDK agents, hooks and the system-context hint" {
+    let body = j(r#"{"model":"claude-opus-5","tools":[{"name":"Task","description":"Available agent types:\n- reviewer: Reviews code","input_schema":{"type":"object","properties":{}}}]}"#)
+    let ctx = run_builtin("opencode", body, AdapterEnv {})
+    let a = Adapter.builtin(.OpenCode)
+    let .Some(agents) = a.build_sdk_agents(body, a.allowed_mcp_tools()) else { assert false; return }
+    assert js(ctx.sdk_agents.to_json()) == js(agents.to_json())
+    for k in ctx.sdk_agents.keys() {
+        assert (ctx.sdk_agents.get(k) ?? AgentDefinition { description: "", prompt: "", model: "" }).model == "opus"
+    }
+    let names = std.text.join(ctx.sdk_agents.keys(), ", ")
+    assert names == "reviewer, build, plan, explore, general, Reviewer, Build, Plan, Explore, General, general-purpose, General-Purpose"
+    assert ctx.system_context == .Some(agent_name_hint(ctx.sdk_agents.keys()))
+    assert a.system_context_addendum(agents) == .Some("\n\n${agent_name_hint(ctx.sdk_agents.keys())}")
+    let with_sys = create_request_context(RequestParams { adapter: "opencode", body: body.clone(), headers: Headers.new(), model: "m", messages: [], system_context: .Some("SYS"), working_directory: "/tmp" })
+    let failures: Vec<HookFailure> = []
+    let out = run_request_hook(get_adapter_transforms("opencode"), with_sys, "opencode", mut failures)
+    assert out.system_context == .Some("SYS\n\n${agent_name_hint(ctx.sdk_agents.keys())}")
+    let .Some(hooks) = out.sdk_hooks else { assert false; return }
+    assert js(hooks.rewrite_task_input(j(r#"{"description":"x","subagent_type":"Reviewers"}"#))) == r#"{"description":"x","subagent_type":"reviewer"}"#
+    let empty = run_builtin("opencode", j(r#"{"tools":[]}"#), AdapterEnv {})
+    assert empty.sdk_agents.len() == 0 && empty.sdk_hooks.is_none() && empty.system_context.is_none()
+    assert a.system_context_addendum(AgentDefs.new()) == .Some("")
+}
+
+test "OpenAI-compatible adapters reuse the OpenCode pipeline (#546)" {
+    for n in ["openai", "jcode", "letta", "codex", "zed"] {
+        let ctx = run_builtin(n, j("{}"), AdapterEnv {})
+        assert ctx.blocked_tools == str_vec(BLOCKED_BUILTIN_TOOLS)
+        assert ctx.allowed_mcp_tools == allowed_mcp_tools()
+    }
+}
+
+test "Codex forces passthrough and keeps its tools un-deferred" {
+    let ctx = run_builtin("codex", j("{}"), AdapterEnv { passthrough: .Some("0") })
+    assert ctx.passthrough == .Some(true)
+    assert ctx.core_tool_names.is_none()
+}
+
+test "Zed transform: no core tools, no host settings, no file tracking" {
+    let ctx = run_builtin("zed", j("{}"), AdapterEnv {})
+    assert ctx.core_tool_names.is_none()
+    assert ctx.setting_sources == .Some([])
+    assert !ctx.should_track_file_changes && ctx.file_change_mapper.is_none()
+    assert ctx.passthrough == .Some(true)
+}
+
+test "Passthrough (LiteLLM) transform prefersStreaming follows body.stream" {
+    assert run_builtin("passthrough", j(r#"{"stream":true}"#), AdapterEnv {}).prefers_streaming == .Some(true)
+    assert run_builtin("passthrough", j(r#"{"stream":false}"#), AdapterEnv {}).prefers_streaming == .Some(false)
+    assert run_builtin("passthrough", j(r#"{"stream":"yes"}"#), AdapterEnv {}).prefers_streaming == .Some(false)
+    assert Adapter.builtin(.Passthrough).prefers_streaming(j(r#"{"stream":true}"#)) == .Some(true)
+}
+
+test "Droid transform passthrough follows the env, default off" {
+    assert run_builtin("droid", j("{}"), AdapterEnv {}).passthrough == .Some(false)
+    assert run_builtin("droid", j("{}"), AdapterEnv { passthrough: .Some("1") }).passthrough == .Some(true)
+    assert run_builtin("droid", j("{}"), AdapterEnv {}).leaks_cwd_via_system_reminder
+}
+
+test "Cherry transform hides internal tools and unblocks web tools" {
+    let ctx = run_builtin("cherry", j("{}"), AdapterEnv {})
+    assert ctx.hides_internal_tools == .Some(true)
+    assert !ctx.blocked_tools.contains("WebSearch") && !ctx.incompatible_tools.contains("WebSearch")
+    assert ctx.allowed_mcp_tools == ["WebSearch", "WebFetch"]
+    assert ctx.passthrough == .Some(false)
+}
+
+test "registry: unknown names get no transforms; claude-code is keyed by adapter.name" {
+    assert get_adapter_transforms("claudecode").is_empty()
+    assert get_adapter_transforms("nope").is_empty()
+    assert get_adapter_transforms("claude-code").len() == 1
+    assert get_adapter_transforms("prime-agent").is_empty()
+}

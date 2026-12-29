@@ -1,0 +1,139 @@
+namespace blood_meridian.adapters
+
+// Ported from upstream src/__tests__/opencode-internal-agent-session-key.test.ts,
+// opencode-hook-lineage.test.ts, opencode-agent-context-resume.test.ts and
+// priority-attestation.test.ts ("OpenCode adapter trusted turn identity").
+// The lineage tests' `verifyLineage` belongs to the session store (P1); here
+// the canonicalised messages are asserted directly.
+
+priv fn oc() -> Adapter {
+    Adapter.builtin(.OpenCode)
+}
+
+priv fn oc_key(pairs: Vec<(str, str)>) -> Option<str> {
+    oc().session_id(hdrs(pairs), .Null)
+}
+
+test "OpenCode session key: primary keeps the raw id, subagents are scoped" {
+    assert oc_key([("x-opencode-session", "ses_1"), ("x-opencode-agent-mode", "primary"), ("x-opencode-agent-name", "build")]) == .Some("ses_1")
+    let title = oc_key([("x-opencode-session", "ses_1"), ("x-opencode-agent-mode", "subagent"), ("x-opencode-agent-name", "title")])
+    let summary = oc_key([("x-opencode-session", "ses_1"), ("x-opencode-agent-mode", "subagent"), ("x-opencode-agent-name", "summary")])
+    assert title == .Some("ses_1#title")
+    assert title != summary
+    assert oc_key([("x-session-affinity", "aff"), ("x-opencode-agent-mode", "subagent"), ("x-opencode-agent-name", "title")]) == .Some("aff#title")
+    assert oc_key([("x-opencode-session", "ses_1"), ("x-opencode-agent-mode", "subagent")]) == .Some("ses_1")
+    assert oc_key([("x-opencode-agent-name", "title")]).is_none()
+    assert oc_key([("x-opencode-session", "ses_1"), ("x-opencode-agent-mode", "subagent"), ("x-opencode-agent-name", "   ")]) == .Some("ses_1")
+    assert oc_key([("x-session-affinity", "ses_aff")]) == .Some("ses_aff")
+    // `??` keeps an empty x-opencode-session, so affinity is not consulted.
+    assert oc_key([("x-opencode-session", ""), ("x-session-affinity", "aff")]).is_none()
+}
+
+priv fn txt(v: str) -> std.json.Value {
+    obj([("type", jstr("text")), ("text", jstr(v))])
+}
+
+priv fn hook_block(payload: str) -> std.json.Value {
+    txt("<user-prompt-submit-hook>$payload</user-prompt-submit-hook>")
+}
+
+priv fn umsg(move blocks: Vec<std.json.Value>) -> std.json.Value {
+    obj([("role", jstr("user")), ("content", jlist(move blocks))])
+}
+
+test "OpenCode transient hook lineage canonicalizes the known hook outputs" {
+    for p in [r#"{"continue":true}"#, r#"{"continue":false,"stopReason":"Stopped by the hook"}"#, r#"{"suppressOutput":true}"#, r#"{"decision":"block","reason":"Hook policy"}"#, r#"{"systemMessage":"Per-turn context"}"#, r#"{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"Per-turn context"}}"#] {
+        let out = canonicalize_opencode_messages([umsg([hook_block(p), txt("Fixture value is ALPHA.")])])
+        assert jsv(out) == r#"[{"role":"user","content":[{"type":"text","text":"Fixture value is ALPHA."}]}]"#
+    }
+}
+
+test "OpenCode transient hook lineage retains unrecognized or malformed hook output" {
+    for p in ["{}", r#"{"continue":"true"}"#, r#"{"continue":true,"fixtureOverride":"BETA"}"#, r#"{"decision":"unknown"}"#, r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"context"}}"#] {
+        let ms: Vec<std.json.Value> = [umsg([hook_block(p), txt("ALPHA")])]
+        assert jsv(canonicalize_opencode_messages(ms)) == jsv(ms)
+    }
+}
+
+test "OpenCode retains hook-only messages, assistant text and prose surrounding a hook" {
+    let block = hook_block(r#"{"continue":true}"#)
+    let explain = "Explain ${str_prop(block, "text") ?? ""}"
+    let ms: Vec<std.json.Value> = [umsg([block.clone()]), obj([("role", jstr("assistant")), ("content", jlist([block.clone(), txt("ALPHA")]))]), umsg([txt(explain), txt("ALPHA")])]
+    assert jsv(canonicalize_opencode_messages(ms)) == jsv(ms)
+}
+
+priv fn tool_use_b(id: str) -> std.json.Value {
+    obj([("type", jstr("tool_use")), ("id", jstr(id)), ("name", jstr("bash")), ("input", obj([("command", jstr(id))]))])
+}
+
+priv fn tool_result_b(id: str) -> std.json.Value {
+    obj([("type", jstr("tool_result")), ("tool_use_id", jstr(id)), ("content", jstr("ran $id"))])
+}
+
+test "oh-my-openagent prefill recovery text is dropped only after tool results" {
+    let rec = txt(PREFILL_RECOVERY_TEXT)
+    let stored = canonicalize_opencode_messages([umsg([tool_result_b("a"), rec.clone()])])
+    assert jsv(stored) == jsv([umsg([tool_result_b("a")])])
+    let keep: Vec<std.json.Value> = [umsg([rec.clone()]), umsg([txt("ALPHA"), rec.clone()]), umsg([tool_result_b("a"), txt("$PREFILL_RECOVERY_TEXT ")]), obj([("role", jstr("assistant")), ("content", jlist([tool_use_b("a"), rec.clone()]))])]
+    assert jsv(canonicalize_opencode_messages(keep)) == jsv(keep)
+    let keep2: Vec<std.json.Value> = [umsg([rec.clone(), tool_result_b("a")]), umsg([tool_result_b("a"), rec.clone(), txt("A real follow-up.")]), umsg([tool_result_b("a"), txt("A real follow-up."), rec.clone()])]
+    assert jsv(canonicalize_opencode_messages(keep2)) == jsv(keep2)
+    let batch = canonicalize_opencode_messages([umsg([tool_result_b("a"), tool_result_b("b"), rec.clone(), hook_block(r#"{"continue":true}"#)])])
+    assert jsv(batch) == jsv([umsg([tool_result_b("a"), tool_result_b("b")])])
+}
+
+test "OpenCode preserves the order of every surviving content block" {
+    let out = canonicalize_opencode_messages([umsg([txt("ALPHA"), hook_block(r#"{"continue":true}"#), txt("BETA")])])
+    assert jsv(out) == jsv([umsg([txt("ALPHA"), txt("BETA")])])
+}
+
+// priority-attestation.test.ts: OpenCode adapter trusted turn identity.
+priv fn att_env() -> AdapterEnv {
+    AdapterEnv { attestation_key: Vec.filled(32, 7u8), now_seconds: 1900000000 }
+}
+
+test "OpenCode routing turn identity accepts only a matching signed primary turn" {
+    let tok = "v1.eyJ2IjoxLCJnIjoib2MxIiwicyI6InNlc19yb290IiwiYSI6ImJ1aWxkIiwidCI6IldRVWs2aUNneTdUUEhaODE1bm81dS1KXzRoUWpJSlhQa3pNdTFkdzFEcTgiLCJpYXQiOjE5MDAwMDAwMDB9.W6eTbDUjh1j0Q_A7P9aDF9q99jVGHXHqQbcIYbENkvc"
+    let good = hdrs([("x-opencode-session", "ses_root"), ("x-opencode-agent-name", "build"), ("x-opencode-agent-mode", "primary"), (PRIORITY_ATTESTATION_HEADER, tok.clone())])
+    let .Some(id) = oc().routing_turn_identity(good, att_env()) else { assert false; return }
+    assert id.kind == "human" && id.generation == "opencode-v1" && id.issued_at == 1900000000
+    assert id.turn_id == "WQUk6iCgy7TPHZ815no5u-J_4hQjIJXPkzMu1dw1Dq8"
+    // The openai adapter spreads OpenCode, so it inherits the method.
+    assert Adapter.builtin(.OpenAi).routing_turn_identity(good, att_env()).is_some()
+    let pinned = hdrs([("x-meridian-profile", ""), ("x-opencode-session", "ses_root"), ("x-opencode-agent-name", "build"), ("x-opencode-agent-mode", "primary"), (PRIORITY_ATTESTATION_HEADER, tok.clone())])
+    assert oc().routing_turn_identity(pinned, att_env()).is_none()
+    let other = hdrs([("x-opencode-session", "ses_other"), ("x-opencode-agent-name", "build"), ("x-opencode-agent-mode", "primary"), (PRIORITY_ATTESTATION_HEADER, tok.clone())])
+    assert oc().routing_turn_identity(other, att_env()).is_none()
+    let sub = hdrs([("x-opencode-session", "ses_root"), ("x-opencode-agent-name", "build"), ("x-opencode-agent-mode", "subagent"), (PRIORITY_ATTESTATION_HEADER, tok.clone())])
+    assert oc().routing_turn_identity(sub, att_env()).is_none()
+    assert oc().routing_turn_identity(good, AdapterEnv { now_seconds: 1900000000 }).is_none()
+    assert Adapter.builtin(.Pi).routing_turn_identity(good, att_env()).is_none()
+}
+
+test "OpenCode rejects Pi generations and Pi accepts only its own" {
+    let pi_tok = "v1.eyJ2IjoxLCJnIjoicGkxIiwicyI6InNlc19yb290IiwiYSI6InBpIiwidCI6InduemxfUDVIY01rdEFqM2JTZ25yamFHb3FUODdZMWs0dndfVWlfUi04R1UiLCJpYXQiOjE5MDAwMDAwMDB9.iKwl5LqQpVGc4XPIc5gaooctzIuIUjPuRHgwCpotkTI"
+    let oc_h = hdrs([("x-opencode-session", "ses_root"), ("x-opencode-agent-name", "pi"), ("x-opencode-agent-mode", "primary"), (PRIORITY_ATTESTATION_HEADER, pi_tok.clone())])
+    assert oc().routing_turn_identity(oc_h, att_env()).is_none()
+    let pi_h = hdrs([("x-session-affinity", "ses_root"), (PRIORITY_ATTESTATION_HEADER, pi_tok.clone())])
+    let .Some(id) = Adapter.builtin(.Pi).routing_turn_identity(pi_h, att_env()) else { assert false; return }
+    assert id.generation == "pi-1"
+    let side = hdrs([("x-session-affinity", "ses_root"), ("x-meridian-source", "fork-side-call"), (PRIORITY_ATTESTATION_HEADER, pi_tok.clone())])
+    assert Adapter.builtin(.Pi).routing_turn_identity(side, att_env()).is_none()
+}
+
+test "OpenCode primary agent context hash and replay" {
+    assert opencode_primary_agent_context_hash(.Some("primary"), .Some(" build "), true) == .Some(sha256_hex("build"))
+    assert opencode_primary_agent_context_hash(.Some("subagent"), .Some("build"), true).is_none()
+    assert opencode_primary_agent_context_hash(.Some("primary"), .Some("build"), false).is_none()
+    assert opencode_primary_agent_context_hash(.Some("primary"), .Some("  "), true).is_none()
+    assert requires_opencode_agent_replay(.None, .Some("a"))
+    assert !requires_opencode_agent_replay(.Some("a"), .Some("a"))
+    assert !requires_opencode_agent_replay(.Some("a"), .None)
+}
+
+test "OpenCode source feature overrides for hidden title and summary agents" {
+    assert js(opencode_source_feature_overrides(.Some("subagent-title"), true)) == r#"{"codeSystemPrompt":false}"#
+    assert js(opencode_source_feature_overrides(.Some("subagent-summary"), true)) == r#"{"codeSystemPrompt":false}"#
+    assert js(opencode_source_feature_overrides(.Some("subagent-title"), false)) == "{}"
+    assert js(opencode_source_feature_overrides(.None, true)) == "{}"
+}

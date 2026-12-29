@@ -1,0 +1,201 @@
+namespace blood_meridian.adapters
+
+// Port of the verifier in upstream src/proxy/priorityAttestation.ts. Key
+// loading and provisioning (env var, `<config>/opencode-turn.key`, setup's
+// key creation) are I/O and belong to the caller: pass the decoded key and
+// the clock through `AdapterEnv`. `decode_priority_attestation_key` is the
+// pure part of loading.
+
+/// `PRIORITY_ATTESTATION_HEADER`.
+pub const PRIORITY_ATTESTATION_HEADER: str = "x-meridian-opencode-turn"
+
+/// `PRIORITY_ATTESTATION_KEY_ENV`.
+pub const PRIORITY_ATTESTATION_KEY_ENV: str = "MERIDIAN_OPENCODE_ATTESTATION_KEY"
+
+/// `PRIORITY_ATTESTATION_KEY_FILE`.
+pub const PRIORITY_ATTESTATION_KEY_FILE: str = "opencode-turn.key"
+
+priv const MAC_DOMAIN: str = "meridian.opencode.turn.v1\0"
+priv const MAX_HEADER_BYTES: u64 = 768
+priv const MAX_PAYLOAD_BYTES: u64 = 384
+priv const MAX_PAST_AGE_SECONDS: u64 = 120
+priv const MAX_FUTURE_SKEW_SECONDS: u64 = 30
+
+/// `VerifiedPriorityAttestation`.
+pub struct VerifiedPriorityAttestation {
+    /// `"oc1" | "oc2b18314" | "oc2v2016" | "pi1"`.
+    pub generation: str
+    pub session_id: str
+    pub agent_id: str
+    pub turn_id: str
+    pub issued_at: u64
+}
+
+priv fn is_b64url_byte(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+priv fn all_b64url(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_b64url_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// `decodeCanonicalBase64Url(raw)`: only text that re-encodes to itself.
+pub fn decode_canonical_base64url(raw: str) -> Option<Vec<u8>> {
+    if !all_b64url(raw) {
+        return .None
+    }
+    let bytes = std.bytes.of_str(raw)
+    let decoded = (try std.enc.base64_decode_vec_with(bytes, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Lenient)).ok()
+    let .Some(d) = decoded else { return .None }
+    if std.enc.base64_str(d, std.enc.Base64.UrlNoPad) != raw {
+        return .None
+    }
+    .Some(d)
+}
+
+/// `decodePriorityAttestationKey(raw)`: a trimmed canonical base64url
+/// 32-byte key.
+pub fn decode_priority_attestation_key(raw: Option<str>) -> Option<Vec<u8>> {
+    let .Some(r) = raw else { return .None }
+    let .Some(d) = decode_canonical_base64url(js_trim(r)) else { return .None }
+    if d.len() == 32 { .Some(d) } else { .None }
+}
+
+/// `SAFE_ID_PATTERN`: `/^[A-Za-z0-9._:-]{1,128}$/`.
+pub fn is_safe_id(s: str, max: u64) -> bool {
+    if s.is_empty() || s.len() > max {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// `isSafeAgentId(value)`.
+priv fn is_safe_agent_id(v: str) -> bool {
+    if v.is_empty() || v.len() > 64 || js_trim(v) != v {
+        return false
+    }
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c < 0x20 || c > 0x7E {
+            return false
+        }
+    }
+    true
+}
+
+/// `Number.isSafeInteger(n) && n >= 0` for a JSON number, as `u64`.
+priv fn safe_non_negative_int(v: std.json.Value) -> Option<u64> {
+    let .Number { value } = v else { return .None }
+    let f = std.num.parse_f64(value.text) ?? -1.0
+    if f < 0.0 || f > 9007199254740991.0 || f.trunc() != f {
+        return .None
+    }
+    .Some(f.to_u64())
+}
+
+/// `parseCanonicalPayload(raw)`.
+pub fn parse_canonical_payload(raw: str) -> Option<VerifiedPriorityAttestation> {
+    if raw.len() > MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    let .Some(v) = js_parse(raw) else { return .None }
+    if !is_record(v) {
+        return .None
+    }
+    if std.text.join(js_object_keys(v), ",") != "v,g,s,a,t,iat" {
+        return .None
+    }
+    let .Some(ver) = prop(v, "v") else { return .None }
+    if safe_non_negative_int(ver) != .Some(1) {
+        return .None
+    }
+    let .Some(g) = str_prop(v, "g") else { return .None }
+    if g != "oc1" && g != "oc2b18314" && g != "oc2v2016" && g != "pi1" {
+        return .None
+    }
+    let .Some(s) = str_prop(v, "s") else { return .None }
+    if !is_safe_id(s, 128) {
+        return .None
+    }
+    let .Some(a) = str_prop(v, "a") else { return .None }
+    if !is_safe_agent_id(a) {
+        return .None
+    }
+    let .Some(t) = str_prop(v, "t") else { return .None }
+    if t.len() != 43 || !all_b64url(t) {
+        return .None
+    }
+    let .Some(iat) = safe_non_negative_int(prop(v, "iat") ?? .Null) else { return .None }
+    let canonical = "{\"v\":1,\"g\":${js_quote(g)},\"s\":${js_quote(s)},\"a\":${js_quote(a)},\"t\":${js_quote(t)},\"iat\":$iat}"
+    if canonical != raw {
+        return .None
+    }
+    .Some(VerifiedPriorityAttestation { generation: g, session_id: s, agent_id: a, turn_id: t, issued_at: iat })
+}
+
+/// `verifyPriorityAttestation(token, key, nowSeconds)`.
+pub fn verify_priority_attestation(token: Option<str>, key: Vec<u8>, now_seconds: u64) -> Option<VerifiedPriorityAttestation> {
+    let .Some(tok) = token else { return .None }
+    if tok.is_empty() || key.len() != 32 || tok.len() > MAX_HEADER_BYTES {
+        return .None
+    }
+    // /^v1\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$/
+    if !tok.starts_with("v1.") {
+        return .None
+    }
+    let rest: str = tok[3..].clone()
+    let .Some(dot) = index_of(rest, ".") else { return .None }
+    let p: str = rest[0..dot].clone()
+    let m: str = rest[dot + 1..].clone()
+    if !all_b64url(p) || m.len() != 43 || !all_b64url(m) {
+        return .None
+    }
+    let .Some(payload_bytes) = decode_canonical_base64url(p) else { return .None }
+    let .Some(mac) = decode_canonical_base64url(m) else { return .None }
+    if mac.len() != 32 {
+        return .None
+    }
+    // Invalid UTF-8 would not round-trip through `toString("utf8")`.
+    let .Some(payload_raw) = (try std.text.from_utf8(payload_bytes)).ok() else { return .None }
+    let .Some(payload) = parse_canonical_payload(payload_raw) else { return .None }
+    if payload.issued_at + MAX_PAST_AGE_SECONDS < now_seconds {
+        return .None
+    }
+    if payload.issued_at > now_seconds + MAX_FUTURE_SKEW_SECONDS {
+        return .None
+    }
+    let data: str = MAC_DOMAIN
+    data.push(payload_raw)
+    if !std.crypto.hmac_sha256_verify(key, std.bytes.of_str(data), mac) {
+        return .None
+    }
+    .Some(payload)
+}
+
+/// Sign a payload the way the OpenCode plugin and Pi extension do; used by
+/// tests and the harness to build valid tokens.
+pub fn sign_priority_attestation(payload_raw: str, key: Vec<u8>) -> str {
+    let data: str = MAC_DOMAIN
+    data.push(payload_raw)
+    let mac = std.crypto.hmac_sha256(key, std.bytes.of_str(data))
+    let out: str = "v1."
+    out.push(std.enc.base64_str(std.bytes.of_str(payload_raw), std.enc.Base64.UrlNoPad))
+    out.push(".")
+    out.push(std.enc.base64_str(mac, std.enc.Base64.UrlNoPad))
+    out
+}

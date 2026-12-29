@@ -1,0 +1,86 @@
+namespace blood_meridian.adapters
+
+// Ported from upstream src/__tests__/fingerprint-unit.test.ts. Expected
+// digests computed with `shasum -a 256` over the same seed text.
+
+test "extractClientCwd extracts CWD from string and array system prompts" {
+    assert extract_client_cwd(j(r#"{"system":"<env>\n  Working directory: /Users/test/project\n  Platform: darwin\n</env>"}"#)) == .Some("/Users/test/project")
+    assert extract_client_cwd(j(r#"{"system":[{"type":"text","text":"<env>\n  Working directory: /home/user/app\n</env>"}]}"#)) == .Some("/home/user/app")
+}
+
+test "extractClientCwd returns undefined without a prompt, env block or directory" {
+    assert extract_client_cwd(j("{}")).is_none()
+    assert extract_client_cwd(j(r#"{"system":""}"#)).is_none()
+    assert extract_client_cwd(j(r#"{"system":"You are a helpful assistant"}"#)).is_none()
+    assert extract_client_cwd(j(r#"{"system":"<env>\n  Platform: darwin\n</env>"}"#)).is_none()
+}
+
+test "extractClientCwd handles multiline env blocks" {
+    assert extract_client_cwd(j(r#"{"system":"Some preamble\n<env>\n  Working directory: /path/to/dir\n  Is a git repository: true\n  Platform: darwin\n</env>\nMore text"}"#)) == .Some("/path/to/dir")
+}
+
+test "extractClientCwd regex quirks: case-insensitive, stops at <, backtracks whitespace" {
+    assert extract_client_cwd(j(r#"{"system":"<ENV>working DIRECTORY:/a/b<x"}"#)) == .Some("/a/b")
+    // `\s*` gives back a space when the next line opens with `<`: the capture
+    // is that space, which trims to nothing.
+    assert extract_client_cwd(j(r#"{"system":"<env>Working directory:  \n<x>"}"#)).is_none()
+    // An empty marker skips to the next occurrence.
+    assert extract_client_cwd(j(r#"{"system":"<env>Working directory:\n<b>Working directory: /c"}"#)) == .Some("/c")
+}
+
+test "getConversationFingerprint basics" {
+    assert conversation_fingerprint(jv(r#"[{"role":"user","content":"hello"}]"#), .None) == "2cf24dba5fb0a30e"
+    assert conversation_fingerprint(jv(r#"[{"role":"assistant","content":"hi"}]"#), .None) == ""
+    assert conversation_fingerprint([], .None) == ""
+    assert conversation_fingerprint(jv(r#"[{"role":"user","content":""}]"#), .None) == ""
+    assert conversation_fingerprint(jv(r#"[{"role":"user","content":[{"type":"text","text":"hello"}]}]"#), .None) == "2cf24dba5fb0a30e"
+    let a = conversation_fingerprint(jv(r#"[{"role":"user","content":"same message"}]"#), .Some("/project/a"))
+    let b = conversation_fingerprint(jv(r#"[{"role":"user","content":"same message"}]"#), .Some("/project/b"))
+    assert a != b
+    assert conversation_fingerprint(jv(r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"reply"},{"role":"user","content":"second"}]"#), .None) == "2cf24dba5fb0a30e"
+}
+
+priv fn big_reminder(cwd: str) -> str {
+    "<system-reminder>\n# Environment\n - Primary working directory: $cwd\n${rep("x", 2400)}\n</system-reminder>"
+}
+
+priv fn user_blocks(texts: Vec<str>) -> std.json.Value {
+    let blocks: Vec<std.json.Value> = []
+    for t in texts {
+        blocks.push(obj([("type", jstr("text")), ("text", jstr(t))]))
+    }
+    obj([("role", jstr("user")), ("content", jlist(move blocks))])
+}
+
+priv fn user_str(text: str) -> std.json.Value {
+    obj([("role", jstr("user")), ("content", jstr(text))])
+}
+
+test "getConversationFingerprint reminder stripping" {
+    let fp1 = conversation_fingerprint([user_blocks([big_reminder("/repo"), "Remember the code: AAAA"])], .Some("/repo"))
+    let fp2 = conversation_fingerprint([user_blocks([big_reminder("/repo"), "Remember the code: BBBB"])], .Some("/repo"))
+    assert fp1 != fp2
+    let with = conversation_fingerprint([user_blocks([big_reminder("/repo"), "fix the login bug"])], .Some("/repo"))
+    assert with == "082c4eba5c2d897b"
+    let a = conversation_fingerprint([user_str(big_reminder("/repo"))], .Some("/repo"))
+    let b = conversation_fingerprint([user_str(big_reminder("/other-repo"))], .Some("/repo"))
+    assert a.len() == 16 && a != b
+    let two = "<system-reminder>\nfirst\n</system-reminder>\nmiddle\n<system-reminder>\nsecond\n</system-reminder>"
+    assert conversation_fingerprint([user_str(two)], .None) == conversation_fingerprint([user_str("middle")], .None)
+}
+
+test "getConversationFingerprint seeds a reminder-only opener from the next task text" {
+    let opener = user_blocks([big_reminder("/repo")])
+    let droid = conversation_fingerprint([opener.clone(), user_str("fix the login bug")], .Some("/repo"))
+    assert droid == "082c4eba5c2d897b"
+    let other = conversation_fingerprint([opener.clone(), user_str("try again?")], .Some("/repo"))
+    assert other != droid
+    let later = conversation_fingerprint([opener.clone(), user_str("fix the login bug"), obj([("role", jstr("assistant")), ("content", jstr("on it"))]), user_str("what changed?")], .Some("/repo"))
+    assert later == droid
+}
+
+test "getPriorityAssignmentKey prefers the session id, else fp:, else null" {
+    assert priority_assignment_key(.Some("s1"), [], .None) == .Some("s1")
+    assert priority_assignment_key(.None, jv(r#"[{"role":"user","content":"hello"}]"#), .None) == .Some("fp:2cf24dba5fb0a30e")
+    assert priority_assignment_key(.Some(""), [], .None).is_none()
+}

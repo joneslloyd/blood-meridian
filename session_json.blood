@@ -1,0 +1,884 @@
+namespace blood_meridian.session
+
+// A JSON value with JavaScript's semantics, because Meridian's files are
+// produced by `JSON.stringify` and read by `JSON.parse`. Byte-identical round
+// trips need three JavaScript rules that a generic JSON library drops:
+//
+// - Object property order: canonical array-index keys ("0" to "4294967294")
+//   come first in ascending numeric order, then every other key in insertion
+//   order. Replacing a value keeps its position; deleting and re-adding moves a
+//   key to the end.
+// - Number text: `Number.prototype.toString`, shortest round-trip digits with
+//   exponent form only below 1e-6 or at 1e21 and above. Non-finite is `null`.
+// - String escaping: only `"`, `\`, and C0 controls are escaped, the controls
+//   as `\b \f \n \r \t` or lowercase `\u00xx`; everything else stays raw UTF-8.
+//
+// Known gap: JavaScript strings may hold lone UTF-16 surrogates (`"\ud800"`),
+// which a Blood `str` cannot. The parser refuses them as malformed.
+
+/// A parsed JSON value.
+pub enum Json {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Arr(Vec<Json>)
+    Obj(JsMap<Json>)
+}
+
+/// A string-keyed map with JavaScript's own-property order: array-index keys
+/// first in numeric order, then the rest in insertion order. An index keeps
+/// lookups constant-time on large maps (store slots, sessions).
+pub struct JsMap<V> {
+    priv keys: Vec<str>
+    priv vals: Vec<V>
+    priv index: Map<str, u64>
+}
+
+
+/// The input was not JSON that `JSON.parse` accepts.
+@derive(Show)
+pub struct JsonBad {
+    pub at: u64
+    pub why: str
+}
+
+// --- Property order ---
+
+/// Whether `k` is a canonical array index, which JavaScript orders first.
+pub fn is_array_index(k: str) -> bool {
+    let n = k.len()
+    if n == 0 || n > 10 {
+        return false
+    }
+    if n > 1 && k.byte(0) == '0' {
+        return false
+    }
+    let v: u64 = 0
+    for i in 0..n {
+        let c = k.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    v <= 4294967294
+}
+
+priv fn index_value(k: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..k.len() {
+        v = v * 10 + (k.byte(i) - '0').to_u64()
+    }
+    v
+}
+
+pub fn JsMap.new<V>() -> JsMap<V> {
+    JsMap { keys: [], vals: [], index: Map.new() }
+}
+
+pub fn JsMap.len<V>(o: JsMap<V>) -> u64 {
+    o.keys.len()
+}
+
+pub fn JsMap.key_at<V>(o: JsMap<V>, i: u64) -> view str from { o } {
+    o.keys[i]
+}
+
+pub fn JsMap.value_at<V>(o: JsMap<V>, i: u64) -> view V from { o } {
+    o.vals[i]
+}
+
+/// Edits the value at position `i` in place, keeping its key's position.
+pub fn JsMap.update_at<V, R>(mut o: JsMap<V>, i: u64, f: (mut V) -> R fails E) -> R fails E {
+    f(mut o.vals[i])?
+}
+
+/// Edits the value under `k` in place; `.None` when `k` is absent.
+pub fn JsMap.update<V, R>(mut o: JsMap<V>, k: str, f: (mut V) -> R fails E) -> Option<R> fails E {
+    let .Some(i) = o.index.lookup(k) else {
+        return .None
+    }
+    .Some(f(mut o.vals[i])?)
+}
+
+pub fn JsMap.position<V>(o: JsMap<V>, k: str) -> Option<u64> {
+    o.index.lookup(k)
+}
+
+pub fn JsMap.has<V>(o: JsMap<V>, k: str) -> bool {
+    o.index.contains(k)
+}
+
+pub fn JsMap.get_view<V>(o: JsMap<V>, k: str) -> Option<view V> from { o } {
+    if o.index.lookup(k) is .Some(i) {
+        return .Some(o.vals[i])
+    }
+    .None
+}
+
+priv fn JsMap.reindex<V>(mut o: JsMap<V>, from: u64) {
+    for i in from..o.keys.len() {
+        o.index.insert(o.keys[i].clone(), i)
+    }
+}
+
+/// `o[k] = v`.
+pub fn JsMap.set<V>(mut o: JsMap<V>, k: str, move v: V) {
+    if o.index.lookup(k) is .Some(i) {
+        o.vals[i] = v
+        return
+    }
+    if is_array_index(k) {
+        let n = index_value(k)
+        // Array-index keys form a sorted prefix; binary search it.
+        let lo: u64 = 0
+        let hi: u64 = 0
+        while hi < o.keys.len() && is_array_index(o.keys[hi]) {
+            hi += 1
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if index_value(o.keys[mid]) < n {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo < o.keys.len() {
+            o.keys.insert(lo, k.clone()) ?? ()
+            o.vals.insert(lo, move v) ?? ()
+            o.reindex(lo)
+            return
+        }
+    }
+    o.index.insert(k.clone(), o.keys.len())
+    o.keys.push(k.clone())
+    o.vals.push(move v)
+}
+
+/// `delete o[k]`; whether `k` was present.
+pub fn JsMap.delete<V>(mut o: JsMap<V>, k: str) -> bool {
+    let .Some(i) = o.index.lookup(k) else {
+        return false
+    }
+    let _ = o.index.remove(k)
+    let _ = o.keys.remove(i) ?? ""
+    let _ = try o.vals.remove(i)
+    o.reindex(i)
+    true
+}
+
+/// Deletes every key in `ks` with one reindex.
+pub fn JsMap.delete_all<V: std.Storable>(mut o: JsMap<V>, ks: Vec<str>) -> u64 {
+    let gone: Set<str> = Set.new()
+    for k in ks {
+        if o.index.contains(k) {
+            let _ = gone.insert(k.clone())
+        }
+    }
+    if gone.len() == 0 {
+        return 0
+    }
+    let keys: Vec<str> = []
+    let vals: Vec<V> = []
+    std.mem.swap(mut keys, mut o.keys)
+    std.mem.swap(mut vals, mut o.vals)
+    o.index = Map.new()
+    vals.reverse()
+    keys.reverse()
+    while (try vals.pop()).ok() is .Some(v) {
+        let k = keys.pop() ?? ""
+        if gone.contains(k) {
+            continue
+        }
+        o.index.insert(k.clone(), o.keys.len())
+        o.keys.push(move k)
+        o.vals.push(move v)
+    }
+    gone.len()
+}
+
+/// Own keys in property order.
+pub fn JsMap.keys<V>(o: JsMap<V>) -> Vec<str> {
+    o.keys.clone()
+}
+
+// --- Typed reads ---
+
+pub fn Json.is_null(j: Json) -> bool {
+    j is .Null
+}
+
+pub fn Json.as_str(j: Json) -> Option<str> {
+    if j is .Str(s) {
+        return .Some(s.clone())
+    }
+    .None
+}
+
+pub fn Json.as_num(j: Json) -> Option<f64> {
+    if j is .Num(n) {
+        return .Some(n)
+    }
+    .None
+}
+
+pub fn Json.as_bool(j: Json) -> Option<bool> {
+    if j is .Bool(b) {
+        return .Some(b)
+    }
+    .None
+}
+
+/// A copy of a field of an object value; `.None` when `j` is not an object
+/// or lacks it.
+pub fn Json.field(j: Json, k: str) -> Option<Json> {
+    match j {
+        .Obj(o) => {
+            if o.get_view(k) is .Some(v) {
+                return .Some(v.to_owned())
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn Json.str_field(j: Json, k: str) -> Option<str> {
+    match j {
+        .Obj(o) => obj_str(o, k)
+        _ => .None
+    }
+}
+
+pub fn Json.num_field(j: Json, k: str) -> Option<f64> {
+    match j {
+        .Obj(o) => obj_num(o, k)
+        _ => .None
+    }
+}
+
+/// A string field of an object.
+pub fn obj_str(o: JsMap<Json>, k: str) -> Option<str> {
+    if o.get_view(k) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+/// A number field of an object.
+pub fn obj_num(o: JsMap<Json>, k: str) -> Option<f64> {
+    if o.get_view(k) is .Some(v) {
+        return v.as_num()
+    }
+    .None
+}
+
+/// `typeof` as JavaScript reports it for a parsed value.
+pub fn Json.type_of(j: Json) -> str {
+    match j {
+        .Null => "object"
+        .Bool(_) => "boolean"
+        .Num(_) => "number"
+        .Str(_) => "string"
+        .Arr(_) => "object"
+        .Obj(_) => "object"
+    }
+}
+
+/// JavaScript truthiness (`!!value`).
+pub fn Json.truthy(j: Json) -> bool {
+    match j {
+        .Null => false
+        .Bool(b) => b
+        .Num(n) => !(n == 0.0 || n.is_nan())
+        .Str(s) => !s.is_empty()
+        .Arr(_) => true
+        .Obj(_) => true
+    }
+}
+
+/// Whether `x` is an integer JavaScript's `Number.isSafeInteger` accepts.
+pub fn is_safe_integer(x: f64) -> bool {
+    if x.is_nan() || x > 9007199254740991.0 || x < -9007199254740991.0 {
+        return false
+    }
+    x.trunc() == x
+}
+
+/// Whether `x` is finite (`Number.isFinite`).
+pub fn is_finite(x: f64) -> bool {
+    !x.is_nan() && x != std.f64.INFINITY && x != std.f64.NEG_INFINITY
+}
+
+// --- Serialisation (JSON.stringify) ---
+
+/// `JSON.stringify(j)`.
+pub fn stringify(j: Json) -> str {
+    let out: str = ""
+    push_json(mut out, j)
+    out
+}
+
+pub fn push_json(mut out: str, j: Json) {
+    match j {
+        .Null => out.push("null")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Num(n) => push_js_number(mut out, n)
+        .Str(s) => push_js_string(mut out, s)
+        .Arr(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                push_json(mut out, items[i])
+            }
+            out.push("]")
+        }
+        .Obj(o) => push_object(mut out, o)
+    }
+}
+
+pub fn push_object(mut out: str, o: JsMap<Json>) {
+    out.push("{")
+    for i in 0..o.keys.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        push_js_string(mut out, o.keys[i])
+        out.push(":")
+        push_json(mut out, o.vals[i])
+    }
+    out.push("}")
+}
+
+/// `JSON.stringify(s)` for a string.
+pub fn push_js_string(mut out: str, s: str) {
+    out.push("\"")
+    let start: u64 = 0
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte(i)
+        if c >= 0x20 && c != '"' && c != '\\' {
+            continue
+        }
+        if i > start {
+            let run: view str = s[start..i]
+            out.push(run)
+        }
+        start = i + 1
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == 0x08 {
+            out.push("\\b")
+        } else if c == 0x0c {
+            out.push("\\f")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else {
+            out.push("\\u00")
+            let hi: u64 = (c >> 4).to_u64()
+            let lo: u64 = (c & 15).to_u64()
+            push_hex_digit(mut out, hi)
+            push_hex_digit(mut out, lo)
+        }
+    }
+    if n > start {
+        let run: view str = s[start..n]
+        out.push(run)
+    }
+    out.push("\"")
+}
+
+priv fn push_hex_digit(mut out: str, v: u64) {
+    out.push(match v {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        11 => "b"
+        12 => "c"
+        13 => "d"
+        14 => "e"
+        _ => "f"
+    })
+}
+
+/// `JSON.stringify(n)` for a number: `String(n)`, or `null` when not finite.
+pub fn push_js_number(mut out: str, x: f64) {
+    if !is_finite(x) {
+        out.push("null")
+        return
+    }
+    if x == 0.0 {
+        out.push("0")
+        return
+    }
+    if is_safe_integer(x) {
+        if x < 0.0 {
+            out.push("-")
+            std.text.push_u64(mut out, (0.0 - x).to_u64())
+        } else {
+            std.text.push_u64(mut out, x.to_u64())
+        }
+        return
+    }
+    let raw: str = ""
+    std.text.push_f64_shortest_compact(mut raw, x)
+    push_js_digits(mut out, raw)
+}
+
+/// `Number.prototype.toString` from any decimal rendering of the shortest
+/// round-trip digits (`1.25e-7`, `100`, `0.001`).
+priv fn push_js_digits(mut out: str, raw: str) {
+    let digits: str = ""
+    let point: i64 = 0
+    let seen_point = false
+    let exp: i64 = 0
+    let exp_neg = false
+    let in_exp = false
+    let neg = false
+    let started = false
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if in_exp {
+            if c == '-' {
+                exp_neg = true
+            } else if c >= '0' && c <= '9' {
+                exp = exp * 10 + (c - '0').to_i64()
+            }
+            continue
+        }
+        if c == '-' {
+            neg = true
+        } else if c == '.' {
+            seen_point = true
+        } else if c == 'e' || c == 'E' {
+            in_exp = true
+        } else if c >= '0' && c <= '9' {
+            if !started && c == '0' {
+                if seen_point {
+                    point -= 1
+                }
+                continue
+            }
+            started = true
+            let d: str = ""
+            std.text.push_u64(mut d, (c - '0').to_u64())
+            digits.push(d)
+            if !seen_point {
+                point += 1
+            }
+        }
+    }
+    if exp_neg {
+        exp = 0 - exp
+    }
+    // Trailing zeros are not significant digits.
+    let k = digits.len()
+    while k > 1 && digits.byte(k - 1) == '0' {
+        k -= 1
+    }
+    let sig: view str = digits[0..k]
+    let n: i64 = point + exp
+    let kk: i64 = k.to_i64()
+    if neg {
+        out.push("-")
+    }
+    if kk <= n && n <= 21 {
+        out.push(sig)
+        for _ in 0..(n - kk).to_u64() {
+            out.push("0")
+        }
+    } else if 0 < n && n <= 21 {
+        let head: view str = sig[0..n.to_u64()]
+        let tail: view str = sig[n.to_u64()..]
+        out.push(head)
+        out.push(".")
+        out.push(tail)
+    } else if -6 < n && n <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - n).to_u64() {
+            out.push("0")
+        }
+        out.push(sig)
+    } else {
+        let e = n - 1
+        let first: view str = sig[0..1]
+        out.push(first)
+        if k > 1 {
+            let rest: view str = sig[1..]
+            out.push(".")
+            out.push(rest)
+        }
+        out.push("e")
+        out.push(if e < 0 { "-" } else { "+" })
+        let mag: u64 = if e < 0 { (0 - e).to_u64() } else { e.to_u64() }
+        std.text.push_u64(mut out, mag)
+    }
+}
+
+// --- Parsing (JSON.parse) ---
+
+/// `JSON.parse(text)`.
+pub fn parse_json(text: str) -> Json fails { JsonBad } {
+    let at: u64 = 0
+    skip_ws(text, mut at)
+    let v = parse_value(text, mut at, 0)?
+    skip_ws(text, mut at)
+    if at != text.len() {
+        fail JsonBad { at, why: "unexpected trailing input" }
+    }
+    v
+}
+
+/// JavaScript's `readFileSync(path, "utf8")`: invalid UTF-8 becomes U+FFFD.
+pub fn decode_utf8_lossy(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv const MAX_DEPTH: u64 = 4096
+
+priv fn skip_ws(t: str, mut at: u64) {
+    while at < t.len() {
+        let c = t.byte(at)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            at += 1
+        } else {
+            return
+        }
+    }
+}
+
+priv fn expect_word(t: str, mut at: u64, w: str) fails { JsonBad } {
+    if at + w.len() > t.len() {
+        fail JsonBad { at, why: "unexpected end of input" }
+    }
+    let got: view str = t[at..at + w.len()]
+    if got != w {
+        fail JsonBad { at, why: "unexpected token" }
+    }
+    at += w.len()
+}
+
+priv fn parse_value(t: str, mut at: u64, depth: u64) -> Json fails { JsonBad } {
+    if at >= t.len() {
+        fail JsonBad { at, why: "unexpected end of input" }
+    }
+    if depth > MAX_DEPTH {
+        fail JsonBad { at, why: "nesting too deep" }
+    }
+    let c = t.byte(at)
+    if c == '{' {
+        at += 1
+        let o: JsMap<Json> = JsMap.new()
+        skip_ws(t, mut at)
+        if at < t.len() && t.byte(at) == '}' {
+            at += 1
+            return .Obj(o)
+        }
+        loop {
+            skip_ws(t, mut at)
+            if at >= t.len() || t.byte(at) != '"' {
+                fail JsonBad { at, why: "expected property name" }
+            }
+            let k = parse_string(t, mut at)?
+            skip_ws(t, mut at)
+            if at >= t.len() || t.byte(at) != ':' {
+                fail JsonBad { at, why: "expected ':'" }
+            }
+            at += 1
+            skip_ws(t, mut at)
+            let v = parse_value(t, mut at, depth + 1)?
+            o.set(k, move v)
+            skip_ws(t, mut at)
+            if at < t.len() && t.byte(at) == ',' {
+                at += 1
+                continue
+            }
+            if at < t.len() && t.byte(at) == '}' {
+                at += 1
+                break
+            }
+            fail JsonBad { at, why: "expected ',' or '}'" }
+        }
+        return .Obj(o)
+    }
+    if c == '[' {
+        at += 1
+        let items: Vec<Json> = []
+        skip_ws(t, mut at)
+        if at < t.len() && t.byte(at) == ']' {
+            at += 1
+            return .Arr(items)
+        }
+        loop {
+            skip_ws(t, mut at)
+            let v = parse_value(t, mut at, depth + 1)?
+            items.push(move v)
+            skip_ws(t, mut at)
+            if at < t.len() && t.byte(at) == ',' {
+                at += 1
+                continue
+            }
+            if at < t.len() && t.byte(at) == ']' {
+                at += 1
+                break
+            }
+            fail JsonBad { at, why: "expected ',' or ']'" }
+        }
+        return .Arr(items)
+    }
+    if c == '"' {
+        return .Str(parse_string(t, mut at)?)
+    }
+    if c == 't' {
+        expect_word(t, mut at, "true")?
+        return .Bool(true)
+    }
+    if c == 'f' {
+        expect_word(t, mut at, "false")?
+        return .Bool(false)
+    }
+    if c == 'n' {
+        expect_word(t, mut at, "null")?
+        return .Null
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        return .Num(parse_number(t, mut at)?)
+    }
+    fail JsonBad { at, why: "unexpected token" }
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn parse_number(t: str, mut at: u64) -> f64 fails { JsonBad } {
+    let start = at
+    let n = t.len()
+    if at < n && t.byte(at) == '-' {
+        at += 1
+    }
+    if at >= n || !is_digit(t.byte(at)) {
+        fail JsonBad { at, why: "bad number" }
+    }
+    if t.byte(at) == '0' {
+        at += 1
+    } else {
+        while at < n && is_digit(t.byte(at)) {
+            at += 1
+        }
+    }
+    if at < n && t.byte(at) == '.' {
+        at += 1
+        if at >= n || !is_digit(t.byte(at)) {
+            fail JsonBad { at, why: "bad number" }
+        }
+        while at < n && is_digit(t.byte(at)) {
+            at += 1
+        }
+    }
+    if at < n && (t.byte(at) == 'e' || t.byte(at) == 'E') {
+        at += 1
+        if at < n && (t.byte(at) == '+' || t.byte(at) == '-') {
+            at += 1
+        }
+        if at >= n || !is_digit(t.byte(at)) {
+            fail JsonBad { at, why: "bad number" }
+        }
+        while at < n && is_digit(t.byte(at)) {
+            at += 1
+        }
+    }
+    let lexeme: view str = t[start..at]
+    std.num.parse_f64(lexeme) catch {
+        std.Malformed { .. } => number_out_of_range(lexeme)
+    }
+}
+
+/// `parse_f64` refuses literals past the f64 range; JavaScript rounds them to
+/// an infinity or a signed zero.
+priv fn number_out_of_range(lexeme: str) -> f64 {
+    let neg = lexeme.starts_with("-")
+    let neg_exp = false
+    for i in 1..lexeme.len() {
+        let p = lexeme.byte(i - 1)
+        if lexeme.byte(i) == '-' && (p == 'e' || p == 'E') {
+            neg_exp = true
+        }
+    }
+    if neg_exp {
+        return if neg { -0.0 } else { 0.0 }
+    }
+    if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+}
+
+priv fn hex4(t: str, at: u64) -> u32 fails { JsonBad } {
+    if at + 4 > t.len() {
+        fail JsonBad { at, why: "bad unicode escape" }
+    }
+    let v: u32 = 0
+    for i in at..at + 4 {
+        let c = t.byte(i)
+        let d: u32 = if c >= '0' && c <= '9' {
+            (c - '0').to_u32()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u32() + 10
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u32() + 10
+        } else {
+            fail JsonBad { at: i, why: "bad unicode escape" }
+        }
+        v = v * 16 + d
+    }
+    v
+}
+
+priv fn parse_string(t: str, mut at: u64) -> str fails { JsonBad } {
+    // `at` is on the opening quote.
+    at += 1
+    let out: str = ""
+    let run: u64 = at
+    let n = t.len()
+    loop {
+        if at >= n {
+            fail JsonBad { at, why: "unterminated string" }
+        }
+        let c = t.byte(at)
+        if c == '"' {
+            let piece: view str = t[run..at]
+            out.push(piece)
+            at += 1
+            break
+        }
+        if c < 0x20 {
+            fail JsonBad { at, why: "control character in string" }
+        }
+        if c != '\\' {
+            at += 1
+            continue
+        }
+        let piece: view str = t[run..at]
+        out.push(piece)
+        at += 1
+        if at >= n {
+            fail JsonBad { at, why: "unterminated escape" }
+        }
+        let e = t.byte(at)
+        at += 1
+        if e == '"' {
+            out.push("\"")
+        } else if e == '\\' {
+            out.push("\\")
+        } else if e == '/' {
+            out.push("/")
+        } else if e == 'b' {
+            out.push("\u{8}")
+        } else if e == 'f' {
+            out.push("\u{c}")
+        } else if e == 'n' {
+            out.push("\n")
+        } else if e == 'r' {
+            out.push("\r")
+        } else if e == 't' {
+            out.push("\t")
+        } else if e == 'u' {
+            let u = hex4(t, at)?
+            at += 4
+            let cp: u32 = u
+            if u >= 0xD800 && u <= 0xDBFF {
+                if at + 6 <= n && t.byte(at) == '\\' && t.byte(at + 1) == 'u' {
+                    let lo = hex4(t, at + 2)?
+                    if lo >= 0xDC00 && lo <= 0xDFFF {
+                        cp = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                        at += 6
+                    } else {
+                        fail JsonBad { at, why: "lone surrogate" }
+                    }
+                } else {
+                    fail JsonBad { at, why: "lone surrogate" }
+                }
+            } else if u >= 0xDC00 && u <= 0xDFFF {
+                fail JsonBad { at, why: "lone surrogate" }
+            }
+            push_code_point(mut out, cp)
+        } else {
+            fail JsonBad { at, why: "bad escape" }
+        }
+        run = at
+    }
+    out
+}
+
+/// Appends the UTF-8 encoding of a scalar value.
+pub fn push_code_point(mut out: str, cp: u32) {
+    if std.text.Char.check(cp) is .Some(ch) {
+        std.text.push_char(mut out, ch)
+    }
+}
+
+// --- Key order used by `Object.keys(x).sort()` ---
+
+/// `a < b` under JavaScript's default sort, which compares UTF-16 code units.
+pub fn utf16_less(a: str, b: str) -> bool {
+    utf16_cmp(a, b) is .Less
+}
+
+/// Compares two strings by UTF-16 code units. UTF-8 byte order agrees except
+/// that supplementary characters (4-byte UTF-8) sort below U+E000 to U+FFFF.
+pub fn utf16_cmp(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let n = std.num.min(a.len(), b.len())
+    while i < n && a.byte(i) == b.byte(i) {
+        i += 1
+    }
+    if i == a.len() && i == b.len() {
+        return .Equal
+    }
+    if i == a.len() {
+        return .Less
+    }
+    if i == b.len() {
+        return .Greater
+    }
+    // Back up to the start of the differing character in both strings.
+    let s = i
+    while s > 0 && (a.byte(s) & 0xC0) == 0x80 {
+        s -= 1
+    }
+    let ka = utf16_class(a.byte(s))
+    let kb = utf16_class(b.byte(s))
+    if ka != kb {
+        return ka.cmp(kb)
+    }
+    a.byte(i).cmp(b.byte(i))
+}
+
+/// Ranks a UTF-8 lead byte by the UTF-16 order of the characters it starts:
+/// U+0000..U+D7FF, then supplementary (surrogate units D800..DFFF), then
+/// U+E000..U+FFFF.
+priv fn utf16_class(lead: u8) -> u8 {
+    if lead >= 0xF0 {
+        return 1
+    }
+    if lead >= 0xEE {
+        return 2
+    }
+    0
+}

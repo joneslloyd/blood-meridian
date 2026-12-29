@@ -1,0 +1,236 @@
+namespace blood_meridian.session
+
+// Lineage hash encoding: the hashing and overlap half of
+// `src/proxy/session/lineage.ts` (ARCHITECTURE.md, "Lineage hash
+// encoding"). Each record is `["meridian-lineage-v2", domain, value]`,
+// serialised by `JSON.stringify`, SHA-256 hashed, and cut to 32 hex digits.
+// The verification state machine (`verifyLineage`) is not ported here.
+
+/// One client message as lineage sees it. `content` is `.None` when the
+/// message has no `content` (JavaScript `undefined`).
+pub struct LineageMessage {
+    pub role: str
+    pub content: Option<Json>
+}
+
+/// `HASH_IGNORED_BLOCK_TYPES` (messages.ts).
+pub fn is_hash_ignored_block(b: Json) -> bool {
+    let t = b.str_field("type") ?? ""
+    t == "thinking" || t == "redacted_thinking"
+}
+
+/// `stripSystemReminders`: removes every
+/// `<system-reminder>...</system-reminder>` span, shortest match first.
+pub fn strip_system_reminders(text: str) -> str {
+    let open = "<system-reminder>"
+    let close = "</system-reminder>"
+    let out: str = ""
+    let at: u64 = 0
+    loop {
+        let .Some(start) = (try text.find_from(open, at)).ok() else {
+            break
+        }
+        let .Some(end) = (try text.find_from(close, start + open.len())).ok() else {
+            break
+        }
+        let kept: view str = text[at..start]
+        out.push(kept)
+        at = end + close.len()
+    }
+    let rest: view str = text[at..]
+    out.push(rest)
+    out
+}
+
+/// `canonicalJson`: object keys sorted by UTF-16 code units, then rebuilt
+/// with JavaScript's property order (array-index keys first).
+pub fn canonical_json(v: Json) -> Json {
+    match v {
+        .Arr(items) => {
+            let out: Vec<Json> = []
+            for x in items {
+                out.push(canonical_json(x))
+            }
+            .Arr(out)
+        }
+        .Obj(o) => {
+            let keys = o.keys()
+            keys.sort_by { a, b => utf16_cmp(a, b) }
+            let out: JsMap<Json> = JsMap.new()
+            for k in keys {
+                if o.get_view(k) is .Some(x) {
+                    out.set(k, canonical_json(x))
+                }
+            }
+            .Obj(out)
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn s(text: str) -> Json {
+    .Str(text.clone())
+}
+
+priv fn strip_value(v: Option<Json>) -> Json {
+    match v {
+        .Some(Json.Str(t)) => .Str(strip_system_reminders(t))
+        .Some(x) => x.clone()
+        .None => .Null
+    }
+}
+
+priv fn value_triple(type_name: str, v: Json) -> Json {
+    .Arr([s("value"), s(type_name), v.clone()])
+}
+
+/// `semanticBlock(value)`.
+pub fn semantic_block(v: Json) -> Json {
+    let .Obj(o) = v else {
+        return value_triple(v.type_of(), v)
+    }
+    let t: str = v.str_field("type") ?? ""
+    let is_str_type = o.get_view("type") is .Some(tj) && tj is .Str(_)
+    if is_str_type && t == "text" {
+        return .Arr([s("text"), strip_value(v.field("text"))])
+    }
+    if is_str_type && t == "tool_use" {
+        let input: Json = if v.field("input") is .Some(x) { canonical_json(x) } else { .Null }
+        return .Arr([s("tool_use"), v.field("id") ?? Json.Null, v.field("name") ?? Json.Null, input])
+    }
+    if is_str_type && t == "tool_result" {
+        let err: Json = match v.field("is_error") {
+            .Some(Json.Null) => .Bool(false)
+            .Some(x) => x.clone()
+            .None => .Bool(false)
+        }
+        let inner = semantic_content(v.field("content"))
+        return .Arr([s("tool_result"), v.field("tool_use_id") ?? Json.Null, err, .Arr(inner)])
+    }
+    let rest = o.clone()
+    let _ = rest.delete("cache_control")
+    .Arr([s("block"), canonical_json(.Obj(rest))])
+}
+
+/// `semanticContent(content)`.
+pub fn semantic_content(content: Option<Json>) -> Vec<Json> {
+    match content {
+        .Some(Json.Str(t)) => [.Arr([s("text"), .Str(strip_system_reminders(t))])]
+        .Some(Json.Arr(items)) => {
+            let out: Vec<Json> = []
+            for b in items {
+                if !is_hash_ignored_block(b) {
+                    out.push(semantic_block(b))
+                }
+            }
+            out
+        }
+        .Some(x) => [value_triple(x.type_of(), x)]
+        .None => [value_triple("undefined", .Null)]
+    }
+}
+
+/// `lineageDigest(domain, value)`.
+pub fn lineage_digest(domain: str, move value: Json) -> str {
+    let record = Json.Arr([s("meridian-lineage-v2"), s(domain), value])
+    let hex = sha256_hex(stringify(record))
+    let head: view str = hex[0..32]
+    head.to_owned()
+}
+
+priv fn message_record(m: LineageMessage) -> Json {
+    .Arr([s(m.role), .Arr(semantic_content(m.content))])
+}
+
+/// `computeLineageHash(messages)`; `""` for no messages.
+pub fn compute_lineage_hash(messages: Vec<LineageMessage>) -> str {
+    if messages.is_empty() {
+        return ""
+    }
+    let records: Vec<Json> = []
+    for m in messages {
+        records.push(message_record(m))
+    }
+    lineage_digest("history", .Arr(records))
+}
+
+/// `hashMessage(message)`.
+pub fn hash_message(m: LineageMessage) -> str {
+    lineage_digest("message", message_record(m))
+}
+
+/// `computeMessageHashes(messages)`.
+pub fn compute_message_hashes(messages: Vec<LineageMessage>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in messages {
+        out.push(hash_message(m))
+    }
+    out
+}
+
+/// `computeMessageBlockHashes(messages)`.
+pub fn compute_message_block_hashes(messages: Vec<LineageMessage>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for m in messages {
+        let row: Vec<str> = []
+        for b in move semantic_content(m.content) {
+            row.push(lineage_digest("block", .Arr([s(m.role), b])))
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// `matchesStoredLineagePrefix(stored, messages)`.
+pub fn matches_stored_lineage_prefix(message_count: Option<f64>, lineage_hash: Option<str>, messages: Vec<LineageMessage>) -> bool {
+    let .Some(count) = message_count else {
+        return false
+    }
+    let .Some(hash) = lineage_hash else {
+        return false
+    }
+    if count.trunc() != count || count <= 0.0 || messages.len().to_f64() < count {
+        return false
+    }
+    compute_lineage_hash(messages.slice(0, count.to_u64())) == hash
+}
+
+/// `measurePrefixOverlap(stored, incoming)`.
+pub fn measure_prefix_overlap(stored: Vec<str>, incoming: Vec<str>) -> u64 {
+    let n = std.num.min(stored.len(), incoming.len())
+    for i in 0..n {
+        if stored[i] != incoming[i] {
+            return i
+        }
+    }
+    n
+}
+
+/// `measureSuffixOverlap(stored, incoming)`.
+pub fn measure_suffix_overlap(stored: Vec<str>, incoming: Vec<str>) -> u64 {
+    if stored.is_empty() || incoming.is_empty() {
+        return 0
+    }
+    let last = stored[stored.len() - 1]
+    let anchor: Option<u64> = .None
+    let i = incoming.len()
+    while i > 0 {
+        i -= 1
+        if incoming[i] == last {
+            anchor = .Some(i)
+            break
+        }
+    }
+    let .Some(a) = anchor else {
+        return 0
+    }
+    let overlap: u64 = 0
+    let si = stored.len()
+    let ii = a + 1
+    while si > 0 && ii > 0 && stored[si - 1] == incoming[ii - 1] {
+        overlap += 1
+        si -= 1
+        ii -= 1
+    }
+    overlap
+}

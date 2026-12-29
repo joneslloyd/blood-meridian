@@ -1,0 +1,108 @@
+namespace blood_meridian.adapters
+
+// Ported from upstream src/__tests__/sdk-features-unit.test.ts and
+// polytoken-feature-defaults.test.ts, plus the server.ts resolutions.
+
+priv fn valid(text: str) -> Result<std.json.Value, str> {
+    validate_feature_update(j(text))
+}
+
+priv fn ok_json(r: Result<std.json.Value, str>) -> str {
+    match r {
+        .Ok(v) => js(v),
+        .Err(e) => "ERR $e",
+    }
+}
+
+test "validateFeatureUpdate accepts valid fields and strips unknown keys" {
+    assert ok_json(valid(r#"{"memory":true,"dreaming":false,"sharedMemory":true}"#)) == r#"{"memory":true,"dreaming":false,"sharedMemory":true}"#
+    assert ok_json(valid(r#"{"webFetchPreflight":false,"claudeAiConnectors":true}"#)) == r#"{"webFetchPreflight":false,"claudeAiConnectors":true}"#
+    assert ok_json(valid(r#"{"thinking":"adaptive"}"#)) == r#"{"thinking":"adaptive"}"#
+    assert ok_json(valid(r#"{"defaultEffort":"xhigh"}"#)) == r#"{"defaultEffort":"xhigh"}"#
+    assert ok_json(valid(r#"{"defaultEffort":""}"#)) == r#"{"defaultEffort":""}"#
+    assert ok_json(valid(r#"{"maxBudgetUsd":2.5}"#)) == r#"{"maxBudgetUsd":2.5}"#
+    assert ok_json(valid(r#"{"fallbackModel":"sonnet","additionalDirectories":"/a,/b"}"#)) == r#"{"fallbackModel":"sonnet","additionalDirectories":"/a,/b"}"#
+    assert ok_json(valid(r#"{"claudeMd":"project"}"#)) == r#"{"claudeMd":"project"}"#
+    assert ok_json(valid(r#"{"memory":true,"bogus":1}"#)) == r#"{"memory":true}"#
+    assert ok_json(valid("{}")) == "{}"
+}
+
+test "validateFeatureUpdate rejects invalid input with upstream's messages" {
+    assert ok_json(valid("[]")) == "ERR body must be a JSON object"
+    assert ok_json(valid("null")) == "ERR body must be a JSON object"
+    assert ok_json(valid(r#"{"thinking":"on"}"#)) == "ERR thinking must be one of: adaptive, enabled, disabled"
+    assert ok_json(valid(r#"{"memory":"yes"}"#)) == "ERR memory must be a boolean"
+    assert ok_json(valid(r#"{"claudeMd":"all"}"#)) == "ERR claudeMd must be one of: off, project, full"
+    assert ok_json(valid(r#"{"maxBudgetUsd":"5"}"#)) == "ERR maxBudgetUsd must be a finite number"
+    assert ok_json(valid(r#"{"fallbackModel":5}"#)) == "ERR fallbackModel must be a string"
+    assert ok_json(valid(r#"{"defaultEffort":"extreme"}"#)) == "ERR defaultEffort must be one of: \"\", low, medium, high, xhigh, max"
+}
+
+test "getFeaturesForAdapter layers user config over adapter defaults" {
+    let f = features_for_adapter("opencode", obj([]))
+    assert js(f) == js(default_features())
+    assert prop(features_for_adapter("openai", obj([])), "codeSystemPrompt") == .Some(.Bool(false))
+    let z = features_for_adapter("zed", obj([]))
+    assert prop(z, "defaultEffort") == .Some(jstr("high")) && prop(z, "thinking") == .Some(jstr("adaptive"))
+    assert prop(z, "thinkingPassthrough") == .Some(.Bool(true))
+    assert prop(features_for_adapter("openai", obj([])), "defaultEffort") == .Some(jstr(""))
+    let user = features_for_adapter("opencode", j(r#"{"opencode":{"memory":true,"extra":1}}"#))
+    assert prop(user, "memory") == .Some(.Bool(true)) && prop(user, "extra") == .Some(j("1"))
+}
+
+test "Polytoken native feature defaults and explicit overrides" {
+    let p = features_for_adapter("polytoken", obj([]))
+    assert prop(p, "codeSystemPrompt") == .Some(.Bool(false)) && prop(p, "clientSystemPrompt") == .Some(.Bool(true))
+    assert prop(p, "claudeMd") == .Some(jstr("off")) && prop(p, "memory") == .Some(.Bool(false))
+    assert prop(p, "thinking") == .Some(jstr("disabled"))
+    assert explicit_thinking("polytoken", obj([])).is_none()
+    let cfg = j(r#"{"polytoken":{"codeSystemPrompt":true,"thinking":"enabled"}}"#)
+    assert prop(features_for_adapter("polytoken", cfg), "codeSystemPrompt") == .Some(.Bool(true))
+    assert explicit_thinking("polytoken", cfg) == .Some("enabled")
+    assert explicit_thinking("polytoken", j(r#"{"polytoken":{"thinking":"loud"}}"#)).is_none()
+}
+
+test "sdk-features file semantics: merge, reset and corrupt files" {
+    let c = update_adapter_features(j(r#"{"pi":{"memory":true}}"#), "pi", j(r#"{"dreaming":true}"#))
+    assert js(c) == r#"{"pi":{"memory":true,"dreaming":true}}"#
+    assert js(reset_adapter_features(c, "pi")) == "{}"
+    assert parse_feature_config(.Some("{not json")) == .Some(obj([]))
+    assert parse_feature_config(.None) == .Some(obj([]))
+    assert parse_feature_config(.Some("null")).is_none()
+}
+
+test "getAllFeatureConfigs exposes every adapter in the registry, with no aliases" {
+    let all = all_feature_configs(obj([]))
+    assert std.text.join(js_object_keys(all), ",") == std.text.join(list_adapter_names(), ",")
+    assert prop(all, "claudecode").is_none()
+}
+
+test "request features: instance overrides and OpenCode hidden agents" {
+    let inst = Adapter { kind: .OpenCode, name: "oc-thinky", base_name: .Some("opencode"), instance_features: .Some(j(r#"{"thinking":"enabled"}"#)) }
+    let f = resolve_request_features(inst, obj([]), .Some("subagent-title"))
+    assert prop(f, "thinking") == .Some(jstr("enabled"))
+    assert prop(f, "codeSystemPrompt") == .Some(.Bool(false))
+    let plain = resolve_request_features(Adapter.builtin(.OpenCode), j(r#"{"opencode":{"clientSystemPrompt":false}}"#), .Some("subagent-title"))
+    assert prop(plain, "codeSystemPrompt") == .Some(.Bool(true))
+    assert prop(resolve_request_features(Adapter.builtin(.Pi), obj([]), .Some("subagent-title")), "codeSystemPrompt") == .Some(.Bool(true))
+    let off = Adapter { kind: .OpenCode, name: "x", base_name: .Some("opencode"), instance_features: .Some(j(r#"{"thinking":"disabled"}"#)) }
+    assert thinking_explicitly_disabled(off, obj([]))
+    assert !thinking_explicitly_disabled(Adapter.builtin(.OpenCode), obj([]))
+    assert thinking_explicitly_disabled(Adapter.builtin(.OpenCode), j(r#"{"opencode":{"thinking":"disabled"}}"#))
+}
+
+test "request passthrough precedence: polytoken, instance, pipeline, env" {
+    let inst = Adapter { kind: .Polytoken, name: "p", base_name: .Some("polytoken"), instance_passthrough: .Some(false) }
+    assert resolve_passthrough_mode(inst, .Some(false), AdapterEnv {})
+    let oc_inst = Adapter { kind: .OpenCode, name: "o", base_name: .Some("opencode"), instance_passthrough: .Some(false) }
+    assert !resolve_passthrough_mode(oc_inst, .Some(true), AdapterEnv {})
+    assert resolve_passthrough_mode(Adapter.builtin(.Crush), .None, AdapterEnv { passthrough: .Some("yes") })
+    assert !resolve_passthrough_mode(Adapter.builtin(.Crush), .None, AdapterEnv {})
+    assert resolve_passthrough_mode(Adapter.builtin(.OpenCode), .Some(true), AdapterEnv { passthrough: .Some("0") })
+}
+
+test "js_spread spreads strings and arrays by index" {
+    assert js(js_spread(j(r#"{"a":1}"#), jstr("hi"))) == r#"{"0":"h","1":"i","a":1}"#
+    assert js(js_spread(j(r#"{"a":1}"#), j("5"))) == r#"{"a":1}"#
+    assert js(js_spread(j(r#"{"a":1,"b":2}"#), j(r#"{"a":3}"#))) == r#"{"a":3,"b":2}"#
+}

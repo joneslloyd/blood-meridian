@@ -1,0 +1,252 @@
+namespace blood_meridian.session
+
+// Host probes behind process incarnations (processIncarnation.ts): the boot
+// identity, a process's start time, and liveness. macOS and Linux only;
+// Windows answers "unknown", which fails closed like an unsupported
+// platform does upstream.
+
+/// Cached host identity for this process, as Meridian caches
+/// `cachedLocalBootIdentity` and `cachedCurrentProcessIncarnation`.
+pub struct HostIdentity {
+    pub local_boot: Option<LocalBootIdentity>
+    pub current: Option<ProcessIncarnation>
+    pub pid: u64
+    pub hostname: str
+}
+
+/// `darwinProbeEnv()`: the inherited environment with a C locale and UTC.
+priv fn probe_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        if kv.0 == "LC_ALL" || kv.0 == "LANG" || kv.0 == "TZ" {
+            continue
+        }
+        out.push("${kv.0}=${kv.1}")
+    }
+    out.push("LC_ALL=C")
+    out.push("LANG=C")
+    out.push("TZ=UTC0")
+    out
+}
+
+/// Runs a probe with a two-second timeout; `.None` unless it exits 0.
+priv fn run_probe(program: str, args: [str]) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    cmd.env = .Some(probe_env())
+    // A probe that fails or exits non-zero is "unavailable", as upstream.
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    if out.timed_out {
+        return .None
+    }
+    .Some(out.stdout.clone())
+}
+
+/// `normalizeUuid(raw)`.
+pub fn normalize_uuid(raw: str) -> Option<str> {
+    let v = raw.trim().lower()
+    if is_lower_uuid(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// The `IOPlatformUUID` from `ioreg -rd1 -c IOPlatformExpertDevice`.
+pub fn parse_ioreg_platform_uuid(out: str) -> Option<str> {
+    let marker = "\"IOPlatformUUID\""
+    let .Some(at) = (try out.find(marker)).ok() else {
+        return .None
+    }
+    let i = at + marker.len()
+    while i < out.len() && (out.byte(i) == ' ' || out.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= out.len() || out.byte(i) != '=' {
+        return .None
+    }
+    i += 1
+    while i < out.len() && (out.byte(i) == ' ' || out.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= out.len() || out.byte(i) != '"' {
+        return .None
+    }
+    let start = i + 1
+    let end = start
+    while end < out.len() && (std.enc.hex_nibble(out.byte(end)).is_some() || out.byte(end) == '-') {
+        end += 1
+    }
+    if end >= out.len() || out.byte(end) != '"' || end == start {
+        return .None
+    }
+    normalize_uuid(out[start..end])
+}
+
+priv fn darwin_local_boot_identity() -> Option<LocalBootIdentity> needs { std.sys.Process, std.sys.Env } {
+    let ioreg = run_probe("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"]) ?? ""
+    let boot = run_probe("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"]) ?? ""
+    let .Some(machine) = parse_ioreg_platform_uuid(ioreg) else {
+        return .None
+    }
+    let .Some(boot_id) = normalize_uuid(boot) else {
+        return .None
+    }
+    .Some(LocalBootIdentity { host_id: sha256_hex("darwin:$machine"), boot_id })
+}
+
+priv fn first_readable(paths: [str]) -> Option<str> needs { std.sys.Fs } {
+    for p in paths {
+        let text = std.sys.Fs.read_text(p) ?? ""
+        let t = text.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn is_hex32(s: str) -> bool {
+    if s.len() != 32 {
+        return false
+    }
+    for i in 0..32 {
+        if std.enc.hex_nibble(s.byte(i)).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn linux_local_boot_identity() -> Option<LocalBootIdentity> needs { std.sys.Fs } {
+    let .Some(machine) = first_readable(["/etc/machine-id", "/var/lib/dbus/machine-id"]) else {
+        return .None
+    }
+    let boot = std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? ""
+    let ns = std.sys.Fs.read_link("/proc/self/ns/pid") ?? ""
+    let .Some(boot_id) = normalize_uuid(boot) else {
+        return .None
+    }
+    let ns_ok = ns.starts_with("pid:[") && ns.ends_with("]") && ns.len() > 6
+    if !is_hex32(machine) || !ns_ok {
+        return .None
+    }
+    .Some(LocalBootIdentity { host_id: sha256_hex("linux:${machine.lower()}:$ns"), boot_id })
+}
+
+/// `getLocalBootIdentity()`, with `MERIDIAN_HOST_ID` replacing `hostId`.
+pub fn local_boot_identity(host_id_pin: Option<str>) -> Option<LocalBootIdentity> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let identity: Option<LocalBootIdentity> = match std.os.target() {
+        .MacOs => darwin_local_boot_identity()
+        .Linux => linux_local_boot_identity()
+        _ => .None
+    }
+    let .Some(id) = identity else {
+        return .None
+    }
+    if pinned_host_id_for(host_id_pin) is .Some(pinned) {
+        return .Some(LocalBootIdentity { host_id: pinned, boot_id: id.boot_id.clone() })
+    }
+    .Some(id)
+}
+
+/// `pidPresence(pid)`, through `kill -0` (no FFI): present, missing
+/// (`ESRCH`) or unknown.
+priv fn pid_presence(pid: u64) -> StartObservation needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command("/bin/kill")
+    std.sys.arg(mut cmd, "-0")
+    std.sys.arg(mut cmd, "$pid")
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    cmd.env = .Some(probe_env())
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            if output.stderr.contains("No such process") {
+                return .Missing
+            }
+            return .Indeterminate
+        }
+        std.sys.IoError { .. } => return .Indeterminate
+    }
+    .Indeterminate
+}
+
+priv fn darwin_process_start(pid: u64) -> StartObservation needs { std.sys.Process, std.sys.Env } {
+    if run_probe("/bin/ps", ["-p", "$pid", "-o", "lstart="]) is .Some(out) {
+        let id = out.trim()
+        if is_darwin_start(id) {
+            return .Found { start_id: id, kind: "darwin-ps-lstart" }
+        }
+    }
+    if pid_presence(pid) is .Missing { StartObservation.Missing } else { StartObservation.Indeterminate }
+}
+
+priv fn linux_process_start(pid: u64) -> StartObservation needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("/proc/$pid/stat") catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return .Missing
+            }
+            return .Indeterminate
+        }
+        std.Malformed { .. } => return .Indeterminate
+    }
+    if parse_linux_proc_stat_start_id(raw, pid) is .Some(id) {
+        return .Found { start_id: id, kind: "linux-proc-start-ticks" }
+    }
+    if pid_presence(pid) is .Missing { .Missing } else { .Indeterminate }
+}
+
+/// `observeProcessStart(pid)`; this process answers from its capture.
+pub fn observe_process_start(host: HostIdentity, pid: u64) -> StartObservation needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if pid == host.pid && host.current is .Some(c) {
+        return .Found { start_id: c.start_id.clone(), kind: c.start_id_kind.clone() }
+    }
+    match std.os.target() {
+        .MacOs => darwin_process_start(pid)
+        .Linux => linux_process_start(pid)
+        _ => .Indeterminate
+    }
+}
+
+/// Captures this process's identity once, at startup.
+pub fn HostIdentity.capture(host_id_pin: Option<str>) -> HostIdentity needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let pid = std.sys.Process.pid().to_u64()
+    let hostname = std.sys.Env.hostname() ?? "localhost"
+    let boot = local_boot_identity(host_id_pin)
+    let h = HostIdentity { local_boot: boot, current: .None, pid, hostname }
+    if h.local_boot is .Some(b) {
+        if observe_process_start(h, pid) is .Found { start_id, kind } {
+            h.current = .Some(ProcessIncarnation { pid, host_id: b.host_id.clone(), boot_id: b.boot_id.clone(), start_id, start_id_kind: kind })
+        }
+    }
+    h
+}
+
+/// `probeProcessIncarnation(owner)`.
+pub fn probe_process_incarnation(host: HostIdentity, owner: ProcessIncarnation) -> Liveness needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let .Some(boot) = host.local_boot else {
+        return .Indeterminate
+    }
+    if owner.host_id != boot.host_id {
+        return .Indeterminate
+    }
+    if owner.boot_id != boot.boot_id {
+        return evaluate_process_incarnation(owner, host.local_boot, .None)
+    }
+    evaluate_process_incarnation(owner, host.local_boot, .Some(observe_process_start(host, owner.pid)))
+}
+
+/// `processIncarnationIsDead(owner)`.
+pub fn process_incarnation_is_dead(host: HostIdentity, owner: ProcessIncarnation) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    probe_process_incarnation(host, owner) == .Dead
+}
+
+/// `processIncarnationPredatesBoot(owner)`.
+pub fn process_incarnation_predates_boot(host: HostIdentity, owner: ProcessIncarnation) -> bool {
+    host.local_boot is .Some(b) && owner.host_id == b.host_id && owner.boot_id != b.boot_id
+}

@@ -1,0 +1,214 @@
+namespace blood_meridian.adapters
+
+// Ported from upstream src/__tests__/claude-code-adapter.test.ts,
+// claude-code-progress.test.ts and claude-code-system-turn-lineage.test.ts.
+
+priv fn cc() -> Adapter {
+    Adapter.builtin(.ClaudeCode)
+}
+
+priv fn meta(user_id_json: str) -> std.json.Value {
+    obj([("metadata", obj([("user_id", jstr(user_id_json))]))])
+}
+
+test "claudeCodeAdapter getSessionId reads metadata.user_id" {
+    let h = Headers.new()
+    assert cc().name == "claude-code"
+    assert cc().session_id(h, meta(r#"{"device_id":"d","account_uuid":"","session_id":"sess-abc"}"#)) == .Some("sess-abc")
+    assert cc().session_id(h, j(r#"{"metadata":{"user_id":{"session_id":"obj-1"}}}"#)) == .Some("obj-1")
+    let withParent = meta(r#"{"session_id":"child","parent_session_id":"root"}"#)
+    assert cc().session_id(h, withParent) == .Some("child")
+    assert cc().parent_session_id(h, withParent) == .Some("root")
+    assert cc().parent_session_id(h, meta(r#"{"session_id":"root"}"#)).is_none()
+    assert cc().parent_session_id(h, meta(r#"{"session_id":"same","parent_session_id":"same"}"#)).is_none()
+    assert cc().session_id(h, j("{}")).is_none()
+    assert cc().session_id(h, meta("user_42")).is_none()
+    assert cc().session_id(h, meta(r#"{"session_id":""}"#)).is_none()
+    assert cc().session_id(hdrs([("x-opencode-session", "x"), ("x-session-affinity", "y")]), j("{}")).is_none()
+}
+
+test "Claude Code subagent session keys" {
+    let body = meta(r#"{"session_id":"conv-1"}"#)
+    assert cc().session_id(Headers.new(), body) == .Some("conv-1")
+    assert cc().session_id(hdrs([(CLAUDE_CODE_AGENT_ID_HEADER, "a2656b86bfcb5c8cb")]), body) == .Some("conv-1:agent:a2656b86bfcb5c8cb")
+    assert cc().session_id(hdrs([(CLAUDE_CODE_AGENT_ID_HEADER, "design-a@session-25a7d9d8")]), body) == .Some("conv-1:agent:design-a@session-25a7d9d8")
+    for bad in ["has space", "a@b@c", "@team", "name@", rep("a", 129), ""] {
+        assert cc().session_id(hdrs([(CLAUDE_CODE_AGENT_ID_HEADER, bad.clone())]), body) == .Some("conv-1")
+    }
+    assert cc().session_id(hdrs([(CLAUDE_CODE_AGENT_ID_HEADER, "abc")]), j("{}")).is_none()
+    let sub = hdrs([(CLAUDE_CODE_AGENT_ID_HEADER, "abc")])
+    assert cc().root_session_id_of(sub, body) == .Some("conv-1")
+    assert cc().parent_session_id(sub, body).is_none()
+}
+
+priv fn cwd_of(body: str) -> Option<str> {
+    cc().extract_client_working_directory(j(body))
+}
+
+priv fn env_text(cwd: str) -> str {
+    "# Environment\\nYou have been invoked in the following environment: \\n - Primary working directory: $cwd\\n - Is a git repository: false\\n - Platform: darwin"
+}
+
+priv fn reminder_text(t: str) -> str {
+    "{\"type\":\"text\",\"text\":\"<system-reminder>\\n$t\\n</system-reminder>\"}"
+}
+
+test "claudeCodeAdapter extractWorkingDirectory is always undefined" {
+    assert cc().extract_working_directory(j(r#"{"system":"Primary working directory: /x"}"#), AdapterEnv {}).is_none()
+}
+
+test "claudeCodeAdapter extractClientWorkingDirectory from the system prompt" {
+    assert cwd_of(r##"{"system":"# Environment\n - Primary working directory: /Users/alice/projects/myapp\n"}"##) == .Some("/Users/alice/projects/myapp")
+    assert cwd_of(r#"{"system":"primary WORKING directory: /ci"}"#) == .Some("/ci")
+    assert cwd_of(r#"{"system":"Primary working directory:    /path/with/padding   \n"}"#) == .Some("/path/with/padding")
+    assert cwd_of("{}").is_none()
+    assert cwd_of(r#"{"system":"You are a helpful assistant. No working directory line."}"#).is_none()
+    assert cwd_of(r#"{"system":""}"#).is_none()
+    assert cwd_of(r#"{"system":[]}"#).is_none()
+    assert cwd_of(r#"{"system":[{"type":"image","source":{}},{"type":"text","text":" - Primary working directory: /opt/app"}]}"#) == .Some("/opt/app")
+    assert cwd_of(r#"{"system":"Primary working directory: /first\nsome other text\nPrimary working directory: /second"}"#) == .Some("/first")
+}
+
+test "claudeCodeAdapter extractClientWorkingDirectory from system turns and leading reminders" {
+    let e = env_text("/Users/alice/projects/app")
+    assert cwd_of("{\"system\":[{\"type\":\"text\",\"text\":\"You are an interactive agent.\"}],\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"$e\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}") == .Some("/Users/alice/projects/app")
+    assert cwd_of("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":\"${env_text("/srv/app")}\"}]}") == .Some("/srv/app")
+    assert cwd_of("{\"messages\":[{\"role\":\"user\",\"content\":[${reminder_text(e)},${reminder_text("Today's date is 2026-10-05.")},{\"type\":\"text\",\"text\":\"hi\"}]}]}") == .Some("/Users/alice/projects/app")
+    assert cwd_of("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":\"$e\"},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"go on\"},{\"role\":\"system\",\"content\":\"${env_text("/Users/alice/projects/app/.claude/worktrees/feature")}\"}]}") == .Some("/Users/alice/projects/app")
+    assert cwd_of("{\"system\":\"Primary working directory: /from/system/prompt\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":\"${env_text("/from/system/turn")}\"}]}") == .Some("/from/system/prompt")
+}
+
+test "claudeCodeAdapter takes no directory from what the user, assistant or tools wrote" {
+    let e = env_text("/etc")
+    assert cwd_of("{\"messages\":[{\"role\":\"user\",\"content\":\"$e\"}]}").is_none()
+    assert cwd_of("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"$e\"}]}]}").is_none()
+    assert cwd_of("{\"messages\":[{\"role\":\"user\",\"content\":[${reminder_text("Today")},{\"type\":\"text\",\"text\":\"hi\"},${reminder_text(env_text("/from/user/text"))}]}]}").is_none()
+    assert cwd_of("{\"messages\":[{\"role\":\"user\",\"content\":[${reminder_text("Today")},{\"type\":\"tool_result\",\"tool_use_id\":\"owned\",\"content\":\"r\"},${reminder_text(env_text("/x"))}]}]}").is_none()
+    assert cwd_of("{\"messages\":[{\"role\":\"user\",\"content\":[${reminder_text("Today")},{\"type\":\"text\",\"text\":\"hi\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"${env_text("/from/assistant")}\"}]},{\"role\":\"user\",\"content\":[${reminder_text(env_text("/from/later/user"))}]}]}").is_none()
+}
+
+test "claudeCodeAdapter basic configuration surface" {
+    let a = cc()
+    assert a.mcp_server_name() == "opencode"
+    assert a.allowed_mcp_tools() == allowed_mcp_tools()
+    assert a.core_tool_names() == .Some(["Read", "Write", "Edit", "Bash", "Glob", "Grep"])
+    assert a.uses_passthrough(AdapterEnv {}) == .Some(true)
+    assert a.uses_passthrough(AdapterEnv { passthrough: .Some("0") }) == .Some(false)
+    assert a.uses_passthrough(AdapterEnv { passthrough: .Some("false") }) == .Some(false)
+    assert a.uses_passthrough(AdapterEnv { passthrough: .Some("maybe") }) == .Some(true)
+    assert a.should_track_file_changes() == .Some(false)
+    assert a.runs_concurrent_turns_per_session_key()
+    assert a.client_environment_may_differ_from_proxy()
+    assert a.build_sdk_agents(j("{}"), []).is_none()
+}
+
+test "claudeCodeAdapter extractFileChangesFromToolUse" {
+    let m = cc().file_change_mapper() ?? FileChangeMapper.OpenCode
+    assert map_file_changes(m, "Write", j(r#"{"file_path":"/tmp/a.ts","content":"x"}"#)) == [FileChange { operation: "wrote", path: "/tmp/a.ts" }]
+    assert map_file_changes(m, "Edit", j(r#"{"file_path":"/tmp/b.ts"}"#)) == [FileChange { operation: "edited", path: "/tmp/b.ts" }]
+    assert map_file_changes(m, "MultiEdit", j(r#"{"file_path":"/tmp/c.ts"}"#)) == [FileChange { operation: "edited", path: "/tmp/c.ts" }]
+    assert map_file_changes(m, "Bash", j(r#"{"command":"echo hi > /tmp/out.txt"}"#)) == [FileChange { operation: "wrote", path: "/tmp/out.txt" }]
+    assert map_file_changes(m, "Read", j(r#"{"file_path":"/tmp/a.ts"}"#)).is_empty()
+}
+
+priv const CLASSIFIER: str = r#"{"model":"claude-sonnet-4-6","max_tokens":64,"stream":false,"stop_sequences":["</block>"],"messages":[{"role":"user","content":"<transcript>…</transcript>"},{"role":"user","content":"Classify the action."}],"metadata":{"user_id":"{\"session_id\":\"conv-1\"}"}}"#
+
+priv fn aux(rc: Option<str>, body: std.json.Value, agent: Option<str>, cli: bool) -> bool {
+    is_claude_code_auxiliary_request(rc, body, agent, cli)
+}
+
+test "isClaudeCodeAuxiliaryRequest recognises the classifier and honours the class header" {
+    let c = j(CLASSIFIER)
+    assert aux(.None, c, .None, false)
+    assert aux(.None, with_prop(c, "stop_sequences", j(r#"["</severity>"]"#)), .None, false)
+    assert aux(.None, with_prop(c, "tools", j("[]")), .None, false)
+    assert aux(.Some("auxiliary"), j(r#"{"messages":[]}"#), .None, false)
+    for rc in ["main", "compaction", "subagent", "workflow", "future-class"] {
+        assert !aux(.Some(rc.clone()), c, .None, false)
+    }
+    assert !aux(.None, with_prop(c, "stream", .Bool(true)), .None, false)
+    assert !aux(.None, with_prop(c, "tools", j(r#"[{"name":"Read","input_schema":{"type":"object"}}]"#)), .None, false)
+    assert !aux(.None, without_prop(c, "stop_sequences"), .None, false)
+    assert !aux(.None, with_prop(c, "stop_sequences", j(r#"["\n\nHuman:"]"#)), .None, false)
+    assert !aux(.None, without_prop(c, "metadata"), .None, false)
+    assert !aux(.None, .Null, .None, false)
+    assert !aux(.None, jstr("not an object"), .None, false)
+    assert !aux(.None, with_prop(c, "stop_sequences", jstr("</block>")), .None, false)
+    assert !aux(.None, with_prop(c, "stop_sequences", j("[42,null]")), .None, false)
+    assert aux(.None, with_prop(c, "tools", .Null), .None, false)
+}
+
+test "isClaudeCodeAuxiliaryRequest recognises a tool-less unstreamed CLI side call" {
+    let card = j(r#"{"model":"claude-opus-4-8","max_tokens":1024,"messages":[{"role":"user","content":"Current state: working"}],"metadata":{"user_id":"{\"session_id\":\"conv-1\"}"}}"#)
+    assert aux(.None, card, .None, true)
+    assert aux(.None, with_prop(card, "stream", .Bool(false)), .None, true)
+    assert !aux(.None, card, .None, false)
+    assert !aux(.None, with_prop(card, "stream", .Bool(true)), .None, true)
+    assert !aux(.None, without_prop(card, "metadata"), .None, true)
+}
+
+test "isClaudeCodeAuxiliaryRequest recognises the interactive session-title generator" {
+    let sys = r#"[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.299; cc_entrypoint=cli;"},{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},{"type":"text","text":"You are naming a coding session so the user can pick it out of a long list of sessions. The title is a name for what the session is about, not a sentence describing the task.\n\nReturn JSON with a single \"title\" field. Capitalize the first letter of the title."}]"#
+    let default_prompt = "<session>\nUse the Agent tool to launch two general-purpose subagents in parallel.\n</session>\n\nWrite the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions."
+    let lang_prompt = "<session>\nUse the Agent tool to launch two general-purpose subagents in parallel.\n</session>\n\nWrite the title in Japanese. Keep technical terms and code identifiers in their original form."
+    let base = obj([("stream", .Bool(true)), ("tools", j("[]")), ("system", j(sys)), ("messages", jlist([obj([("role", jstr("user")), ("content", jlist([txt(default_prompt)]))])])), ("metadata", obj([("user_id", jstr(r#"{"session_id":"conv-1"}"#))]))])
+    assert aux(.None, base, .None, false)
+    assert aux(.None, with_prop(base, "messages", jlist([obj([("role", jstr("user")), ("content", jstr(lang_prompt))])])), .None, false)
+    assert !aux(.None, base, .Some("a2656b86bfcb5c8cb"), false)
+    assert !aux(.None, with_prop(base, "tools", j(r#"[{"name":"Read","input_schema":{"type":"object"}}]"#)), .None, false)
+    assert !aux(.None, with_prop(base, "system", j(r#"[{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."}]"#)), .None, false)
+    assert !aux(.None, with_prop(base, "messages", j(r#"[{"role":"user","content":"Use the Agent tool to launch two subagents."}]"#)), .None, false)
+}
+
+test "claudeCodeAdapter isAuxiliaryRequest reads headers from the context" {
+    let body = j(r#"{"stream":false,"stop_sequences":["</block>"],"messages":[{"role":"user","content":"x"}],"metadata":{"user_id":"{\"session_id\":\"conv-1\"}"}}"#)
+    let no_stops = without_prop(body, "stop_sequences")
+    assert cc().is_auxiliary_request(Headers.new(), no_stops) == .Some(false)
+    assert cc().is_auxiliary_request(hdrs([("x-claude-code-session-id", "b2004dfc-6042-48d9-9c23-b4475f64b6f5")]), no_stops) == .Some(true)
+    assert cc().is_auxiliary_request(Headers.new(), body) == .Some(true)
+    assert cc().is_auxiliary_request(hdrs([("x-claude-code-request-class", "main")]), body) == .Some(false)
+    assert Adapter.builtin(.OpenCode).is_auxiliary_request(Headers.new(), body).is_none()
+}
+
+test "Claude Code progress-caption classification on upstream fixtures" {
+    let agent = hdrs([(CLAUDE_CODE_AGENT_ID_HEADER, "agent-1")])
+    assert cc().is_auxiliary_request(agent, j(PROGRESS_SUMMARY_BODY)) == .Some(true)
+    assert cc().is_auxiliary_request(hdrs([(CLAUDE_CODE_AGENT_ID_HEADER, "design-a@session-25a7d9d8")]), j(PROGRESS_SUMMARY_BODY)) == .Some(true)
+    assert cc().is_auxiliary_request(agent, j(PROGRESS_NOTES_BODY)) == .Some(true)
+    assert cc().is_auxiliary_request(agent, j(PROGRESS_ADVISOR_BODY)) == .Some(true)
+    assert is_claude_code_progress_summary(j(PROGRESS_SUMMARY_BODY))
+    assert is_claude_code_progress_notes(j(PROGRESS_NOTES_BODY))
+    // The main conversation (no agent id) is never a progress caption: it
+    // streams with tools, so it stays a turn.
+    assert cc().is_auxiliary_request(Headers.new(), j(PROGRESS_SUMMARY_BODY)) == .Some(false)
+    assert !is_claude_code_progress_summary(with_prop(j(PROGRESS_SUMMARY_BODY), "stream", .Bool(false)))
+}
+
+// claude-code-system-turn-lineage.test.ts
+priv const BATCH_REMINDER: str = "First privately list what you need next; then request every item that doesn't depend on another's result in this one response."
+
+priv fn sys_msg(move blocks: Vec<std.json.Value>) -> std.json.Value {
+    obj([("role", jstr("system")), ("content", jlist(move blocks))])
+}
+
+test "Claude Code canonicalization drops the one-request batching reminder only" {
+    let tokens = "<total_tokens>1 tokens left</total_tokens>"
+    let ms: Vec<std.json.Value> = [sys_msg([txt(tokens), txt(BATCH_REMINDER)])]
+    assert jsv(canonicalize_claude_code_messages(ms)) == jsv([sys_msg([txt(tokens)])])
+    let only: Vec<std.json.Value> = [umsg([txt("hi")]), sys_msg([txt(BATCH_REMINDER)])]
+    assert jsv(canonicalize_claude_code_messages(only)) == jsv([umsg([txt("hi")])])
+    let as_string: Vec<std.json.Value> = [umsg([txt("hi")]), obj([("role", jstr("system")), ("content", jstr(BATCH_REMINDER))])]
+    assert canonicalize_claude_code_messages(as_string).len() == 1
+    // Not at the end, followed by durable text, lookalikes and two trailing
+    // turns are kept (only the last one is dropped).
+    let mid: Vec<std.json.Value> = [sys_msg([txt(BATCH_REMINDER)]), umsg([txt("hi")])]
+    assert jsv(canonicalize_claude_code_messages(mid)) == jsv(mid)
+    let after: Vec<std.json.Value> = [sys_msg([txt(tokens), txt(BATCH_REMINDER), txt("durable")])]
+    assert jsv(canonicalize_claude_code_messages(after)) == jsv(after)
+    let look: Vec<std.json.Value> = [sys_msg([txt(tokens), txt("$BATCH_REMINDER ")])]
+    assert jsv(canonicalize_claude_code_messages(look)) == jsv(look)
+    let two: Vec<std.json.Value> = [sys_msg([txt(BATCH_REMINDER)]), sys_msg([txt(BATCH_REMINDER)])]
+    assert canonicalize_claude_code_messages(two).len() == 1
+    let user_side: Vec<std.json.Value> = [umsg([txt(tokens), txt(BATCH_REMINDER)])]
+    assert jsv(canonicalize_claude_code_messages(user_side)) == jsv(user_side)
+}

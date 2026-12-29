@@ -1,0 +1,445 @@
+namespace blood_meridian.session
+
+// Ports of Meridian's store unit tests. Each test names its upstream file and
+// case. Meridian's async API returns the mutator's result after a locked
+// write; here the mutator runs directly on a document.
+
+priv fn put(mut doc: StoreDocument, key: str, id: str) -> Option<str> needs { SessionEnv } {
+    put_with(mut doc, StoreSessionArgs { key: key.clone(), claude_session_id: id.clone() }, StoreLimits {})
+}
+
+priv fn put_with(mut doc: StoreDocument, move a: StoreSessionArgs, limits: StoreLimits) -> Option<str> needs { SessionEnv } {
+    let g: Option<str> = .None
+    let ok = store_shared_session(mut doc, move a, limits, mut g) catch {
+        _ => false
+    }
+    if ok { g } else { .None }
+}
+
+priv fn input_error(mut doc: StoreDocument, move a: StoreSessionArgs) -> str needs { SessionEnv } {
+    let g: Option<str> = .None
+    validate_store_session_args(a) catch {
+        StoreInputError { why } => return why
+    }
+    let _ = store_shared_session(mut doc, move a, StoreLimits {}, mut g) catch {
+        StoreInputError { why } => return why
+        SlotExhausted { .. } => return "slot"
+    }
+    "ok"
+}
+
+priv fn claude_id(doc: StoreDocument, key: str) -> str {
+    match lookup_shared_session(doc, key) {
+        .Found { session, .. } => obj_str(session, "claudeSessionId") ?? "<none>"
+        .Missing { .. } => "<missing>"
+    }
+}
+
+priv fn entry_text(doc: StoreDocument, key: str, field: str) -> str {
+    if doc.sessions.get_view(key) is .Some(e) && e.get_view(field) is .Some(v) {
+        return stringify(v)
+    }
+    "<undefined>"
+}
+
+priv fn absence_of(doc: StoreDocument, key: str) -> str {
+    match lookup_shared_session(doc, key) {
+        .Missing { generation, .. } => generation ?? ""
+        .Found { .. } => "<found>"
+    }
+}
+
+priv fn evict(mut doc: StoreDocument, key: str, expected: Option<str>) -> bool {
+    let evicted = false
+    let _ = evict_shared_session(mut doc, key, expected, mut evicted) catch {
+        _ => false
+    }
+    evicted
+}
+
+priv fn locator(id: str, cfg: str, project: Option<str>) -> TranscriptLocator {
+    TranscriptLocator { session_id: id.clone(), config_dir: cfg.clone(), project_dir: project.clone() }
+}
+
+test "proxy-session-store.test.ts: should store and retrieve a session" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let _ = put(mut doc, "session-123", "claude-sess-abc")
+        assert claude_id(doc, "session-123") == "claude-sess-abc"
+    }
+}
+
+test "proxy-session-store.test.ts: should return undefined for unknown session" {
+    let doc = StoreDocument.empty()
+    assert claude_id(doc, "nonexistent") == "<missing>"
+}
+
+test "proxy-session-store.test.ts: should update lastUsedAt on store / should preserve createdAt on update" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let _ = put(mut doc, "session-123", "claude-sess-abc")
+        let created = entry_text(doc, "session-123", "createdAt")
+        SessionEnv.TestControl.set_now(1767225600010.0)
+        let _ = put(mut doc, "session-123", "claude-sess-def")
+        assert entry_text(doc, "session-123", "lastUsedAt") == "1767225600010"
+        assert entry_text(doc, "session-123", "createdAt") == created
+        assert claude_id(doc, "session-123") == "claude-sess-def"
+    }
+}
+
+test "proxy-session-store.test.ts: should handle multiple sessions / should clear all sessions" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let _ = put(mut doc, "sess-1", "claude-1")
+        let _ = put(mut doc, "sess-2", "claude-2")
+        let _ = put(mut doc, "sess-3", "claude-3")
+        assert claude_id(doc, "sess-1") == "claude-1"
+        assert claude_id(doc, "sess-3") == "claude-3"
+        assert clear_shared_sessions(mut doc)?
+        assert claude_id(doc, "sess-1") == "<missing>"
+        assert claude_id(doc, "sess-2") == "<missing>"
+        // Clearing advances each removed key's slot, fencing absent-key ABA.
+        assert absence_of(doc, "sess-1").ends_with(":1")
+    }
+}
+
+test "proxy-session-store.test.ts: should persist context usage and find it by Claude session ID" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let usage = parse_json("{\"input_tokens\":9,\"output_tokens\":4}")?
+        let _ = put_with(mut doc, StoreSessionArgs {
+            key: "session-usage"
+            claude_session_id: "claude-sess-usage"
+            message_count: .Some(1.0)
+            context_usage: .Some(usage)
+            message_block_hashes: .Some([["block-hash-a", "block-hash-b"]])
+        }, StoreLimits {})
+        assert entry_text(doc, "session-usage", "contextUsage") == "{\"input_tokens\":9,\"output_tokens\":4}"
+        assert entry_text(doc, "session-usage", "messageBlockHashes") == "[[\"block-hash-a\",\"block-hash-b\"]]"
+        let by_id = lookup_shared_session_by_claude_id(doc, "claude-sess-usage")
+        assert match by_id {
+            .Found { session, .. } => stringify(session.get_view("contextUsage") ?? Json.Null) == "{\"input_tokens\":9,\"output_tokens\":4}"
+            .Missing { .. } => false
+        }
+    }
+}
+
+test "proxy-session-store.test.ts: should persist and clear the passthrough assistant resume checkpoint" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let _ = put_with(mut doc, StoreSessionArgs {
+            key: "session-boundary"
+            claude_session_id: "claude-sess-boundary"
+            message_count: .Some(1.0)
+            passthrough_tool_call_assistant_uuid: .Set("assistant-uuid")
+            passthrough_tool_call_ids: .Set(["tool-1", "tool-2"])
+        }, StoreLimits {})
+        assert entry_text(doc, "session-boundary", "passthroughToolCallAssistantUuid") == "\"assistant-uuid\""
+        assert entry_text(doc, "session-boundary", "passthroughToolCallIds") == "[\"tool-1\",\"tool-2\"]"
+        let _ = put_with(mut doc, StoreSessionArgs {
+            key: "session-boundary"
+            claude_session_id: "claude-sess-boundary"
+            message_count: .Some(2.0)
+            passthrough_tool_call_assistant_uuid: .Clear
+            passthrough_tool_call_ids: .Clear
+        }, StoreLimits {})
+        assert entry_text(doc, "session-boundary", "passthroughToolCallAssistantUuid") == "<undefined>"
+        assert entry_text(doc, "session-boundary", "passthroughToolCallIds") == "<undefined>"
+    }
+}
+
+test "proxy-session-store.test.ts: ignores legacy user-denial boundaries after upgrade" {
+    let doc = parse_store_document("{\"legacy-boundary\":{\"claudeSessionId\":\"claude-legacy\",\"createdAt\":1,\"lastUsedAt\":1,\"messageCount\":1,\"passthroughResumeUuid\":\"user-denial-uuid\"}}")?
+    assert claude_id(doc, "legacy-boundary") == "<missing>"
+    assert lookup_shared_session_by_claude_id(doc, "claude-legacy") is .Missing { .. }
+}
+
+test "proxy-session-store.test.ts: should return the freshest match when multiple keys share a Claude session ID" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let _ = put(mut doc, "session-old", "claude-shared")
+        SessionEnv.TestControl.set_now(1767225600010.0)
+        let _ = put_with(mut doc, StoreSessionArgs {
+            key: "session-new"
+            claude_session_id: "claude-shared"
+            message_count: .Some(2.0)
+        }, StoreLimits {})
+        assert match lookup_shared_session_by_claude_id(doc, "claude-shared") {
+            .Found { session, .. } => (obj_num(session, "messageCount") ?? 0.0) == 2.0
+            .Missing { .. } => false
+        }
+    }
+}
+
+test "proxy-session-store.test.ts: keeps tolerant lookups but rejects strict reads and mutations on corruption" {
+    assert (try parse_store_document("not json{{{")).is_err()
+}
+
+test "proxy-session-store.test.ts: moves the exact transcript locator when the Claude session ID changes" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let _ = put_with(mut doc, StoreSessionArgs {
+            key: "located-session"
+            claude_session_id: "claude-old"
+            current_transcript: .Some(locator("claude-old", "/config-a", .Some("/project-a")))
+        }, StoreLimits {})
+        let _ = put_with(mut doc, StoreSessionArgs {
+            key: "located-session"
+            claude_session_id: "claude-new"
+            current_transcript: .Some(locator("claude-new", "/config-b", .None))
+            source_transcript: .Some(locator("claude-old", "/fallback-must-not-win", .None))
+        }, StoreLimits {})
+        let replacement = "{\"sessionId\":\"claude-new\",\"configDir\":\"/config-b\"}"
+        let original = "{\"sessionId\":\"claude-old\",\"configDir\":\"/config-a\",\"projectDir\":\"/project-a\"}"
+        assert entry_text(doc, "located-session", "previousClaudeSessionId") == "\"claude-old\""
+        assert entry_text(doc, "located-session", "currentTranscript") == replacement
+        assert entry_text(doc, "located-session", "previousTranscript") == original
+        let _ = put_with(mut doc, StoreSessionArgs { key: "located-session", claude_session_id: "claude-new", message_count: .Some(3.0) }, StoreLimits {})
+        assert entry_text(doc, "located-session", "currentTranscript") == replacement
+        assert entry_text(doc, "located-session", "previousTranscript") == original
+        let _ = put(mut doc, "located-session", "claude-third")
+        assert entry_text(doc, "located-session", "currentTranscript") == "<undefined>"
+        assert entry_text(doc, "located-session", "previousTranscript") == replacement
+        let _ = put(mut doc, "located-session", "claude-fourth")
+        assert entry_text(doc, "located-session", "previousTranscript") == "<undefined>"
+    }
+}
+
+test "proxy-session-store.test.ts: uses a validated legacy source locator for the first managed fork" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let _ = put(mut doc, "legacy-fork", "claude-legacy")
+        let _ = put_with(mut doc, StoreSessionArgs {
+            key: "legacy-fork"
+            claude_session_id: "claude-managed"
+            current_transcript: .Some(locator("claude-managed", "/managed-config", .None))
+            source_transcript: .Some(locator("claude-legacy", "/legacy-config", .Some("/legacy-project")))
+        }, StoreLimits {})
+        assert entry_text(doc, "legacy-fork", "previousClaudeSessionId") == "\"claude-legacy\""
+        assert entry_text(doc, "legacy-fork", "previousTranscript") == "{\"sessionId\":\"claude-legacy\",\"configDir\":\"/legacy-config\",\"projectDir\":\"/legacy-project\"}"
+    }
+}
+
+test "proxy-session-store.test.ts: validates transcript locators before changing the stored mapping" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let _ = put(mut doc, "validated", "claude-original")
+        let before = serialize_store(doc)
+        assert input_error(mut doc, StoreSessionArgs { key: "validated", claude_session_id: "claude-new", current_transcript: .Some(locator("wrong-id", "/config", .None)) }).starts_with("currentTranscript.sessionId")
+        assert input_error(mut doc, StoreSessionArgs { key: "validated", claude_session_id: "claude-new", current_transcript: .Some(locator("claude-new", "relative/config", .None)) }).starts_with("currentTranscript.configDir")
+        assert input_error(mut doc, StoreSessionArgs { key: "validated", claude_session_id: "claude-new", current_transcript: .Some(locator("claude-new", "/config", .Some("relative/project"))) }).starts_with("currentTranscript.projectDir")
+        assert input_error(mut doc, StoreSessionArgs { key: "validated", claude_session_id: "claude-new", source_transcript: .Some(locator("not-claude-original", "/legacy-config", .None)) }).starts_with("sourceTranscript.sessionId")
+        assert input_error(mut doc, StoreSessionArgs { key: "validated", claude_session_id: "claude-new", source_transcript: .Some(locator("claude-original", "relative/legacy-config", .None)) }).starts_with("sourceTranscript.configDir")
+        assert input_error(mut doc, StoreSessionArgs { key: "validated", claude_session_id: "claude-new", source_transcript: .Some(locator("claude-original", "/legacy-config", .Some("relative/project"))) }).starts_with("sourceTranscript.projectDir")
+        assert serialize_store(doc) == before
+    }
+}
+
+test "proxy-session-store.test.ts: uses a key-bound expected-generation CAS and increments durable revisions" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let first = put(mut doc, "cas", "sdk-a") ?? ""
+        assert first.starts_with("p:")
+        assert entry_text(doc, "cas", "revision") == "1"
+        let stale = put_with(mut doc, StoreSessionArgs { key: "cas", claude_session_id: "sdk-stale", expected_generation: .Set("wrong-source") }, StoreLimits {})
+        assert stale.is_none()
+        assert claude_id(doc, "cas") == "sdk-a"
+        assert entry_text(doc, "cas", "revision") == "1"
+        let second = put_with(mut doc, StoreSessionArgs { key: "cas", claude_session_id: "sdk-b", expected_generation: .Set(first.clone()) }, StoreLimits {}) ?? ""
+        assert second.starts_with("p:") && second != first
+        assert claude_id(doc, "cas") == "sdk-b"
+        assert entry_text(doc, "cas", "revision") == "2"
+    }
+}
+
+test "proxy-session-store.test.ts: snapshots key-bound absence for every configured profile scope" {
+    let doc = StoreDocument.empty()
+    let snap = generation_snapshot(doc, "client-session", ["default", "work", "personal"])
+    assert snap.len() == 3
+    let a = (snap.get_view("client-session") ?? "").to_owned()
+    let w = (snap.get_view("work:client-session") ?? "").to_owned()
+    let p = (snap.get_view("personal:client-session") ?? "").to_owned()
+    assert a.starts_with("a:") && w.starts_with("a:") && p.starts_with("a:")
+    assert a != w && w != p && a != p
+}
+
+test "proxy-session-store.test.ts: rejects replacement, delete/recreate, and absent-key ABA by exact generation" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let first = put(mut doc, "aba", "sdk-a") ?? ""
+        let second = put_with(mut doc, StoreSessionArgs { key: "aba", claude_session_id: "sdk-b", expected_generation: .Set(first.clone()) }, StoreLimits {}) ?? ""
+        let third = put_with(mut doc, StoreSessionArgs { key: "aba", claude_session_id: "sdk-a", expected_generation: .Set(second.clone()) }, StoreLimits {}) ?? ""
+        assert third.starts_with("p:")
+        assert put_with(mut doc, StoreSessionArgs { key: "aba", claude_session_id: "sdk-stale", expected_generation: .Set(first.clone()) }, StoreLimits {}).is_none()
+        assert !evict(mut doc, "aba", .Some(first.clone()))
+        assert evict(mut doc, "aba", .Some(third.clone()))
+        let absent_after_delete = absence_of(doc, "aba")
+        assert absent_after_delete.starts_with("a:")
+        let recreated = put_with(mut doc, StoreSessionArgs { key: "aba", claude_session_id: "sdk-recreated", expected_generation: .Set(absent_after_delete) }, StoreLimits {})
+        assert recreated.is_some()
+        assert put_with(mut doc, StoreSessionArgs { key: "aba", claude_session_id: "sdk-stale-after-recreate", expected_generation: .Set(third.clone()) }, StoreLimits {}).is_none()
+        let initial_absence = absence_of(doc, "never-seen")
+        let created = put_with(mut doc, StoreSessionArgs { key: "never-seen", claude_session_id: "sdk-created", expected_generation: .Set(initial_absence.clone()) }, StoreLimits {}) ?? ""
+        assert created.starts_with("p:")
+        assert evict(mut doc, "never-seen", .Some(created))
+        let already_absent = absence_of(doc, "never-seen")
+        assert evict(mut doc, "never-seen", .Some(already_absent))
+        assert put_with(mut doc, StoreSessionArgs { key: "never-seen", claude_session_id: "sdk-stale-absence", expected_generation: .Set(initial_absence) }, StoreLimits {}).is_none()
+    }
+}
+
+test "session-store-pruning.test.ts: keeps all entries when under capacity" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let limits = StoreLimits { max_sessions: 5 }
+        for k in ["a", "b", "c"] {
+            let _ = put_with(mut doc, StoreSessionArgs { key: k.clone(), claude_session_id: "claude-$k" }, limits)
+        }
+        assert claude_id(doc, "a") == "claude-a"
+        assert claude_id(doc, "c") == "claude-c"
+    }
+}
+
+test "session-store-pruning.test.ts: prunes oldest entries when capacity is exceeded" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let limits = StoreLimits { max_sessions: 5 }
+        for i in 0..7 {
+            SessionEnv.TestControl.set_now(1767225600000.0 + i.to_f64())
+            let _ = put_with(mut doc, StoreSessionArgs { key: "sess-$i", claude_session_id: "claude-$i", message_count: .Some(i.to_f64()) }, limits)
+        }
+        assert claude_id(doc, "sess-0") == "<missing>"
+        assert claude_id(doc, "sess-1") == "<missing>"
+        assert claude_id(doc, "sess-2") == "claude-2"
+        assert claude_id(doc, "sess-5") == "claude-5"
+        assert claude_id(doc, "sess-6") == "claude-6"
+    }
+}
+
+test "session-store-pruning.test.ts: never prunes the mapping being published when the wall clock moves backward" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let limits = StoreLimits { max_sessions: 5 }
+        for i in 0..5 {
+            let _ = put_with(mut doc, StoreSessionArgs { key: "future-$i", claude_session_id: "claude-future-$i" }, limits)
+        }
+        SessionEnv.TestControl.set_now(1.0)
+        assert put_with(mut doc, StoreSessionArgs { key: "new-after-clock-step", claude_session_id: "claude-new" }, limits).is_some()
+        assert claude_id(doc, "new-after-clock-step") == "claude-new"
+        assert claude_id(doc, "future-0") == "<missing>"
+    }
+}
+
+test "session-store-pruning.test.ts: preserves most recently used entries during pruning" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let limits = StoreLimits { max_sessions: 5 }
+        for i in 0..5 {
+            SessionEnv.TestControl.set_now(1767225600000.0 + i.to_f64())
+            let _ = put_with(mut doc, StoreSessionArgs { key: "sess-$i", claude_session_id: "claude-$i" }, limits)
+        }
+        SessionEnv.TestControl.set_now(1767225600010.0)
+        let _ = put_with(mut doc, StoreSessionArgs { key: "sess-0", claude_session_id: "claude-0-updated" }, limits)
+        SessionEnv.TestControl.set_now(1767225600011.0)
+        let _ = put_with(mut doc, StoreSessionArgs { key: "sess-new", claude_session_id: "claude-new" }, limits)
+        assert claude_id(doc, "sess-0") == "claude-0-updated"
+        assert claude_id(doc, "sess-1") == "<missing>"
+        assert claude_id(doc, "sess-new") == "claude-new"
+    }
+}
+
+test "getMaxStoredSessionsLimit parses like parseInt with its fallbacks (sessionStore.ts)" {
+    assert positive_limit(.None, 10000) == 10000
+    assert positive_limit(.Some(""), 10000) == 10000
+    assert positive_limit(.Some("5"), 10000) == 5
+    assert positive_limit(.Some("12abc"), 10000) == 12
+    assert positive_limit(.Some("0"), 10000) == 10000
+    assert positive_limit(.Some("-3"), 10000) == 10000
+    assert positive_limit(.Some("abc"), 10000) == 10000
+}
+
+priv fn normalise(mut doc: StoreDocument) {
+    for i in 0..doc.sessions.len() {
+        doc.sessions.update_at(i) { e =>
+            if e.has("generationId") {
+                e.set("generationId", .Str("G"))
+            }
+            e.set("createdAt", .Num(1.0))
+            e.set("lastUsedAt", .Num(2.0))
+        }
+    }
+}
+
+test "the store-v1 fixture sequence writes the bytes Meridian wrote (gen.ts)" {
+    provide { SessionEnv.Test } {
+        let doc = StoreDocument.empty()
+        let usage = parse_json("{\"input_tokens\":1200,\"output_tokens\":34,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":512,\"iterations\":[{\"input_tokens\":7,\"output_tokens\":2,\"type\":\"message\"}]}")?
+        let id1 = "11111111-1111-4111-8111-111111111111"
+        let id3 = "33333333-3333-4333-8333-333333333333"
+        let id5 = "55555555-5555-4555-8555-555555555555"
+        assert put_with(mut doc, StoreSessionArgs {
+            key: "ses_alpha"
+            claude_session_id: id1.clone()
+            message_count: .Some(2.0)
+            lineage_hash: .Some("aaaa")
+            message_hashes: .Some(["m0", "m1"])
+            sdk_message_uuids: .Some([.Some("sdk-u0"), .None])
+            context_usage: .Some(usage)
+            message_block_hashes: .Some([["b0"], ["b1", "b2"]])
+            current_transcript: .Some(locator(id1, "/synthetic/config", .Some("/synthetic/project")))
+        }, StoreLimits {}).is_some()
+        assert put_with(mut doc, StoreSessionArgs { key: "work:ses_alpha", claude_session_id: "22222222-2222-4222-8222-222222222222", message_count: .Some(3.0) }, StoreLimits {}).is_some()
+        assert put_with(mut doc, StoreSessionArgs {
+            key: "42"
+            claude_session_id: id3.clone()
+            message_count: .Some(1.0)
+            lineage_hash: .Some("")
+            message_hashes: .Some([])
+            sdk_message_uuids: .Some([])
+            passthrough_tool_call_assistant_uuid: .Set("sdk-assistant")
+            passthrough_tool_call_ids: .Set(["toolu_1", "toolu_2"])
+            expected_generation: .Clear
+            client_lineage_hash: .Set("client-proof")
+            resume_context_hash: .Set("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+        }, StoreLimits {}).is_some()
+        assert put_with(mut doc, StoreSessionArgs { key: "ünï🦀\"\\\n\u{1}", claude_session_id: "44444444-4444-4444-8444-444444444444", message_count: .Some(5.0) }, StoreLimits {}).is_some()
+        assert put_with(mut doc, StoreSessionArgs {
+            key: "ses_alpha"
+            claude_session_id: id5.clone()
+            message_count: .Some(4.0)
+            lineage_hash: .Some("bbbb")
+            passthrough_tool_call_assistant_uuid: .Clear
+            passthrough_tool_call_ids: .Clear
+            current_transcript: .Some(locator(id5, "/synthetic/config", .None))
+        }, StoreLimits {}).is_some()
+        assert evict(mut doc, "work:ses_alpha", .None)
+        let g: Option<str> = .None
+        let lg = TranscriptLocator { session_id: id3.clone(), config_dir: "/synthetic/config", lifecycle_generation: .Some("r:x:1") }
+        assert attach_shared_transcript_locator(mut doc, "42", id3, lg, .None, mut g)?
+        let expected = parse_store_document(REF_STORE_V1)?
+        normalise(mut doc)
+        normalise(mut expected)
+        assert serialize_store(doc) == serialize_store(expected)
+    }
+}
+
+test "session-gc profile copies: selectProfileCopies keeps the newest copy and respects the unpin budget (profileCopies.ts)" {
+    let entries: Vec<ProfileCopy> = [
+        ProfileCopy { key: "work:c1", last_used_at: 100.0, pinned_transcripts: 1 }
+        ProfileCopy { key: "home:c1", last_used_at: 500.0, pinned_transcripts: 1 }
+        ProfileCopy { key: "c1", last_used_at: 50.0, pinned_transcripts: 2 }
+        ProfileCopy { key: "work:c2", last_used_at: 10.0, pinned_transcripts: 1 }
+        ProfileCopy { key: "default:c2", last_used_at: 20.0, pinned_transcripts: 1 }
+        ProfileCopy { key: "work:c3", last_used_at: 1.0, pinned_transcripts: 1 }
+        ProfileCopy { key: "c3", last_used_at: 2.0, pinned_transcripts: 1 }
+    ]
+    let protected: Set<str> = Set.new()
+    let options = ProfileCopyPruneOptions { profile_ids: ["work", "home"], grace_ms: 10.0, max_unpinned_transcripts: 3 }
+    let picked = select_profile_copies(entries, protected, options, 1000.0) { c => c == "c3" }
+    // c1: newest is home:c1; c (50, 2 pins) and work:c1 (100, 1 pin) are
+    // superseded, oldest first, within a budget of 3. "default:c2" is its own
+    // conversation. c3 is active.
+    assert picked.len() == 2
+    assert picked[0] == "c1"
+    assert picked[1] == "work:c1"
+}

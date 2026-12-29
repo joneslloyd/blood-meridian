@@ -1,0 +1,149 @@
+namespace blood_meridian.adapters
+
+// Ported from upstream src/__tests__/proxy-agent-definitions.test.ts and
+// src/__tests__/proxy-agent-fuzzy-match.test.ts.
+
+priv const SAMPLE_TASK_DESCRIPTION: str = "Launch a new agent to handle complex, multistep tasks autonomously.\n\nAvailable agent types and the tools they have access to:\n- build: The default agent. Executes tools based on configured permissions.\n- plan: Plan mode. Disallows all edit tools.\n- explore: Contextual grep for codebases. Answers \"Where is X?\", \"Which file has Y?\".\n- oracle: Read-only consultation agent. High-IQ reasoning specialist for debugging hard problems.\n- librarian: Specialized codebase understanding agent for multi-repository analysis.\n- sisyphus-junior: Sisyphus-Junior - Focused task executor. Same discipline, no delegation.\n\nWhen using the Task tool, you must specify a subagent_type parameter."
+
+priv fn desc_of(pairs: Vec<(str, str)>, name: str) -> str {
+    for p in pairs {
+        if p.0 == name {
+            return p.1.clone()
+        }
+    }
+    "<missing>"
+}
+
+priv fn base_names(defs: AgentDefs) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in defs.keys() {
+        if k == js_lower(k) && k != "general-purpose" {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+test "parseAgentDescriptions should extract all agent names and descriptions" {
+    let a = parse_agent_descriptions(SAMPLE_TASK_DESCRIPTION)
+    assert a.len() == 6
+    assert desc_of(a, "build") == "The default agent. Executes tools based on configured permissions."
+    assert desc_of(a, "plan") == "Plan mode. Disallows all edit tools."
+    assert desc_of(a, "explore").starts_with("Contextual grep")
+    assert desc_of(a, "sisyphus-junior").contains("Focused task executor")
+}
+
+test "parseAgentDescriptions empty section and single agent" {
+    assert parse_agent_descriptions("No agents here").len() == 0
+    let a = parse_agent_descriptions("Available agent types and the tools they have access to:\n- solo: The only agent.")
+    assert a.len() == 1
+    assert desc_of(a, "solo") == "The only agent."
+}
+
+test "parseAgentDescriptions quirk: an empty description swallows the next line" {
+    // `\s*` spans the newline, so `(.+)` reads the next entry as the description.
+    let a = parse_agent_descriptions("Available agent types:\n- a:\n- b: text")
+    assert a.len() == 1
+    assert desc_of(a, "a") == "- b: text"
+}
+
+test "buildAgentDefinitions should create AgentDefinition for each parsed agent plus defaults" {
+    let defs = build_agent_definitions(SAMPLE_TASK_DESCRIPTION, [], "inherit")
+    let base = base_names(defs)
+    assert base.len() == 7
+    assert defs.has("oracle") && defs.has("general")
+    for n in base {
+        let .Some(d) = defs.get(n) else { assert false; return }
+        assert d.prompt.contains("\"$n\" agent")
+        assert d.model == "inherit"
+        assert d.tools.is_none()
+    }
+    let .Some(o) = defs.get("oracle") else { assert false; return }
+    assert o.prompt.contains("Read-only consultation")
+}
+
+test "buildAgentDefinitions includes MCP tools and applies the tier" {
+    let tools: Vec<str> = ["mcp__opencode__read", "mcp__opencode__bash"]
+    let defs = build_agent_definitions(SAMPLE_TASK_DESCRIPTION, tools, "opus")
+    let .Some(o) = defs.get("oracle") else { assert false; return }
+    assert o.tools == .Some(tools)
+    for k in defs.keys() {
+        let .Some(d) = defs.get(k) else { assert false; return }
+        assert d.model == "opus"
+    }
+    assert defs.has("general-purpose")
+    assert build_agent_definitions("No agents here", [], "inherit").len() == 0
+}
+
+test "Case variant registration registers PascalCase variants and aliases" {
+    let defs = build_agent_definitions(SAMPLE_TASK_DESCRIPTION, [], "inherit")
+    assert defs.has("Oracle") && defs.has("Sisyphus-Junior") && defs.has("Build")
+    assert defs.has("General-Purpose")
+    let .Some(a) = defs.get("Explore") else { assert false; return }
+    let .Some(b) = defs.get("explore") else { assert false; return }
+    assert a.prompt == b.prompt
+}
+
+test "mapModelTier maps model names to base tiers" {
+    assert map_model_tier(.Some("claude-opus-4-7[1m]")) == "opus"
+    assert map_model_tier(.Some("claude-sonnet-4-5")) == "sonnet"
+    assert map_model_tier(.Some("claude-fable-5-1")) == "fable"
+    assert map_model_tier(.Some("mythos-1")) == "fable"
+    assert map_model_tier(.Some("claude-haiku-4-5")) == "haiku"
+    assert map_model_tier(.Some("gpt-4o")) == "inherit"
+    assert map_model_tier(.None) == "inherit"
+}
+
+test "parseAgentNamesFromSchema and buildAgentDefinitionsFromTool enum fallback" {
+    let tool = j(r#"{"name":"task","description":"Run a task","input_schema":{"properties":{"subagent_type":{"enum":["alpha","beta",3,"alpha"]}}}}"#)
+    let names = parse_agent_names_from_schema(tool)
+    assert names.len() == 3
+    let defs = build_agent_definitions_from_tool(tool, ["mcp__opencode__read"], "inherit")
+    assert defs.has("alpha") && defs.has("Alpha") && defs.has("general") && defs.has("general-purpose")
+    let .Some(a) = defs.get("alpha") else { assert false; return }
+    assert a.description == "User-defined agent: alpha"
+    assert a.tools == .Some(["mcp__opencode__read"])
+    assert parse_agent_names_from_schema(jstr("x")).len() == 0
+    assert build_agent_definitions_from_tool(j(r#"{"description":"none"}"#), [], "inherit").len() == 0
+}
+
+priv fn valid_agents() -> Vec<str> {
+    ["build", "plan", "general", "explore", "sisyphus-junior", "oracle", "librarian", "multimodal-looker", "metis", "momus"]
+}
+
+test "fuzzyMatchAgentName exact, case, alias, prefix, substring and suffix matches" {
+    let v = valid_agents()
+    assert fuzzy_match_agent_name("explore", v) == "explore"
+    assert fuzzy_match_agent_name("Explore", v) == "explore"
+    assert fuzzy_match_agent_name("LIBRARIAN", v) == "librarian"
+    assert fuzzy_match_agent_name("Sisyphus-Junior", v) == "sisyphus-junior"
+    assert fuzzy_match_agent_name("general-purpose", v) == "general"
+    assert fuzzy_match_agent_name("code-reviewer", v) == "oracle"
+    assert fuzzy_match_agent_name("lib", v) == "librarian"
+    assert fuzzy_match_agent_name("multi", v) == "multimodal-looker"
+    assert fuzzy_match_agent_name("junior", v) == "sisyphus-junior"
+    assert fuzzy_match_agent_name("explore-agent", v) == "explore"
+    assert fuzzy_match_agent_name("nonexistent", v) == "general"
+    assert fuzzy_match_agent_name("", v) == ""
+    assert fuzzy_match_agent_name("explore", []) == "explore"
+    assert fuzzy_match_agent_name("search", v) == "explore"
+    assert fuzzy_match_agent_name("research", v) == "librarian"
+}
+
+test "fuzzyMatchAgentName fallback to generic agent" {
+    assert fuzzy_match_agent_name("nonexistent", ["build", "plan", "oracle"]) == "nonexistent"
+    assert fuzzy_match_agent_name("FooBar", ["build", "plan", "oracle"]) == "foobar"
+    assert fuzzy_match_agent_name("ProviderModelNotFoundError", ["build", "plan", "general"]) == "general"
+    assert fuzzy_match_agent_name("exp", ["build", "plan", "general", "explore"]) == "explore"
+    assert fuzzy_match_agent_name("planner", ["build", "plan", "general", "explore"]) == "plan"
+}
+
+test "resolveAgentAlias repairs only invalid names (#671)" {
+    assert resolve_agent_alias("code-review", ["code-review", "build"]) == "code-review"
+    assert resolve_agent_alias("Code-Review", ["code-review"]) == "code-review"
+    assert resolve_agent_alias("code-reviewer", ["oracle", "build"]) == "oracle"
+    assert resolve_agent_alias("code-reviewer", ["build", "plan"]) == "code-reviewer"
+    assert resolve_agent_alias("general-purpose", []) == "general-purpose"
+    assert resolve_agent_alias("Explore", []) == "explore"
+    assert resolve_agent_alias("GENERAL-PURPOSE", ["general"]) == "general"
+}

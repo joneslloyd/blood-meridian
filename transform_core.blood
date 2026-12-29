@@ -1,0 +1,450 @@
+namespace blood_meridian.adapters
+
+// Port of upstream src/proxy/transform.ts: the Transform interface, its
+// contexts, and the pipeline runner that adapters' built-in transforms and
+// (later, task L3) user plugins share.
+//
+// A hook is a stored function pointer: Blood stores only capture-free
+// functions, and they cannot declare `fails`, so a hook that "throws"
+// returns `.Err(message)`. The runner then keeps the previous context, as
+// upstream's try/catch does, and reports the failure so the caller can log
+// `[PLUGIN] Transform "<name>" threw in <hook>: <message>` and update plugin
+// statistics (upstream `plugins/stats`, which is the plugin task's).
+
+/// Request-time context (`RequestContext`).
+pub struct RequestContext {
+    /// Adapter (base) name; set by the pipeline runner's caller.
+    pub adapter: str
+    /// The raw request body.
+    pub body: std.json.Value
+    pub headers: Headers
+    pub model: str
+    pub messages: Vec<std.json.Value>
+    pub system_context: Option<str> = .None
+    pub tools: Option<Vec<std.json.Value>> = .None
+    pub stream: bool = false
+    pub working_directory: str
+    pub blocked_tools: Vec<str> = []
+    pub incompatible_tools: Vec<str> = []
+    pub allowed_mcp_tools: Vec<str> = []
+    pub core_tool_names: Option<Vec<str>> = .None
+    pub sdk_agents: AgentDefs = AgentDefs.new()
+    pub sdk_hooks: Option<SdkHooks> = .None
+    pub passthrough: Option<bool> = .None
+    pub setting_sources: Option<Vec<str>> = .None
+    pub supports_thinking: bool = false
+    pub should_track_file_changes: bool = true
+    pub leaks_cwd_via_system_reminder: bool = false
+    pub hides_internal_tools: Option<bool> = .None
+    pub prefers_streaming: Option<bool> = .None
+    /// `extractFileChangesFromToolUse`, as a mapper.
+    pub file_change_mapper: Option<FileChangeMapper> = .None
+    /// Plugin-to-plugin state: a JSON object.
+    pub metadata: std.json.Value = .Object { keys: std.buf.new(), values: std.buf.new() }
+    /// Process inputs the built-in transforms read (`resolvePassthrough`).
+    /// Not part of upstream's context: upstream reads `process.env` here.
+    pub env: AdapterEnv = AdapterEnv {}
+}
+
+/// `createRequestContext(params)`: defaults that adapter transforms override.
+pub struct RequestParams {
+    pub adapter: str
+    pub body: std.json.Value
+    pub headers: Headers
+    pub model: str
+    pub messages: Vec<std.json.Value>
+    pub system_context: Option<str> = .None
+    pub tools: Option<Vec<std.json.Value>> = .None
+    pub stream: bool = false
+    pub working_directory: str
+    pub env: AdapterEnv = AdapterEnv {}
+}
+
+/// `createRequestContext(params)` (transform.ts).
+pub fn create_request_context(move p: RequestParams) -> RequestContext {
+    RequestContext {
+        adapter: p.adapter,
+        body: p.body,
+        headers: p.headers,
+        model: p.model,
+        messages: p.messages,
+        system_context: p.system_context,
+        tools: p.tools,
+        stream: p.stream,
+        working_directory: p.working_directory,
+        env: p.env,
+    }
+}
+
+/// Response-time context (`ResponseContext`).
+pub struct ResponseContext {
+    pub adapter: str
+    pub content: Vec<std.json.Value>
+    pub usage: Option<std.json.Value> = .None
+    pub metadata: std.json.Value = .Object { keys: std.buf.new(), values: std.buf.new() }
+}
+
+/// Observe-only telemetry context (`TelemetryContext`).
+pub struct TelemetryContext {
+    pub adapter: str
+    pub model: str
+    pub request_id: str
+    pub duration_ms: f64
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_read_tokens: u64
+    pub cache_creation_tokens: u64
+    pub cache_hit_rate: f64
+}
+
+/// A lineage decision, after it was made (`SessionContext`). Observe-only in
+/// practice: nothing downstream reads the returned value back.
+pub struct SessionContext {
+    pub adapter: str
+    /// `"continuation" | "compaction" | "undo" | "diverged"`.
+    pub lineage: str
+    pub reason: Option<str> = .None
+    pub session_key: Option<str> = .None
+    pub stored_count: Option<u64> = .None
+    pub incoming_count: Option<u64> = .None
+    pub prefix_overlap: Option<u64> = .None
+    /// `{ index, storedDigest?, incomingDigest?, previousDigest?, incomingShape? }`.
+    pub mismatch: Option<std.json.Value> = .None
+    /// Any further fields (`[key: string]: unknown`), as a JSON object.
+    pub extra: Option<std.json.Value> = .None
+}
+
+/// The context of the reserved roadmap hooks (`onToolUse`, `onToolResult`,
+/// `onError`): an adapter name plus free-form fields.
+pub struct OpaqueContext {
+    pub adapter: str
+    pub fields: std.json.Value
+}
+
+/// A composable unit of request/response behaviour (`Transform`).
+pub struct Transform {
+    pub name: str
+    pub description: Option<str> = .None
+    pub version: Option<str> = .None
+    /// Restrict to these adapter names; `.None` is every adapter.
+    pub adapters: Option<Vec<str>> = .None
+    pub on_request: Option<fn(RequestContext) -> Result<RequestContext, str>> = .None
+    pub on_response: Option<fn(ResponseContext) -> Result<ResponseContext, str>> = .None
+    pub on_telemetry: Option<fn(TelemetryContext) -> Result<(), str>> = .None
+    pub on_session: Option<fn(SessionContext) -> Result<SessionContext, str>> = .None
+    /// Reserved; not yet called by the pipeline (as upstream).
+    pub on_tool_use: Option<fn(OpaqueContext) -> Result<OpaqueContext, str>> = .None
+    /// Reserved; not yet called by the pipeline (as upstream).
+    pub on_tool_result: Option<fn(OpaqueContext) -> Result<OpaqueContext, str>> = .None
+    /// Reserved; not yet called by the pipeline (as upstream).
+    pub on_error: Option<fn(OpaqueContext) -> Result<OpaqueContext, str>> = .None
+}
+
+/// A hook that failed; the pipeline kept the previous context.
+pub struct HookFailure {
+    pub transform: str
+    /// `"onRequest"`, `"onResponse"`, `"onTelemetry"`, `"onSession"`, ...
+    pub hook: str
+    pub message: str
+}
+
+/// The line upstream writes to stderr for a failed hook.
+pub fn HookFailure.log_line(f: HookFailure) -> str {
+    "[PLUGIN] Transform \"${f.transform}\" threw in ${f.hook}: ${f.message}"
+}
+
+/// Whether `t` applies to `adapter_name` (no list means every adapter).
+pub fn Transform.applies_to(t: Transform, adapter_name: str) -> bool {
+    let .Some(list) = t.adapters else { return true }
+    list.contains(adapter_name)
+}
+
+/// `buildPipeline(adapterTransforms, pluginTransforms)`: built-ins first.
+pub fn build_pipeline(adapter_transforms: Vec<Transform>, plugin_transforms: Vec<Transform>) -> Vec<Transform> {
+    let out = adapter_transforms.clone()
+    for t in plugin_transforms {
+        out.push(t.clone())
+    }
+    out
+}
+
+/// `runTransformHook(transforms, "onRequest", ctx, adapterName)`.
+pub fn run_request_hook(transforms: [Transform], move ctx: RequestContext, adapter_name: str, mut failures: Vec<HookFailure>) -> RequestContext {
+    let acc = ctx
+    for t in transforms {
+        let .Some(f) = t.on_request else { continue }
+        if !t.applies_to(adapter_name) {
+            continue
+        }
+        match move f(acc) {
+            .Ok(next) => { acc = next.clone() },
+            .Err(e) => failures.push(HookFailure { transform: t.name.clone(), hook: "onRequest", message: e.clone() }),
+        }
+    }
+    acc
+}
+
+/// `runTransformHook(transforms, "onResponse", ctx, adapterName)`.
+pub fn run_response_hook(transforms: [Transform], move ctx: ResponseContext, adapter_name: str, mut failures: Vec<HookFailure>) -> ResponseContext {
+    let acc = ctx
+    for t in transforms {
+        let .Some(f) = t.on_response else { continue }
+        if !t.applies_to(adapter_name) {
+            continue
+        }
+        match move f(acc) {
+            .Ok(next) => { acc = next.clone() },
+            .Err(e) => failures.push(HookFailure { transform: t.name.clone(), hook: "onResponse", message: e.clone() }),
+        }
+    }
+    acc
+}
+
+/// `runTransformHook(transforms, "onSession", ctx, adapterName)`.
+pub fn run_session_hook(transforms: [Transform], move ctx: SessionContext, adapter_name: str, mut failures: Vec<HookFailure>) -> SessionContext {
+    let acc = ctx
+    for t in transforms {
+        let .Some(f) = t.on_session else { continue }
+        if !t.applies_to(adapter_name) {
+            continue
+        }
+        match move f(acc) {
+            .Ok(next) => { acc = next.clone() },
+            .Err(e) => failures.push(HookFailure { transform: t.name.clone(), hook: "onSession", message: e.clone() }),
+        }
+    }
+    acc
+}
+
+/// `runObserveHook(transforms, "onTelemetry", ctx, adapterName)`: every
+/// matching transform runs; results are ignored.
+pub fn run_telemetry_hook(transforms: [Transform], ctx: TelemetryContext, adapter_name: str, mut failures: Vec<HookFailure>) {
+    for t in transforms {
+        let .Some(f) = t.on_telemetry else { continue }
+        if !t.applies_to(adapter_name) {
+            continue
+        }
+        if f(ctx) is .Err(e) {
+            failures.push(HookFailure { transform: t.name.clone(), hook: "onTelemetry", message: e.clone() })
+        }
+    }
+}
+
+// ---- transforms/registry.ts ----
+
+/// `getAdapterTransforms(adapterName)` (transforms/registry.ts): keyed by
+/// the adapter's base name; unknown names get none.
+pub fn get_adapter_transforms(adapter_name: str) -> Vec<Transform> {
+    let n = adapter_name
+    if n == "opencode" || n == "openai" || n == "jcode" || n == "letta" {
+        return [opencode_core_transform()]
+    }
+    if n == "codex" {
+        return [opencode_core_transform(), codex_force_passthrough_transform()]
+    }
+    if n == "zed" {
+        return [opencode_core_transform(), zed_core_transform()]
+    }
+    if n == "crush" {
+        return [scoped("crush-core", "crush", crush_core)]
+    }
+    if n == "droid" {
+        return [scoped("droid-core", "droid", droid_core)]
+    }
+    if n == "pi" {
+        return [scoped("pi-core", "pi", pi_core)]
+    }
+    if n == "prime" {
+        return [scoped("prime-core", "prime", prime_core)]
+    }
+    if n == "forgecode" {
+        return [scoped("forgecode-core", "forgecode", forgecode_core)]
+    }
+    if n == "passthrough" {
+        return [scoped("passthrough-core", "passthrough", passthrough_core)]
+    }
+    if n == "cherry" {
+        return [scoped("cherry-core", "cherry", cherry_core)]
+    }
+    if n == "claude-code" {
+        return [scoped("claudecode-core", "claude-code", claudecode_core)]
+    }
+    if n == "polytoken" {
+        return [scoped("polytoken-core", "polytoken", polytoken_core)]
+    }
+    []
+}
+
+priv fn scoped(name: str, adapter: str, f: fn(RequestContext) -> Result<RequestContext, str>) -> Transform {
+    Transform { name: name.clone(), adapters: .Some([adapter.clone()]), on_request: .Some(f) }
+}
+
+// ---- transforms/*.ts: the built-in request transforms ----
+
+/// `opencode-core` (transforms/opencode.ts).
+pub fn opencode_core_transform() -> Transform {
+    Transform {
+        name: "opencode-core",
+        adapters: .Some(["opencode", "openai", "jcode", "codex", "letta", "zed"]),
+        on_request: .Some(opencode_core),
+    }
+}
+
+priv fn opencode_core(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.blocked_tools = str_vec(BLOCKED_BUILTIN_TOOLS)
+    c.incompatible_tools = str_vec(CLAUDE_CODE_ONLY_TOOLS)
+    c.allowed_mcp_tools = allowed_mcp_tools()
+    c.core_tool_names = .Some(opencode_core_tool_names())
+    c.passthrough = .Some(resolve_passthrough(ctx.env, true))
+    let agents = opencode_sdk_agents(ctx.body, allowed_mcp_tools())
+    let names = agents.keys()
+    c.sdk_hooks = if names.is_empty() { .None } else { .Some(SdkHooks { task_agent_names: names.clone() }) }
+    if !names.is_empty() {
+        let hint = agent_name_hint(names)
+        if ctx.system_context is .Some(s) {
+            c.system_context = .Some("$s\n\n$hint")
+        } else {
+            c.system_context = .Some(hint)
+        }
+    }
+    c.sdk_agents = agents
+    c.supports_thinking = true
+    c.should_track_file_changes = false
+    c.file_change_mapper = .Some(.OpenCode)
+    .Ok(c)
+}
+
+/// `codex-force-passthrough` (transforms/codex.ts).
+pub fn codex_force_passthrough_transform() -> Transform {
+    scoped("codex-force-passthrough", "codex", codex_force_passthrough)
+}
+
+priv fn codex_force_passthrough(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.passthrough = .Some(true)
+    c.core_tool_names = .None
+    .Ok(c)
+}
+
+/// `zed-core` (transforms/zed.ts).
+pub fn zed_core_transform() -> Transform {
+    scoped("zed-core", "zed", zed_core)
+}
+
+priv fn zed_core(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.core_tool_names = .None
+    c.setting_sources = .Some([])
+    c.should_track_file_changes = false
+    c.file_change_mapper = .None
+    .Ok(c)
+}
+
+priv fn passthrough_core(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.blocked_tools = []
+    c.incompatible_tools = []
+    c.allowed_mcp_tools = mcp_file_tools("litellm")
+    c.sdk_agents = AgentDefs.new()
+    c.passthrough = .Some(true)
+    c.prefers_streaming = .Some(prop_true(ctx.body, "stream"))
+    .Ok(c)
+}
+
+priv fn claudecode_core(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.blocked_tools = str_vec(BLOCKED_BUILTIN_TOOLS)
+    c.incompatible_tools = str_vec(CLAUDE_CODE_ONLY_TOOLS)
+    c.allowed_mcp_tools = allowed_mcp_tools()
+    c.core_tool_names = .Some(claude_code_core_tool_names())
+    c.passthrough = .Some(resolve_passthrough(ctx.env, true))
+    c.supports_thinking = true
+    c.should_track_file_changes = false
+    c.file_change_mapper = .Some(.ClaudeCode)
+    .Ok(c)
+}
+
+priv fn crush_core(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.blocked_tools = str_vec(BLOCKED_BUILTIN_TOOLS)
+    c.incompatible_tools = str_vec(CLAUDE_CODE_ONLY_TOOLS)
+    c.allowed_mcp_tools = mcp_file_tools("crush")
+    c.sdk_agents = AgentDefs.new()
+    c.supports_thinking = true
+    c.file_change_mapper = .Some(.Crush)
+    .Ok(c)
+}
+
+priv fn droid_core(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.blocked_tools = str_vec(BLOCKED_BUILTIN_TOOLS)
+    c.incompatible_tools = str_vec(CLAUDE_CODE_ONLY_TOOLS)
+    c.allowed_mcp_tools = mcp_file_tools("droid")
+    c.sdk_agents = AgentDefs.new()
+    c.passthrough = .Some(resolve_passthrough(ctx.env, false))
+    c.leaks_cwd_via_system_reminder = true
+    .Ok(c)
+}
+
+priv fn pi_core(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.blocked_tools = str_vec(BLOCKED_BUILTIN_TOOLS)
+    c.incompatible_tools = str_vec(CLAUDE_CODE_ONLY_TOOLS)
+    c.allowed_mcp_tools = mcp_file_tools("pi")
+    c.sdk_agents = AgentDefs.new()
+    c.passthrough = .Some(resolve_passthrough(ctx.env, true))
+    c.supports_thinking = true
+    c.file_change_mapper = .Some(.Pi)
+    .Ok(c)
+}
+
+priv fn prime_core(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.blocked_tools = str_vec(BLOCKED_BUILTIN_TOOLS)
+    c.incompatible_tools = str_vec(CLAUDE_CODE_ONLY_TOOLS)
+    c.allowed_mcp_tools = mcp_file_tools("prime")
+    c.sdk_agents = AgentDefs.new()
+    c.passthrough = .Some(resolve_passthrough(ctx.env, true))
+    c.supports_thinking = true
+    c.file_change_mapper = .Some(.Prime)
+    .Ok(c)
+}
+
+priv fn forgecode_core(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.blocked_tools = str_vec(BLOCKED_BUILTIN_TOOLS)
+    c.incompatible_tools = str_vec(CLAUDE_CODE_ONLY_TOOLS)
+    c.allowed_mcp_tools = mcp_file_tools("forgecode")
+    c.sdk_agents = AgentDefs.new()
+    c.file_change_mapper = .Some(.ForgeCode)
+    .Ok(c)
+}
+
+priv fn cherry_core(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.blocked_tools = cherry_blocked_builtin_tools()
+    c.incompatible_tools = cherry_incompatible_tools()
+    c.allowed_mcp_tools = str_vec(CHERRY_WEB_TOOLS)
+    c.core_tool_names = .Some([])
+    c.passthrough = .Some(false)
+    c.hides_internal_tools = .Some(true)
+    c.supports_thinking = false
+    c.should_track_file_changes = false
+    .Ok(c)
+}
+
+priv fn polytoken_core(ctx: RequestContext) -> Result<RequestContext, str> {
+    let c = ctx.clone()
+    c.blocked_tools = []
+    c.incompatible_tools = []
+    c.allowed_mcp_tools = []
+    c.core_tool_names = .Some([])
+    c.passthrough = .Some(true)
+    c.sdk_agents = AgentDefs.new()
+    c.sdk_hooks = .None
+    c.supports_thinking = true
+    c.should_track_file_changes = false
+    c.file_change_mapper = .None
+    .Ok(c)
+}

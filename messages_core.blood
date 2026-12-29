@@ -1,0 +1,537 @@
+namespace blood_meridian.adapters
+
+// Port of upstream src/proxy/messages.ts: message parsing and normalisation.
+// Pure functions over parsed JSON (`std.json.Value`).
+
+/// `HASH_IGNORED_BLOCK_TYPES` (messages.ts): blocks that contribute nothing to
+/// the lineage hash.
+pub const HASH_IGNORED_BLOCK_TYPES: [str; 2] = ["thinking", "redacted_thinking"]
+
+/// `HASH_HANDLED_BLOCK_TYPES` (messages.ts).
+pub const HASH_HANDLED_BLOCK_TYPES: [str; 3] = ["text", "tool_use", "tool_result"]
+
+/// `HASH_SERIALIZED_BLOCK_TYPES` (messages.ts): serialised whole by the fallback.
+pub const HASH_SERIALIZED_BLOCK_TYPES: [str; 11] = [
+    "image",
+    "document",
+    "search_result",
+    "server_tool_use",
+    "web_search_tool_result",
+    "web_fetch_tool_result",
+    "code_execution_tool_result",
+    "bash_code_execution_tool_result",
+    "text_editor_code_execution_tool_result",
+    "tool_search_tool_result",
+    "container_upload",
+]
+
+/// `MULTIMODAL_TYPES` (messages.ts).
+pub const MULTIMODAL_TYPES: [str; 3] = ["image", "document", "file"]
+
+priv fn in_list(xs: [str], s: str) -> bool {
+    for x in xs {
+        if x == s {
+            return true
+        }
+    }
+    false
+}
+
+/// `stripCacheControlForHashing` (messages.ts): shallow on objects, mapped
+/// over arrays, primitives unchanged.
+pub fn strip_cache_control_for_hashing(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(strip_cache_control_for_hashing(items[i]))
+            }
+            jlist(move out)
+        },
+        .Object { .. } => without_prop(v, "cache_control"),
+        _ => v.clone(),
+    }
+}
+
+/// `normalizeContent(content)` (messages.ts). `.None` is `undefined`.
+///
+/// Upstream quirk kept: a `null` element of an array reaches `block.type` and
+/// throws a `TypeError` in JavaScript; here it serialises as `null` instead.
+pub fn normalize_content(content: Option<std.json.Value>) -> str {
+    let .Some(c) = content else { return "undefined" }
+    match c {
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                let block = items[i]
+                let ty = str_prop(block, "type")
+                if ty is .Some(t) && in_list(HASH_IGNORED_BLOCK_TYPES, t) {
+                    continue
+                }
+                parts.push(normalize_block(block, ty))
+            }
+            std.text.join(parts, "\n")
+        },
+        _ => js_to_string(c),
+    }
+}
+
+priv fn normalize_block(block: std.json.Value, ty: Option<str>) -> str {
+    let t = ty ?? ""
+    if t == "text" && js_truthy(prop(block, "text")) {
+        return js_string_of(prop(block, "text"))
+    }
+    if t == "tool_use" {
+        let s: str = "tool_use:"
+        s.push(js_string_of(prop(block, "id")))
+        s.push(":")
+        s.push(js_string_of(prop(block, "name")))
+        s.push(":")
+        s.push(js_stringify_opt(prop(block, "input")))
+        return s
+    }
+    if t == "tool_result" {
+        let s: str = "tool_result:"
+        s.push(js_string_of(prop(block, "tool_use_id")))
+        s.push(":")
+        let inner = prop(block, "content")
+        if inner is .Some(x) && x is .Str(text) {
+            s.push(text)
+        } else if inner is .Some(x) {
+            s.push(js_stringify(strip_cache_control_for_hashing(x)))
+        } else {
+            s.push("undefined")
+        }
+        return s
+    }
+    js_stringify(strip_cache_control_for_hashing(block))
+}
+
+/// `extractAdvisorModel(tools)` (messages.ts).
+pub fn extract_advisor_model(tools: std.json.Value) -> Option<str> {
+    let .List { items } = tools else { return .None }
+    for i in 0..items.len() {
+        let t = items[i]
+        if !is_object_like(t) {
+            continue
+        }
+        if str_prop(t, "type") is .Some(ty) && ty.starts_with("advisor_") {
+            if str_prop(t, "model") is .Some(m) && !m.is_empty() {
+                return .Some(m)
+            }
+        }
+    }
+    .None
+}
+
+/// `stripAdvisorTools(tools)` (messages.ts).
+pub fn strip_advisor_tools(tools: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for t in tools {
+        if is_object_like(t) && str_prop(t, "type") is .Some(ty) && ty.starts_with("advisor_") {
+            continue
+        }
+        out.push(t.clone())
+    }
+    out
+}
+
+priv fn role_is(m: std.json.Value, want: str) -> bool {
+    prop_is(m, "role", want)
+}
+
+/// `getLastUserMessage(messages)` (messages.ts): the current user turn.
+pub fn get_last_user_message(messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let n = messages.len()
+    if n == 0 {
+        return []
+    }
+    if !role_is(messages[n - 1], "user") {
+        let i = n
+        while i > 0 {
+            i -= 1
+            if role_is(messages[i], "user") {
+                return [messages[i].clone()]
+            }
+        }
+        return [messages[n - 1].clone()]
+    }
+    let start: u64 = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        if role_is(messages[i], "assistant") {
+            start = i + 1
+            break
+        }
+    }
+    let tail: Vec<std.json.Value> = []
+    for j in start..n {
+        if role_is(messages[j], "user") {
+            tail.push(messages[j].clone())
+        }
+    }
+    if tail.is_empty() {
+        return [messages[n - 1].clone()]
+    }
+    if tail.len() == 1 {
+        return tail
+    }
+    let content: Vec<std.json.Value> = []
+    for m in tail {
+        let c = prop(m, "content")
+        if c is .Some(x) && x is .Str(text) {
+            content.push(obj([("type", jstr("text")), ("text", jstr(text))]))
+        } else if c is .Some(x) && x is .List { items } {
+            for k in 0..items.len() {
+                content.push(items[k].clone())
+            }
+        } else if c is .Some(x) && !(x is .Null) {
+            content.push(x.clone())
+        }
+    }
+    [obj([("role", jstr("user")), ("content", jlist(move content))])]
+}
+
+/// `REPLAY_CONTEXT_OPEN` (messages.ts).
+pub const REPLAY_CONTEXT_OPEN: str = "<conversation_history>\n"
+
+/// `REPLAY_CONTEXT_CLOSE` (messages.ts).
+pub const REPLAY_CONTEXT_CLOSE: str = "\n</conversation_history>\n\nThe above is a replay of your prior conversation with this user — the original session could not be resumed. It is context only: do not continue or imitate its transcript format, do not write \"[Assistant: ...]\" markers, and never invent tool output — use your actual tools when action is needed. Respond only as the assistant to the user's message below.\n\n"
+
+/// One flattened turn handed to `frameReplayTurns`.
+pub struct ReplayTurn {
+    pub role: str
+    pub text: str
+}
+
+priv fn join_turns(turns: [ReplayTurn], from: u64, to: u64) -> str {
+    let parts: Vec<str> = []
+    for i in from..to {
+        parts.push(turns[i].text.clone())
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// `frameReplayTurns(turns)` (messages.ts).
+pub fn frame_replay_turns(turns: Vec<ReplayTurn>) -> str {
+    let kept: Vec<ReplayTurn> = []
+    for t in turns {
+        if !t.text.is_empty() {
+            kept.push(ReplayTurn { role: t.role.clone(), text: t.text.clone() })
+        }
+    }
+    let n = kept.len()
+    let joined = join_turns(kept, 0, n)
+    if n < 2 {
+        return joined
+    }
+    let last_assistant: Option<u64> = .None
+    let i = n
+    while i > 0 {
+        i -= 1
+        if kept[i].role == "assistant" {
+            last_assistant = .Some(i)
+            break
+        }
+    }
+    let cur_start = if last_assistant is .Some(a) { a + 1 } else { 0 }
+    if cur_start >= n {
+        return joined
+    }
+    if cur_start == 0 {
+        return join_turns(kept, 0, n)
+    }
+    let out: str = REPLAY_CONTEXT_OPEN
+    out.push(join_turns(kept, 0, cur_start))
+    out.push(REPLAY_CONTEXT_CLOSE)
+    out.push(join_turns(kept, cur_start, n))
+    out
+}
+
+/// `stripNonStandardStreamFields(event)` (messages.ts): drops
+/// `context_management` from the event and from its `delta`.
+pub fn strip_non_standard_stream_fields(event: std.json.Value) -> std.json.Value {
+    if !is_object_like(event) || event is .List { .. } {
+        return event.clone()
+    }
+    let e = without_prop(event, "context_management")
+    if prop(event, "delta") is .Some(d) && d is .Object { .. } {
+        return with_prop(e, "delta", without_prop(d, "context_management"))
+    }
+    if event.get_view("context_management").is_none() {
+        return event.clone()
+    }
+    e
+}
+
+priv fn message_content_of(entry: std.json.Value) -> Option<std.json.Value> {
+    if prop(entry, "message") is .Some(m) {
+        return prop(m, "content")
+    }
+    .None
+}
+
+/// `consolidateMultimodalOntoLastUser(structured)` (messages.ts). Each entry
+/// is an object with a `message.content`.
+pub fn consolidate_multimodal_onto_last_user(structured: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let n = structured.len()
+    let target: Option<u64> = .None
+    let i = n
+    while i > 0 {
+        i -= 1
+        if message_content_of(structured[i]) is .Some(c) && c is .List { .. } {
+            target = .Some(i)
+            break
+        }
+    }
+    let .Some(ti) = target else { return structured.clone() }
+    let carried: Vec<std.json.Value> = []
+    let result: Vec<std.json.Value> = []
+    for j in 0..n {
+        let entry = structured[j]
+        let content = message_content_of(entry)
+        let .Some(c) = content else {
+            result.push(entry.clone())
+            continue
+        }
+        if j == ti || !(c is .List { .. }) {
+            result.push(entry.clone())
+            continue
+        }
+        let all = items_of(c)
+        let kept: Vec<std.json.Value> = []
+        for b in all {
+            if is_object_like(b) && str_prop(b, "type") is .Some(t) && in_list(MULTIMODAL_TYPES, t) {
+                carried.push(b.clone())
+            } else {
+                kept.push(b.clone())
+            }
+        }
+        if kept.len() == all.len() {
+            result.push(entry.clone())
+            continue
+        }
+        let msg = prop(entry, "message") ?? .Null
+        result.push(with_prop(entry, "message", with_prop(msg, "content", jlist(move kept))))
+    }
+    if carried.is_empty() {
+        return structured.clone()
+    }
+    let tentry = result[ti].clone()
+    let existing = items_of(message_content_of(tentry) ?? .Null)
+    let seen: Set<str> = []
+    for b in existing {
+        seen.insert(js_stringify(b))
+    }
+    let merged = existing.clone()
+    for b in carried {
+        let key = js_stringify(b)
+        if seen.contains(key) {
+            continue
+        }
+        seen.insert(key)
+        merged.push(b.clone())
+    }
+    let tmsg = prop(tentry, "message") ?? .Null
+    let replaced = with_prop(tentry, "message", with_prop(tmsg, "content", jlist(move merged)))
+    let out: Vec<std.json.Value> = []
+    for j in 0..result.len() {
+        out.push(if j == ti { replaced.clone() } else { result[j].clone() })
+    }
+    out
+}
+
+/// `ToolCallInfo` (messages.ts).
+pub struct ToolCallInfo {
+    pub name: str
+    pub target: Option<str>
+    pub content_summary: Option<str>
+}
+
+/// `TOOL_TARGET_KEYS` (messages.ts), in priority order.
+pub const TOOL_TARGET_KEYS: [str; 8] = ["filePath", "file_path", "path", "command", "code", "pattern", "query", "url"]
+
+priv const TOOL_TARGET_MAX: u64 = 80
+priv const CONTENT_SUMMARY_MAX: u64 = 120
+
+/// `normalizeTarget(value)` (messages.ts).
+pub fn normalize_target(value: str) -> Option<str> {
+    let collapsed = js_collapse_space(value)
+    if collapsed.is_empty() {
+        return .None
+    }
+    if js_len16(collapsed) > TOOL_TARGET_MAX {
+        let out = js_slice16_prefix(collapsed, TOOL_TARGET_MAX - 3)
+        out.push("...")
+        return .Some(out)
+    }
+    .Some(collapsed)
+}
+
+/// `summarizeContent(value)` (messages.ts).
+pub fn summarize_content(value: Option<std.json.Value>) -> Option<str> {
+    let .Some(v) = value else { return .None }
+    let .Str(s) = v else { return .None }
+    if s.is_empty() {
+        return .None
+    }
+    let collapsed = js_collapse_space(s)
+    if collapsed.is_empty() {
+        return .None
+    }
+    if js_len16(collapsed) > CONTENT_SUMMARY_MAX {
+        let out = js_slice16_prefix(collapsed, CONTENT_SUMMARY_MAX)
+        out.push("...")
+        return .Some(out)
+    }
+    .Some(collapsed)
+}
+
+/// `editReplacementText(rec)` (messages.ts): the first of `new_string`,
+/// `newString`, `new_text`, `newText` that is neither null nor undefined.
+pub fn edit_replacement_text(rec: Option<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(r) = rec else { return .None }
+    for k in ["new_string", "newString", "new_text", "newText"] {
+        if prop(r, k) is .Some(x) && !(x is .Null) {
+            return .Some(x)
+        }
+    }
+    .None
+}
+
+/// `extractContentSummary(name, input)` (messages.ts).
+pub fn extract_content_summary(name: str, input: Option<std.json.Value>) -> Option<str> {
+    let .Some(rec) = input else { return .None }
+    if !is_object_like(rec) {
+        return .None
+    }
+    let lower = js_lower(name)
+    if lower == "edit" {
+        return summarize_content(edit_replacement_text(.Some(rec.clone())))
+    }
+    if lower == "write" {
+        return summarize_content(prop(rec, "content"))
+    }
+    if lower == "multiedit" {
+        let .Some(edits) = array_prop(rec, "edits") else { return .None }
+        if edits.is_empty() {
+            return .None
+        }
+        let first = edits[0]
+        let first_rec: Option<std.json.Value> = if is_object_like(first) { .Some(first.clone()) } else { .None }
+        let .Some(fs) = summarize_content(edit_replacement_text(first_rec)) else { return .None }
+        if edits.len() > 1 {
+            let out: str = ""
+            std.text.push_u64(mut out, edits.len())
+            out.push(" edits; first: ")
+            out.push(fs)
+            return .Some(out)
+        }
+        return .Some(fs)
+    }
+    .None
+}
+
+/// `buildToolUseIndex(messages)` (messages.ts): every assistant `tool_use`
+/// block by id. A repeated id keeps its first position and takes the last
+/// call's info, as `Map.set` does.
+pub fn build_tool_use_index(messages: Vec<std.json.Value>) -> Map<str, ToolCallInfo> {
+    let index: Map<str, ToolCallInfo> = Map.new()
+    for m in messages {
+        if !role_is(m, "assistant") {
+            continue
+        }
+        let .Some(blocks) = array_prop(m, "content") else { continue }
+        for block in blocks {
+            if !prop_is(block, "type", "tool_use") || !js_truthy(prop(block, "id")) {
+                continue
+            }
+            let .Some(name) = str_prop(block, "name") else { continue }
+            let input = prop(block, "input")
+            let target: Option<str> = .None
+            if input is .Some(inp) && is_object_like(inp) {
+                for key in TOOL_TARGET_KEYS {
+                    if str_prop(inp, key) is .Some(v) && !v.is_empty() {
+                        target = normalize_target(v)
+                        if target.is_some() {
+                            break
+                        }
+                    }
+                }
+            }
+            let id = js_string_of(prop(block, "id"))
+            let summary = extract_content_summary(name, input)
+            index.insert(id, ToolCallInfo { name, target, content_summary: summary })
+        }
+    }
+    index
+}
+
+/// `describeToolCall(info)` (messages.ts).
+pub fn describe_tool_call(info: ToolCallInfo) -> str {
+    let head: str = "your "
+    head.push(info.name)
+    if info.target is .Some(t) {
+        head.push(" ")
+        head.push(t)
+    }
+    let out: str = "["
+    out.push(head)
+    if info.content_summary is .Some(s) {
+        out.push(" → \"")
+        out.push(s)
+        out.push("\"")
+    }
+    out.push("]")
+    out
+}
+
+/// `TRANSPORT_HEADER_BLOCK` (messages.ts):
+/// `/^\s*x-anthropic-[a-z0-9-]*header\s*:/i`.
+pub fn is_transport_header_block(text: str) -> bool {
+    let at = js_skip_space(text, 0)
+    if !starts_with_ci_at(text, at, "x-anthropic-") {
+        return false
+    }
+    let from = at + 12
+    let end = from
+    while end < text.len() {
+        let c = text.byte(end)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok {
+            break
+        }
+        end += 1
+    }
+    // The class also matches `header`, so the run must end in it: nothing in
+    // the class can follow it before `\s*:`.
+    if end < from + 6 || !starts_with_ci_at(text, end - 6, "header") {
+        return false
+    }
+    let after = js_skip_space(text, end)
+    after < text.len() && text.byte(after) == ':'
+}
+
+/// `extractSystemText(system)` (messages.ts). `.None` is `undefined`.
+pub fn extract_system_text(system: Option<std.json.Value>) -> str {
+    let .Some(s) = system else { return "" }
+    if s is .Str(text) {
+        return text.clone()
+    }
+    let .List { items } = s else { return "" }
+    let parts: Vec<str> = []
+    for i in 0..items.len() {
+        let b = items[i]
+        if !prop_is(b, "type", "text") {
+            continue
+        }
+        let .Some(t) = str_prop(b, "text") else { continue }
+        if t.is_empty() || is_transport_header_block(t) {
+            continue
+        }
+        parts.push(t)
+    }
+    std.text.join(parts, "\n")
+}
