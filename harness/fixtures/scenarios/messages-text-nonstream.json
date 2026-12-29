@@ -1,0 +1,97 @@
+{
+  "name": "messages-text-nonstream",
+  "description": "Non-streaming reply; usage comes from the SDK assistant message.",
+  "sources": [
+    "integration.test.ts :: Integration: Non-stream usage propagation › forwards input/output tokens from the SDK assistant message"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-text-nonstream"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "stream": false,
+        "messages": [
+          {
+            "role": "user",
+            "content": "ping"
+          }
+        ]
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "f0e04ed0-53f8-4a19-8c38-cf9d46a00d97",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_fc07ee01-36b1-44db-8c96-069b836cb93e",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Done."
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "79a4c309-29e4-4b7c-8df3-7dd4423a3d0b",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Done.",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "3baeb48f-812f-4c6c-8fac-6080aeb5b778",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ]
+}

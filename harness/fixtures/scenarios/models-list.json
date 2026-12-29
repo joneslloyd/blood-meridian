@@ -1,0 +1,19 @@
+{
+  "name": "models-list",
+  "description": "GET /v1/models.",
+  "sources": [
+    "proxy-openai-compat.test.ts :: /v1/models"
+  ],
+  "requests": [
+    {
+      "method": "GET",
+      "path": "/v1/models",
+      "headers": {
+        "x-request-id": "harness-req-models"
+      }
+    }
+  ],
+  "cli": [
+    {}
+  ]
+}

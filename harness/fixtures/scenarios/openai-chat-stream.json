@@ -1,0 +1,181 @@
+{
+  "name": "openai-chat-stream",
+  "description": "POST /v1/chat/completions, streaming: chat.completion.chunk SSE.",
+  "sources": [
+    "proxy-openai-compat.test.ts :: POST /v1/chat/completions — streaming",
+    "claude-executable-settings.test.ts :: SDK mock event list"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-openai-stream"
+      },
+      "body": {
+        "model": "claude-haiku-4-5-20251001",
+        "max_tokens": 50,
+        "stream": true,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hi"
+          }
+        ]
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "a6e87fe8-842b-4cad-8139-1d05eefc063f",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_start",
+              "message": {
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "claude-sonnet-4-5-20250929",
+                "stop_reason": null,
+                "usage": {
+                  "input_tokens": 10,
+                  "output_tokens": 0
+                }
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "84956971-de74-477b-872b-41174dd656b9",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_start",
+              "index": 0,
+              "content_block": {
+                "type": "text",
+                "text": ""
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "53e1edbe-43c5-4a46-8857-53c8964a933b",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_delta",
+              "index": 0,
+              "delta": {
+                "type": "text_delta",
+                "text": "Hello!"
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "a23d6b42-7131-4f1b-860b-e708cdbbff9a",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_stop",
+              "index": 0
+            },
+            "parent_tool_use_id": null,
+            "uuid": "cd39083c-5a5b-4bb8-8581-40edfbc8aab7",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_delta",
+              "delta": {
+                "stop_reason": "end_turn"
+              },
+              "usage": {
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "3b0827f4-4f40-4c46-815b-0f835c192fa1",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_stop"
+            },
+            "parent_tool_use_id": null,
+            "uuid": "8f8c7694-9647-4e82-8ed5-945dd70f825b",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_9039fbe4-b927-48dc-8ad5-4d127a11a814",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello!"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "54499ed4-17a2-4974-8753-1ff0c99b9744",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello!",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "be4b4b7e-cd37-4627-8b3f-f1fd8854f4b4",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ]
+}

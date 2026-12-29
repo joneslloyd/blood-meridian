@@ -1,0 +1,18 @@
+{
+  "name": "blood-meridian-harness",
+  "private": true,
+  "type": "module",
+  "description": "Differential test harness: Meridian vs Blood Meridian against a stub claude CLI.",
+  "scripts": {
+    "setup": "bun setup.ts",
+    "extract": "bun fixtures/extract.ts",
+    "extract:check": "bun fixtures/extract.ts --check",
+    "test": "bun run.ts",
+    "self-check": "bun run.ts --self-check",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "1.3.11",
+    "typescript": "5.9.3"
+  }
+}

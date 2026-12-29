@@ -1,0 +1,22 @@
+{
+  "name": "malformed-json",
+  "description": "A truncated JSON body is rejected with 400 before any CLI spawn.",
+  "sources": [
+    "proxy-openai-compat.test.ts :: rejects $label before calling the SDK (truncated JSON)",
+    "error-telemetry-profile.test.ts :: does not fabricate account telemetry for rejected malformed JSON"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-malformed"
+      },
+      "rawBody": "{ not json"
+    }
+  ],
+  "cli": [
+    {}
+  ]
+}

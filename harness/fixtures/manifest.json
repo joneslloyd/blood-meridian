@@ -1,0 +1,31 @@
+{
+  "upstream": "meridian-v1.101.0 f2e23cc7470ea2ea6bee24aa0896bcc3411941f7",
+  "scenarios": [
+    "messages-text-stream",
+    "messages-text-nonstream",
+    "messages-tool-loop",
+    "messages-session-resume",
+    "passthrough-thinking-stream",
+    "passthrough-thinking-nonstream",
+    "rate-limit-nonstream",
+    "rate-limit-stream",
+    "openai-chat-nonstream",
+    "openai-chat-stream",
+    "claude-code-request",
+    "models-list",
+    "malformed-json"
+  ],
+  "upstreamFiles": {
+    "src/__tests__/claude-code-cwd-note.test.ts": "11f4512d038d008973a00abf6fa9e4854fe8d3358bca47ba14b02611b9ea818a",
+    "src/__tests__/claude-executable-settings.test.ts": "b031199051935bd974e1390de65365a3dc6fd8315cd3923b5d240a7500d49b91",
+    "src/__tests__/error-telemetry-profile.test.ts": "a091768fcb1fc19b5cf6ca1d9946238bff9a8e7513d5cde0f2516cace02d0ef0",
+    "src/__tests__/fixtures/claude-code-request.json": "137128afd627dc26cf7736208bf7a7482c4c259eaa55d72d81ec4fb7d71dd436",
+    "src/__tests__/fixtures/client-headers.json": "8354e3203cf88185c24987e177f1e26d8e7820ea5bb3f5b994dad2b12504eb82",
+    "src/__tests__/fixtures/opencode-request.json": "73d742469c88b781b13ede8e57ad47f99838ac9311ae714ec0af8322bdcac7fd",
+    "src/__tests__/helpers.ts": "6b5ba0b30f213514514738abd0d0c9e0226dccef2529903b3a4352685015bce3",
+    "src/__tests__/integration.test.ts": "d4ea1775427c3e9826a915a8e98afa2579e2197240d7053ec279bb601e36805a",
+    "src/__tests__/proxy-openai-compat.test.ts": "d0cc0e0f77be3c27d8ff315b4b77954b1ab316d9c1ab5ec7de85b26293b09bf4",
+    "src/__tests__/proxy-passthrough-thinking.test.ts": "48f262b2da880cf0e67e47512a0864b7ac374e3ff437d964341a17847724a865",
+    "src/__tests__/proxy-session-resume.test.ts": "5ea6e5c8da396b73762c749c4e0c4de97c623456040899d797577574d7350fa8"
+  }
+}

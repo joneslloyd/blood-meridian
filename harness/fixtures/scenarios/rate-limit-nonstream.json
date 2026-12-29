@@ -1,0 +1,76 @@
+{
+  "name": "rate-limit-nonstream",
+  "description": "CLI reports a 429 rate limit; non-streamed (429).",
+  "sources": [
+    "error-telemetry-profile.test.ts :: keeps a pinned failure attributed without failover, stream=%s"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-429-n"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 128,
+        "stream": false,
+        "messages": [
+          {
+            "role": "user",
+            "content": "hello"
+          }
+        ]
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "2cade3e7-b0e0-4367-8fdb-52105dc1db9e",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": true,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "429 rate limit reached for this account",
+            "stop_reason": null,
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "c32dd4f3-060c-413e-8aa8-4c2248cb3698",
+            "session_id": "test-session"
+          }
+        ],
+        "exitCode": 1,
+        "stderr": "429 rate limit reached for this account\n"
+      }
+    }
+  ]
+}
