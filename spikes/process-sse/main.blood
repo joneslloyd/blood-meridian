@@ -1,0 +1,303 @@
+/// Feasibility spike: drive long-lived child processes over piped NDJSON while one `http`
+/// reactor serves `POST /turn` (SSE of the child's output) and `GET /ping` concurrently.
+///
+/// Model: the reactor thread owns every socket (`http.BoundServer.run` with an `Exchange`
+/// layer). Each runner task (a `PoolTasks` thread) owns one child and blocks on its stdout.
+/// `POST /turn` queues a job on a channel and answers `Outcome.Pull`; a runner writes the line,
+/// appends each stdout line as an SSE frame to the shared hub, and rings `ServerHandle.wake`,
+/// so the reactor's next turn pulls the frames onto the socket.
+///
+/// Usage: `process_sse PORT RUNNERS TRANSCRIPT INIT_FILE PROGRAM [ARGS...]`. `TRANSCRIPT` and
+/// `INIT_FILE` may be `-` for none. When `INIT_FILE` names a file, each runner writes its
+/// contents to the child first and waits for a `control_response` line.
+namespace process_sse
+
+/// One turn's SSE frames not yet handed to the reactor, and whether the turn has ended.
+pub struct Stream {
+    pub pending: str = "",
+    pub done: bool = false,
+}
+
+/// One `/turn` request for a runner: the flight it feeds and the NDJSON line to write.
+pub struct Job {
+    pub id: u64,
+    pub line: str,
+}
+
+/// The SSE frame for one line of child output.
+pub fn sse_frame(line: str) -> str {
+    "data: $line\n\n"
+}
+
+/// Whether `line` is the last line of a turn: the fake CLI's `"done":true` or the real CLI's
+/// `result` message.
+pub fn ends_turn(line: str) -> bool {
+    line.contains("\"done\":true") || line.contains("\"type\":\"result\"")
+}
+
+/// Appends `frame` to flight `id` and marks it done when `last`.
+pub fn publish(hub: std.sync.Shared<std.sync.Mutex<Map<u64, Stream>>>, id: u64, frame: str, last: bool) {
+    std.sync.Shared.with_mutex(hub) { mut m =>
+        let prev = m.remove(id)
+        let cur = prev ?? Stream {}
+        cur.pending.push(frame)
+        if last { cur.done = true }
+        m.insert(id, move cur)
+    }
+}
+
+/// Splits whole lines off the front of `acc`, keeping the partial tail.
+pub fn take_lines(mut acc: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = acc.len()
+    let rest = loop (at: u64 = 0) {
+        let nl = std.bytes.find_byte(acc, at, n, '\n')
+        if nl == n {
+            break at
+        }
+        let span = std.bytes.Span { off: at.to_u32(), len: (nl - at).to_u32() }
+        let line = std.bytes.to_str(acc.view_span(span)) ?? ""
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+        continue(nl + 1)
+    }
+    acc.consume(rest)
+    out
+}
+
+/// Records raw child stdout bytes in the transcript file, when one is configured.
+pub fn record(path: str, mut log: std.bytes.Bytes, chunk: [u8]) needs { std.sys.Fs } {
+    if path == "-" {
+        return
+    }
+    log.push_bytes(chunk)
+    let v: Vec<u8> = log.view_of().to_vec()
+    std.sys.Fs.write(path, v) ?? ()
+}
+
+/// Reads child stdout until a line satisfies `stop`, returning the lines read.
+/// Fails `IoKind.BrokenPipe` when the child closes stdout first.
+pub fn read_until_control(mut child: std.sys.IoChild, mut acc: std.bytes.Bytes, transcript: str, mut log: std.bytes.Bytes) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines: Vec<str> = []
+    loop {
+        let before = acc.len()
+        let n = child.read_stdout_some(mut acc)?
+        if n == 0 {
+            fail std.sys.io(std.sys.IoKind.BrokenPipe, "child stdout closed during initialize")
+        }
+        record(transcript, mut log, acc.view_of()[before..acc.len()])
+        let got = take_lines(mut acc)
+        let found = false
+        for l in move got {
+            if l.contains("\"type\":\"control_response\"") { found = true }
+            lines.push(l)
+        }
+        if found { break }
+    }
+    lines
+}
+
+/// Serves jobs from `jobs` on `child` until the channel closes or the child fails.
+pub fn serve_jobs(
+    mut child: std.sys.IoChild,
+    tag: u64,
+    hub: std.sync.Shared<std.sync.Mutex<Map<u64, Stream>>>,
+    jobs: std.sync.Channel<Job>,
+    server: http.ServerHandle,
+    transcript: str,
+    init: str,
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let acc = std.bytes.Bytes.with_capacity(65536)
+    let log = std.bytes.Bytes.new()
+    if !init.is_empty() {
+        child.write_all(std.bytes.of_str(init))?
+        let lines = read_until_control(mut child, mut acc, transcript, mut log)?
+        for l in lines {
+            std.sys.Stdio.eprintln("runner $tag init: $l")
+        }
+    }
+    loop {
+        let job = try {
+            jobs.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        std.sys.Stdio.eprintln("runner $tag pid ${child.pid()} takes flight ${job.id}")
+        child.write_all(std.bytes.of_str("${job.line}\n"))?
+        loop {
+            let before = acc.len()
+            let n = child.read_stdout_some(mut acc)?
+            if n == 0 {
+                publish(hub, job.id, "event: error\ndata: child stdout closed\n\n", true)
+                server.wake()
+                fail std.sys.io(std.sys.IoKind.BrokenPipe, "child stdout closed")
+            }
+            record(transcript, mut log, acc.view_of()[before..acc.len()])
+            let got = take_lines(mut acc)
+            let last = false
+            for l in got {
+                let end = ends_turn(l)
+                publish(hub, job.id, sse_frame(l), end)
+                if end { last = true }
+            }
+            server.wake()
+            if last { break }
+        }
+    }
+}
+
+/// Owns one child for the life of the server.
+pub fn runner(
+    argv: Vec<str>,
+    tag: u64,
+    hub: std.sync.Shared<std.sync.Mutex<Map<u64, Stream>>>,
+    jobs: std.sync.Channel<Job>,
+    server: http.ServerHandle,
+    transcript: str,
+    init: str,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    std.sys.Stdio.eprintln("runner $tag spawned pid ${child.pid()}")
+    let failed: Option<std.sys.IoError> = try {
+        serve_jobs(mut child, tag, hub, jobs, server, transcript, init)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    child.abort()
+    if failed is .Some(err) {
+        std.sys.Stdio.eprintln("runner $tag stopped: $err")
+        fail err
+    }
+}
+
+/// The HTTP side: routes, and pulls frames out of the hub on the reactor thread.
+pub layer Turns(hub: std.sync.Shared<std.sync.Mutex<Map<u64, Stream>>>, jobs: std.sync.Channel<Job>): http.Exchange {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/turn", 1)?
+        b.add(.Get, "/ping", 2)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status != 200 {
+            return .Reply(http.Response.status(meta.match_status))
+        }
+        if meta.route_id == 2 {
+            return .Reply(http.Response.text(200, "pong\n"))
+        }
+        let id = next.fetch_add(1, std.sync.Ordering.AcqRel)
+        let line = (std.bytes.to_str(req.body_bytes()) ?? "").trim()
+        std.sync.Shared.with_mutex(hub) { mut m => m.insert(id, Stream {}) }
+        if jobs.try_send(Job { id, line }) is .Err(_) {
+            return .Reply(http.Response.text(503, "busy\n"))
+        }
+        .Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(id) }
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let id = flight.raw()
+        let taken: Option<Stream> = std.sync.Shared.with_mutex(hub) { mut m => m.remove(id) }
+        match taken {
+            .None => http.PullStep.Done,
+            .Some(s) => {
+                out.push_str(s.pending)
+                if s.done {
+                    http.PullStep.Done
+                } else {
+                    std.sync.Shared.with_mutex(hub) { mut m => m.insert(id, Stream {}) }
+                    http.PullStep.Wait
+                }
+            },
+        }
+    }
+}
+
+/// Reads `INIT_FILE`, or nothing for `-`.
+pub fn init_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if path == "-" { "" } else { std.sys.Fs.read_text(path)? }
+}
+
+pub fn run() needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks
+} fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() < 5 {
+        std.sys.Stdio.eprintln("usage: process_sse PORT RUNNERS TRANSCRIPT INIT_FILE PROGRAM [ARGS...]")
+        fail std.sys.io(std.sys.IoKind.Invalid, "usage")
+    }
+    let port = std.num.parse_u64(args[0])?
+    let runners = std.num.parse_u64(args[1])?
+    let transcript = args[2].clone()
+    let init = init_text(args[3])?
+    let argv: Vec<str> = []
+    for i in 4..args.len() { argv.push(args[i].clone()) }
+
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: port.to_u16(), tick_ms: .Some(250) })?
+    let hub = std.sync.Shared.new_mutex<Map<u64, Stream>>(Map.new())
+    let jobs = std.sync.Channel.new<Job>(0)
+    std.sys.Stdio.eprintln("listening on 127.0.0.1:${handle.port()} with $runners runner(s)")
+    let stopped: Option<str> = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..runners {
+            tasks.push_linear(fork {
+                runner(argv, i, hub, jobs, handle, transcript, init) ?? ()
+            })
+        }
+        let served: Option<str> = try {
+            provide { http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, Turns(hub, jobs) } {
+                server.run()?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some("$path: $kind"),
+            err => .Some("route conflict: $err"),
+        }
+        std.sync.Channel.close(jobs)
+        tasks.drain_with { move t => t.join_ok() }
+        served
+    }
+    handle.release()
+    std.sync.Channel.release(move jobs)
+    std.sync.Shared.release_mutex(move hub)
+    if stopped is .Some(why) {
+        fail std.sys.io(std.sys.IoKind.Invalid, why)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run()?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("process_sse: $path: $kind")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("process_sse: failed")
+                1
+            },
+        }
+    }
+}
+
+test "lines split and the tail stays" {
+    let acc = std.bytes.Bytes.new()
+    acc.push_str("{\"a\":1}\n{\"b\":2}\n{\"c\"")
+    let got = take_lines(mut acc)
+    assert got.len() == 2
+    assert got[1] == "{\"b\":2}"
+    assert acc.len() == 4
+}
+
+test "turn ends on done or result" {
+    assert ends_turn("{\"pid\":1,\"done\":true}")
+    assert ends_turn("{\"type\":\"result\",\"subtype\":\"success\"}")
+    assert !ends_turn("{\"type\":\"assistant\"}")
+    assert sse_frame("x") == "data: x\n\n"
+}

@@ -19,6 +19,3 @@ node_modules/
 # Live recordings of the claude CLI. Only cleaned copies under
 # harness/fixtures/recorded/ are ever committed.
 /recordings/
-
-# Orchestrator scratch state (subagent session IDs).
-/.orchestrator/
