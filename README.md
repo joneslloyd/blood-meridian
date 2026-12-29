@@ -18,8 +18,10 @@ Trevor Walker. Blood Meridian is an independent project and is not endorsed by
 Meridian. It follows Meridian; it does not replace it. Bugs in Blood Meridian
 belong here, not upstream.
 
-> **Status: pre-alpha.** Nothing is ported yet. Blood itself is pre-alpha, with
-> no backwards compatibility before 1.0.
+> **Status: pre-alpha.** The binary starts and answers Meridian's health and
+> admin routes, but does not yet serve model requests. Blood itself is
+> pre-alpha, with no backwards compatibility before 1.0. See
+> [`SECURITY.md`](SECURITY.md) for what is unaudited.
 
 ## Why port it
 

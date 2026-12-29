@@ -37,13 +37,14 @@ Each item is done when the harness shows no differences for it:
 | P4 | `/v1/messages` (Anthropic), streaming and non-streaming. | P1, P1c, P2, P3, T1, H1. | running |
 | P5 | OpenAI-compatible endpoints (`/v1/chat/completions`, Responses). | P4. | todo |
 | P6a | Profiles, routing, and rate-limit state as pure logic and file formats; login, token refresh, and usage calls excluded. | C1. | done |
-| P6 | Profiles, auth, and routing: login, token refresh, usage polling, and wiring into requests. | P4, P6a. | todo |
+| P6b | Profile login, token refresh, usage and organisation fetches, Keychain access, and the `meridian profile` commands, as I/O modules tested against a fake server. | P6a. | running |
+| P6 | Profiles, auth, and routing: wiring into requests. | P4, P6a, P6b. | todo |
 | T4a | Telemetry data, pricing, and the telemetry JSON and `/metrics` APIs, as pure logic. | C1. | done |
 | T4b | Server-rendered dashboard pages, as pure rendering. | C1. | done |
 | Z1 | Local time zones from the system's zoneinfo (Blood has no time-zone database), for the dashboard's reset times. | T4b. | done |
 | P7 | Telemetry and dashboard wiring into the server. Also store `LocalClock` offsets in seconds, not minutes (Z1 found pre-1900 local-mean-time offsets render 20 s off). | P4, P7a, T4a, T4b, Z1. | todo |
 | PL1 | Plugin loading (`plugins.json`) and a native Blood rewrite of `@rynfar/meridian-plugin-opencode-scrub`, byte for byte against the original. | T1. | done |
-| SEC1 | Security housekeeping from an outside scan: (1) add `SECURITY.md` with how to report a vulnerability and a plain statement of what is unaudited (Blood's crypto is used for HMAC checks of OpenCode priority-attestation tokens and SHA-256 fingerprints); (2) pin the Blood toolchain in `package.blood`; (3) run the `which claude` lookup in `transport_claude_cli.blood` as an argument list, not `/bin/sh -c`; (4) document in the README why the package needs FFI and `std.os.Libc` (hard links, `fsync`/`F_FULLFSYNC`, process probes for Meridian's lock protocol; `std.sys` has none of these) and why it runs `/bin/ps` and `/bin/kill` (process-identity probes with numeric arguments only, as upstream). | P4, P1b. | todo |
+| SEC1 | Security housekeeping from an outside scan. Done: `SECURITY.md` (private reporting enabled, unaudited crypto, FFI/libc, process probes). Remaining: (2) pin the Blood toolchain in `package.blood`; (3) run the `which claude` lookup in `transport_claude_cli.blood` as an argument list, not `/bin/sh -c`. | P4, P1b. | todo |
 | P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7, PL1. | todo |
 
 ## Phase 3: later
@@ -54,6 +55,7 @@ These items wait for phase 2:
 | --- | --- | --- | --- |
 | L1a | Antigravity backend, pure logic: protocol, translation, history, replay, trimming, tokens. | C1, T2. | running |
 | L1 | Antigravity backend: the `agy` CLI process, probes, and wiring. | P8, L1a. | todo |
-| L2 | ChatGPT backend. | P8. | todo |
+| L2a | ChatGPT backend, pure logic: translation, catalogue, credentials, refresh decisions, seats and usage. | C1, T2. | running |
+| L2 | ChatGPT backend: HTTP, login, seat CLI, and wiring. | P8, L2a. | todo |
 | L3 | A sidecar process (Bun or Node) that hosts arbitrary JavaScript plugins with no native rewrite, started only when `plugins.json` lists one. | P8, PL1. | todo |
 | L4 | Scheduled upstream tracking: diff new Meridian releases, re-extract fixtures, list port work. | H1. | done |
