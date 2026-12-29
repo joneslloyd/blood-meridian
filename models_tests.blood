@@ -1,0 +1,448 @@
+namespace blood_meridian.models
+
+// Ports of upstream's unit tests. Each title cites the file and case.
+// Files: models.test.ts (M), explicit-model-pins.test.ts (P),
+// models-auth-status.test.ts (A), openai.test.ts (O).
+
+const NOW: u64 = 1_767_225_600_000
+
+priv fn sc(profile: str, session: str, parent: str) -> BenchScope {
+    BenchScope {
+        profile_id: if profile.is_empty() { .None } else { .Some(profile.clone()) },
+        session_key: if session.is_empty() { .None } else { .Some(session.clone()) },
+        parent_session_key: if parent.is_empty() { .None } else { .Some(parent.clone()) },
+    }
+}
+
+/// `mapModelToClaudeModel` with a fresh warning set; `agent` "" is undefined.
+priv fn mapm(model: str, agent: str, scope: BenchScope, env: ModelEnv, mut bench: ExtendedContextBench) -> str {
+    let w = TierWarnings.new()
+    let mode: Option<str> = if agent.is_empty() { .None } else { .Some(agent.clone()) }
+    map_model_to_claude_model(model, mode, scope, env, mut bench, mut w, NOW).model.as_str()
+}
+
+/// The plain call with no env, no bench and no scope.
+priv fn map0(model: str, agent: str) -> str {
+    let b = ExtendedContextBench.new()
+    mapm(model, agent, BenchScope {}, ModelEnv {}, mut b)
+}
+
+priv fn sonnet_1m() -> ModelEnv {
+    ModelEnv { sonnet_model: .Some("sonnet[1m]") }
+}
+
+priv fn off_1m(v: str) -> ModelEnv {
+    ModelEnv { context_1m_support: .Some(v.clone()) }
+}
+
+test "M mapModelToClaudeModel: opus 4.6 and 4.8 to opus[1m], 4.5 to opus" {
+    assert map0("claude-opus-4-6", "") == "opus[1m]"
+    assert map0("opus", "") == "opus[1m]"
+    assert map0("claude-opus-4-8", "") == "opus[1m]"
+    assert map0("claude-opus-4-5", "") == "opus"
+}
+
+test "M maps haiku models to haiku" {
+    assert map0("claude-haiku-4-5", "") == "haiku"
+    assert map0("claude-haiku-5-5", "") == "haiku"
+    assert map0("claude-haiku-5-5[1m]", "") == "haiku"
+    assert map0("haiku", "") == "haiku"
+}
+
+test "M sonnet defaults to plain sonnet, unknown models too" {
+    assert map0("claude-sonnet-4-6", "") == "sonnet"
+    assert map0("sonnet", "") == "sonnet"
+    assert map0("claude-sonnet-4-5-20250929", "") == "sonnet"
+    assert map0("unknown-model", "") == "sonnet"
+    assert map0("", "") == "sonnet"
+}
+
+test "M respects explicit sonnet[1m] override, except subagents and cooldown" {
+    let b = ExtendedContextBench.new()
+    assert mapm("sonnet", "", BenchScope {}, sonnet_1m(), mut b) == "sonnet[1m]"
+    assert mapm("sonnet", "subagent", BenchScope {}, sonnet_1m(), mut b) == "sonnet"
+    b.record_unavailable(.None, NOW)
+    assert mapm("sonnet", "", BenchScope {}, sonnet_1m(), mut b) == "sonnet"
+    b.reset(.None)
+    assert mapm("claude-sonnet-4-6", "", BenchScope {}, sonnet_1m(), mut b) == "sonnet[1m]"
+}
+
+test "M MERIDIAN_1M_CONTEXT_SUPPORT opt-out" {
+    let b = ExtendedContextBench.new()
+    assert mapm("claude-opus-4-6", "", BenchScope {}, off_1m("0"), mut b) == "opus"
+    assert mapm("opus", "", BenchScope {}, off_1m("false"), mut b) == "opus"
+    assert mapm("opus", "", BenchScope {}, off_1m("no"), mut b) == "opus"
+    assert mapm("claude-opus-4-6", "", BenchScope {}, off_1m("1"), mut b) == "opus[1m]"
+    let s = ModelEnv { sonnet_model: .Some("sonnet[1m]"), context_1m_support: .Some("0") }
+    assert mapm("sonnet", "", BenchScope {}, s, mut b) == "sonnet"
+    assert mapm("claude-fable-5", "", BenchScope {}, off_1m("0"), mut b) == "fable"
+    assert mapm("claude-mythos-5", "", BenchScope {}, off_1m("0"), mut b) == "fable"
+}
+
+test "M fable 5 and mythos 5 ride the fable tier" {
+    for m in ["claude-fable-5", "fable", "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5", "mythos", "claude-mythos-5-1", "claude-mythos-5-2"] {
+        assert map0(m, "") == "fable[1m]"
+        assert map0(m, "primary") == "fable[1m]"
+        assert map0(m, "subagent") == "fable"
+    }
+    let b = ExtendedContextBench.new()
+    b.record_unavailable(.None, NOW)
+    assert mapm("claude-fable-5", "", BenchScope {}, ModelEnv {}, mut b) == "fable"
+    assert mapm("claude-mythos-5", "", BenchScope {}, ModelEnv {}, mut b) == "fable"
+}
+
+test "M stripExtendedContext and hasExtendedContext" {
+    assert strip_extended_context(.Fable1m) == .Fable
+    assert strip_extended_context(.Opus1m) == .Opus
+    assert strip_extended_context(.Sonnet1m) == .Sonnet
+    assert strip_extended_context(.Haiku) == .Haiku
+    assert strip_extended_context(.Opus) == .Opus
+    assert strip_extended_context(.Sonnet) == .Sonnet
+    assert has_extended_context(.Fable1m)
+    assert has_extended_context(.Opus1m)
+    assert has_extended_context(.Sonnet1m)
+    assert !has_extended_context(.Fable)
+    assert !has_extended_context(.Opus)
+    assert !has_extended_context(.Sonnet)
+    assert !has_extended_context(.Haiku)
+}
+
+test "M claudeModelFamily names the tier the mapper sends a request to" {
+    assert claude_model_family("claude-fable-5-2") == .Fable
+    assert claude_model_family("fable[1m]") == .Fable
+    assert claude_model_family("claude-mythos-5-1") == .Fable
+    assert claude_model_family("claude-opus-4-1") == .Opus
+    assert claude_model_family("claude-opus-5-6") == .Opus
+    assert claude_model_family("opus[1m]") == .Opus
+    assert claude_model_family("claude-sonnet-4-5-20250929") == .Sonnet
+    assert claude_model_family("claude-sonnet-5-6") == .Sonnet
+    assert claude_model_family("claude-haiku-4-5") == .Haiku
+    assert claude_model_family("unknown-model") == .Sonnet
+}
+
+test "M opus and sonnet 5.6 route through their tiers" {
+    assert map0("claude-opus-5-6", "") == "opus[1m]"
+    assert map0("claude-opus-5-6", "primary") == "opus[1m]"
+    assert map0("claude-opus-5-6", "subagent") == "opus"
+    assert map0("claude-sonnet-5-6", "") == "sonnet"
+    assert map0("claude-sonnet-5-6", "subagent") == "sonnet"
+}
+
+test "M subagent mode gives base models; haiku unaffected" {
+    assert map0("claude-sonnet-4-6", "subagent") == "sonnet"
+    assert map0("claude-opus-4-6", "subagent") == "opus"
+    assert map0("opus", "subagent") == "opus"
+    assert map0("claude-haiku-4-5", "subagent") == "haiku"
+    assert map0("claude-opus-4-6", "primary") == "opus[1m]"
+}
+
+test "M per-tier 1M overrides: opt-outs, no-ops, normalisation and scope" {
+    let b = ExtendedContextBench.new()
+    let fable = ModelEnv { fable_model: .Some("fable") }
+    let opus = ModelEnv { opus_model: .Some("opus") }
+    assert mapm("claude-fable-5", "", BenchScope {}, fable, mut b) == "fable"
+    assert mapm("claude-opus-4-6", "", BenchScope {}, fable, mut b) == "opus[1m]"
+    assert mapm("claude-mythos-5", "", BenchScope {}, fable, mut b) == "fable"
+    assert mapm("claude-opus-4-6", "", BenchScope {}, opus, mut b) == "opus"
+    assert mapm("claude-fable-5", "", BenchScope {}, opus, mut b) == "fable[1m]"
+    let both = ModelEnv { fable_model: .Some("fable"), opus_model: .Some("opus") }
+    assert mapm("claude-sonnet-4-6", "", BenchScope {}, both, mut b) == "sonnet"
+    assert mapm("claude-haiku-4-5-20251001", "", BenchScope {}, both, mut b) == "haiku"
+    let noop = ModelEnv { fable_model: .Some("fable[1m]"), opus_model: .Some("opus[1m]") }
+    assert mapm("claude-fable-5", "", BenchScope {}, noop, mut b) == "fable[1m]"
+    assert mapm("claude-opus-4-6", "", BenchScope {}, noop, mut b) == "opus[1m]"
+    assert mapm("claude-fable-5", "subagent", BenchScope {}, noop, mut b) == "fable"
+    let junk = ModelEnv { fable_model: .Some("nonsense"), opus_model: .Some("") }
+    assert mapm("claude-fable-5", "", BenchScope {}, junk, mut b) == "fable[1m]"
+    assert mapm("claude-opus-4-6", "", BenchScope {}, junk, mut b) == "opus[1m]"
+    assert mapm("claude-fable-5", "", BenchScope {}, ModelEnv { fable_model: .Some("  fable  ") }, mut b) == "fable"
+    assert mapm("claude-fable-5", "", BenchScope {}, ModelEnv { fable_model: .Some("Fable") }, mut b) == "fable"
+    assert mapm("claude-opus-4-6", "", BenchScope {}, ModelEnv { opus_model: .Some("OPUS") }, mut b) == "opus"
+    b.record_unavailable(.None, NOW)
+    assert mapm("claude-fable-5", "", BenchScope {}, ModelEnv {}, mut b) == "fable"
+    assert mapm("claude-opus-4-6", "", BenchScope {}, ModelEnv {}, mut b) == "opus"
+}
+
+test "M per-tier overrides: CLAUDE_PROXY_ aliases, and MERIDIAN_ wins" {
+    let a = blood_meridian.config.Env.from_pairs([("CLAUDE_PROXY_FABLE_MODEL", "fable"), ("CLAUDE_PROXY_OPUS_MODEL", "opus")])
+    let b = ExtendedContextBench.new()
+    assert mapm("claude-fable-5", "", BenchScope {}, ModelEnv.from_env(a), mut b) == "fable"
+    assert mapm("claude-opus-4-6", "", BenchScope {}, ModelEnv.from_env(a), mut b) == "opus"
+    let w = blood_meridian.config.Env.from_pairs([("CLAUDE_PROXY_FABLE_MODEL", "fable"), ("MERIDIAN_FABLE_MODEL", "fable[1m]")])
+    assert mapm("claude-fable-5", "", BenchScope {}, ModelEnv.from_env(w), mut b) == "fable[1m]"
+}
+
+test "M the [1m] no-op warns nothing; a typo warns once per variable" {
+    let b = ExtendedContextBench.new()
+    let w = TierWarnings.new()
+    let noop = ModelEnv { fable_model: .Some(" fable[1m] ") }
+    let r = map_model_to_claude_model("claude-fable-5", .None, BenchScope {}, noop, mut b, mut w, NOW)
+    assert r.model == .Fable1m
+    assert r.warning == .None
+    let typo = ModelEnv { fable_model: .Some("typo-fable"), opus_model: .Some("typo-opus") }
+    let first = map_model_to_claude_model("claude-fable-5", .None, BenchScope {}, typo, mut b, mut w, NOW)
+    let second = map_model_to_claude_model("claude-fable-5", .None, BenchScope {}, typo, mut b, mut w, NOW)
+    let opus = map_model_to_claude_model("claude-opus-4-6", .None, BenchScope {}, typo, mut b, mut w, NOW)
+    assert first.warning is .Some(t) && t.contains("MERIDIAN_FABLE_MODEL")
+    assert second.warning == .None
+    assert opus.warning is .Some(t) && t.contains("MERIDIAN_OPUS_MODEL")
+    w.reset()
+    let again = map_model_to_claude_model("claude-fable-5", .None, BenchScope {}, typo, mut b, mut w, NOW)
+    assert again.warning.is_some()
+}
+
+test "M sonnetHasNative1mContext (#1212)" {
+    assert sonnet_has_native_1m_context(.Some(CANONICAL_SONNET_MODEL))
+    assert sonnet_has_native_1m_context(.Some("claude-sonnet-5-5"))
+    assert sonnet_has_native_1m_context(.Some("claude-sonnet-5"))
+    assert sonnet_has_native_1m_context(.Some("claude-sonnet-5[1m]"))
+    assert sonnet_has_native_1m_context(.Some(" Claude-Sonnet-6-0 "))
+    assert !sonnet_has_native_1m_context(.Some("claude-sonnet-4-6"))
+    assert !sonnet_has_native_1m_context(.Some("claude-sonnet-4-5-20250929"))
+    assert !sonnet_has_native_1m_context(.Some("claude-sonnet-4-20250514"))
+    assert !sonnet_has_native_1m_context(.Some("claude-opus-5-5"))
+    assert !sonnet_has_native_1m_context(.Some("sonnet"))
+    assert !sonnet_has_native_1m_context(.Some(""))
+    assert !sonnet_has_native_1m_context(.None)
+}
+
+test "M subscriptionIncludesExtendedContext" {
+    for s in ["max", "max_5x", "max_20x", "team", "enterprise", "  Team ", "MAX_20X"] {
+        assert subscription_includes_extended_context(.Some(s.clone()))
+    }
+    for s in ["pro", "free", "something-else", "", "   "] {
+        assert !subscription_includes_extended_context(.Some(s.clone()))
+    }
+    assert !subscription_includes_extended_context(.None)
+}
+
+test "M Extra Usage cooldown" {
+    let b = ExtendedContextBench.new()
+    assert !b.is_known_unavailable(BenchScope {}, NOW)
+    b.record_unavailable(.None, NOW)
+    assert b.is_known_unavailable(BenchScope {}, NOW)
+    assert mapm("claude-sonnet-4-6", "", BenchScope {}, ModelEnv {}, mut b) == "sonnet"
+    assert mapm("claude-opus-4-6", "", BenchScope {}, ModelEnv {}, mut b) == "opus"
+    assert mapm("claude-sonnet-4-6", "subagent", BenchScope {}, ModelEnv {}, mut b) == "sonnet"
+    assert mapm("claude-sonnet-4-6", "", BenchScope {}, ModelEnv { sonnet_model: .Some("sonnet") }, mut b) == "sonnet"
+    b.reset(.None)
+    assert !b.is_known_unavailable(BenchScope {}, NOW)
+    assert mapm("claude-sonnet-4-6", "", BenchScope {}, ModelEnv {}, mut b) == "sonnet"
+}
+
+test "M the Extra Usage cooldown lasts one hour, then lifts on read" {
+    let b = ExtendedContextBench.new()
+    b.record_unavailable(.None, NOW)
+    assert b.is_known_unavailable(BenchScope {}, NOW + EXTRA_USAGE_RETRY_MS - 1)
+    assert !b.is_known_unavailable(BenchScope {}, NOW + EXTRA_USAGE_RETRY_MS)
+    assert b.len() == 0
+}
+
+test "M isClosedControllerError" {
+    assert is_closed_controller_error(.Some("Controller is already closed"))
+    assert is_closed_controller_error(.Some("Error: Controller is already closed foo"))
+    assert !is_closed_controller_error(.Some("something else"))
+    assert !is_closed_controller_error(.None)
+}
+
+test "M resolveSdkModelDefaults: canonical pins and overrides, four keys only" {
+    let pins = resolve_sdk_model_defaults(ModelEnv {})
+    assert pins.len() == 4
+    assert pins[0] == ("ANTHROPIC_DEFAULT_FABLE_MODEL", CANONICAL_FABLE_MODEL)
+    assert pins[1] == ("ANTHROPIC_DEFAULT_OPUS_MODEL", CANONICAL_OPUS_MODEL)
+    assert pins[2] == ("ANTHROPIC_DEFAULT_SONNET_MODEL", CANONICAL_SONNET_MODEL)
+    assert pins[3] == ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-haiku-5-5")
+    assert resolve_sdk_model_defaults(ModelEnv { default_opus_model: .Some("claude-opus-5-0") })[1].1 == "claude-opus-5-0"
+    assert resolve_sdk_model_defaults(ModelEnv { default_sonnet_model: .Some("claude-sonnet-5-0") })[2].1 == "claude-sonnet-5-0"
+    assert resolve_sdk_model_defaults(ModelEnv { default_haiku_model: .Some("claude-haiku-5-0") })[3].1 == "claude-haiku-5-0"
+    assert resolve_sdk_model_defaults(ModelEnv { default_fable_model: .Some("claude-fable-6") })[0].1 == "claude-fable-6"
+}
+
+test "M extended-context bench is per profile (#862)" {
+    let b = ExtendedContextBench.new()
+    b.record_unavailable(.Some("work"), NOW)
+    assert mapm("opus", "", sc("work", "", ""), ModelEnv {}, mut b) == "opus"
+    assert mapm("opus", "", sc("personal", "", ""), ModelEnv {}, mut b) == "opus[1m]"
+    assert b.is_known_unavailable(sc("work", "", ""), NOW)
+    assert !b.is_known_unavailable(sc("personal", "", ""), NOW)
+    b.reset(.None)
+    b.record_rate_limited(.Some("work"), NOW + 60_000, .None, NOW)
+    assert mapm("opus", "", sc("work", "", ""), ModelEnv {}, mut b) == "opus"
+    b.reset(.None)
+    b.record_rate_limited(.Some("work"), NOW - 1_000, .None, NOW)
+    assert mapm("opus", "", sc("work", "", ""), ModelEnv {}, mut b) == "opus[1m]"
+    b.record_rate_limited(.Some("work"), NOW + 60_000, .None, NOW)
+    b.record_rate_limited(.Some("work"), NOW + 1, .None, NOW)
+    assert mapm("opus", "", sc("work", "", ""), ModelEnv {}, mut b) == "opus"
+}
+
+test "M rate-limit bench is scoped to the session that earned it (#901)" {
+    let b = ExtendedContextBench.new()
+    b.record_rate_limited(.Some("work"), NOW + 60_000, .Some("child-1"), NOW)
+    assert mapm("opus", "", sc("work", "child-1", ""), ModelEnv {}, mut b) == "opus"
+    assert mapm("opus", "", sc("work", "child-2", ""), ModelEnv {}, mut b) == "opus[1m]"
+    assert !b.is_known_unavailable(sc("personal", "child-1", ""), NOW)
+    assert !b.is_known_unavailable(sc("work", "", ""), NOW)
+    assert b.is_known_unavailable(sc("work", "child-1", ""), NOW)
+    assert mapm("fable", "", sc("work", "child-1", ""), ModelEnv {}, mut b) == "fable"
+    assert mapm("fable", "", sc("work", "child-2", ""), ModelEnv {}, mut b) == "fable[1m]"
+    assert mapm("sonnet", "", sc("work", "child-1", ""), sonnet_1m(), mut b) == "sonnet"
+    assert mapm("sonnet", "", sc("work", "child-2", ""), sonnet_1m(), mut b) == "sonnet[1m]"
+    b.record_rate_limited(.Some("work"), NOW + 1, .Some("child-1"), NOW)
+    assert mapm("opus", "", sc("work", "child-1", ""), ModelEnv {}, mut b) == "opus"
+    b.reset(.Some("work"))
+    assert !b.is_known_unavailable(sc("work", "child-1", ""), NOW)
+    b.record_rate_limited(.Some("work"), NOW - 1_000, .Some("child-1"), NOW)
+    assert mapm("opus", "", sc("work", "child-1", ""), ModelEnv {}, mut b) == "opus[1m]"
+    b.record_rate_limited(.Some("work"), NOW + 60_000, .None, NOW)
+    assert mapm("opus", "", sc("work", "", ""), ModelEnv {}, mut b) == "opus"
+    assert mapm("opus", "", sc("work", "child-1", ""), ModelEnv {}, mut b) == "opus"
+    b.reset(.None)
+    b.record_unavailable(.Some("work"), NOW)
+    assert mapm("opus", "", sc("work", "child-1", ""), ModelEnv {}, mut b) == "opus"
+    assert mapm("opus", "", sc("work", "child-2", ""), ModelEnv {}, mut b) == "opus"
+}
+
+test "M a side call reads its parent session's active bench (#1450)" {
+    let b = ExtendedContextBench.new()
+    b.record_rate_limited(.Some("work"), NOW + 60_000, .Some("parent-1"), NOW)
+    assert b.is_known_unavailable(sc("work", "side-1", "parent-1"), NOW)
+    assert b.is_known_unavailable(sc("work", "", "parent-1"), NOW)
+    assert mapm("opus", "", sc("work", "side-1", "parent-1"), ModelEnv {}, mut b) == "opus"
+    assert mapm("fable", "", sc("work", "side-1", "parent-1"), ModelEnv {}, mut b) == "fable"
+    assert !b.is_known_unavailable(sc("work", "side-2", "parent-2"), NOW)
+    assert mapm("opus", "", sc("work", "side-2", "parent-2"), ModelEnv {}, mut b) == "opus[1m]"
+    assert !b.is_known_unavailable(sc("personal", "side-1", "parent-1"), NOW)
+    b.reset(.Some("work"))
+    b.record_rate_limited(.Some("work"), NOW - 1_000, .Some("parent-1"), NOW)
+    assert !b.is_known_unavailable(sc("work", "side-1", "parent-1"), NOW)
+    b.record_rate_limited(.Some("work"), NOW + 60_000, .Some("parent-1"), NOW)
+    assert mapm("sonnet", "", sc("work", "side-1", "parent-1"), sonnet_1m(), mut b) == "sonnet"
+    assert mapm("sonnet", "", sc("work", "side-2", "parent-2"), sonnet_1m(), mut b) == "sonnet[1m]"
+}
+
+test "bench eviction drops expired entries, then the soonest to expire (models.ts:413)" {
+    let b = ExtendedContextBench.new()
+    for i in 0..BENCH_MAX_ENTRIES {
+        b.record_rate_limited(.Some("p"), NOW + 10 + i, .Some("s$i"), NOW)
+    }
+    assert b.len() == BENCH_MAX_ENTRIES
+    b.record_rate_limited(.Some("p"), NOW + 1_000_000, .Some("new"), NOW)
+    assert b.len() == BENCH_MAX_ENTRIES
+    assert !b.is_known_unavailable(sc("p", "s0", ""), NOW)
+    assert b.is_known_unavailable(sc("p", "s1", ""), NOW)
+    assert b.is_known_unavailable(sc("p", "new", ""), NOW)
+}
+
+test "P explicitModelPin (#631)" {
+    assert explicit_model_pin("claude-sonnet-5-5") == .Some([("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-5-5"), ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1")])
+    assert explicit_model_pin("claude-opus-5-6[1m]") == .Some([("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-opus-5-6"), ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1")])
+    assert explicit_model_pin("claude-haiku-4-5-20251001") == .Some([("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-haiku-4-5-20251001"), ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1")])
+    assert explicit_model_pin("claude-mythos-5") == .Some([("ANTHROPIC_DEFAULT_FABLE_MODEL", "claude-mythos-5"), ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1")])
+    assert explicit_model_pin("claude-fable-5-2[1m]") == .Some([("ANTHROPIC_DEFAULT_FABLE_MODEL", "claude-fable-5-2"), ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1")])
+    assert explicit_model_pin("claude-sonnet-5[1m]") == .Some([("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-5"), ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1")])
+    for m in ["sonnet", "sonnet[1m]", "opus", "opus[1m]", "claude-opus", "claude-sonnet", "gpt-4o", ""] {
+        assert explicit_model_pin(m) == .None
+    }
+}
+
+test "A authStatusFailureTtlMs doubles per failure, capped at 5 minutes" {
+    assert auth_status_failure_ttl_ms(1) == 5_000
+    assert auth_status_failure_ttl_ms(2) == 10_000
+    assert auth_status_failure_ttl_ms(3) == 20_000
+    assert auth_status_failure_ttl_ms(6) == 160_000
+    assert auth_status_failure_ttl_ms(7) == 300_000
+    assert auth_status_failure_ttl_ms(1_000) == 300_000
+}
+
+priv fn find_model(models: [OpenAiModel], id: str) -> OpenAiModel {
+    for m in models {
+        if m.id == id {
+            return m.clone()
+        }
+    }
+    OpenAiModel { id: "", created: 0, owned_by: "", display_name: "", context_window: 0 }
+}
+
+test "O buildModelList honours the SDK 1M disable switch" {
+    for ext in [false, true] {
+        for m in build_model_list(ContextWindows { extended_context_included: ext, disable_1m_context: true }, 123) {
+            assert m.context_window == 200_000
+            assert m.created == 123
+        }
+    }
+}
+
+test "O buildModelList: Haiku 5.5, Opus 5.5, Fable 5.2 and 5.6 are adaptive-only native 1M" {
+    for ext in [false, true] {
+        let list = build_model_list(ContextWindows { extended_context_included: ext, disable_1m_context: false }, 0)
+        for id in ["claude-haiku-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-6", "claude-opus-5-6"] {
+            let m = find_model(list, id)
+            assert m.context_window == 1_000_000
+            assert m.capabilities == .Some(.AdaptiveOnly)
+        }
+        assert find_model(list, "claude-haiku-5-5").display_name == "Claude Haiku 5.5"
+        let s = find_model(list, "claude-sonnet-5-5")
+        assert s.display_name == "Claude Sonnet 5.5"
+        assert s.context_window == 1_000_000
+        assert s.capabilities == .Some(.Full)
+        assert find_model(list, "claude-sonnet-5").context_window == 1_000_000
+        for id in ["claude-fable-5-2", "claude-fable-5-1", "claude-fable-5"] {
+            assert find_model(list, id).context_window == 1_000_000
+        }
+    }
+}
+
+test "O buildModelList: Opus 4.6 alone follows the entitlement; Sonnet 4.6 and Haiku 4.5 stay 200k" {
+    let max = build_model_list(ContextWindows { extended_context_included: true, disable_1m_context: false }, 0)
+    let free = build_model_list(ContextWindows { extended_context_included: false, disable_1m_context: false }, 0)
+    assert find_model(max, "claude-opus-4-6").context_window == 1_000_000
+    assert find_model(free, "claude-opus-4-6").context_window == 200_000
+    for id in ["claude-opus-5", "claude-opus-4-7", "claude-opus-4-8"] {
+        assert find_model(max, id).context_window == 1_000_000
+        assert find_model(free, id).context_window == 1_000_000
+    }
+    for id in ["claude-sonnet-4-6", "claude-haiku-4-5"] {
+        assert find_model(max, id).context_window == 200_000
+        assert find_model(free, id).context_window == 200_000
+    }
+}
+
+test "O buildModelList: same unique ids either way, all with capabilities" {
+    let a = build_model_list(ContextWindows { extended_context_included: true, disable_1m_context: false }, 0)
+    let b = build_model_list(ContextWindows { extended_context_included: false, disable_1m_context: false }, 0)
+    assert a.len() == 15
+    assert a.len() == b.len()
+    let seen: Set<str> = Set.new()
+    for i in 0..a.len() {
+        assert a[i].id == b[i].id
+        assert seen.insert(a[i].id.clone())
+        assert a[i].capabilities.is_some()
+        assert a[i].owned_by == "anthropic"
+    }
+}
+
+test "chatGptModelList defaults the window to 272k (chatgpt/catalog.ts:104)" {
+    let l = chatgpt_model_list([ChatGptCatalogModel { slug: "gpt-x", display_name: "X" }], 7)
+    assert l[0].context_window == 272_000
+    assert l[0].owned_by == "openai"
+    assert l[0].capabilities == .None
+}
+
+test "disable1mContext: the profile value shadows the process value (server.ts:14116)" {
+    assert disable_1m_context(.Some("1"), .None)
+    assert !disable_1m_context(.Some("0"), .Some("1"))
+    assert !disable_1m_context(.Some(""), .Some("1"))
+    assert disable_1m_context(.None, .Some("1"))
+    assert !disable_1m_context(.None, .Some("true"))
+}
+
+test "version output judging (models.ts:1025, 1195)" {
+    assert claude_version_from_output("2.1.284 (Claude Code)\n") == .Some("2.1.284")
+    assert claude_version_from_output("  1.0.0-beta.1 (Claude Code) ") == .Some("1.0.0-beta.1")
+    assert claude_version_from_output("1.0.0+ (Claude Code)") == .None
+    assert claude_version_from_output("1.0 (Claude Code)") == .None
+    assert version_output_rejection("2.1.284 (Claude Code)") == .None
+    assert version_output_rejection("   ") == .Some("`--version` printed nothing")
+    assert version_output_rejection("bun 1.2\r\nmore") == .Some("`--version` printed \"bun 1.2\", which is not a Claude Code version")
+}

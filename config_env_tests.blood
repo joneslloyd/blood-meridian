@@ -1,0 +1,75 @@
+namespace blood_meridian.config
+
+// Mirrors upstream/src/__tests__/env-passthrough.test.ts and src/env.ts.
+
+priv fn env_of(pairs: [(str, str)]) -> Env {
+    Env.from_pairs(pairs)
+}
+
+test "envBool PASSTHROUGH accepts 1, true and yes (env-passthrough.test.ts:30-43)" {
+    assert env_of([("MERIDIAN_PASSTHROUGH", "1")]).bool("PASSTHROUGH")
+    assert env_of([("MERIDIAN_PASSTHROUGH", "true")]).bool("PASSTHROUGH")
+    assert env_of([("MERIDIAN_PASSTHROUGH", "yes")]).bool("PASSTHROUGH")
+}
+
+test "envBool PASSTHROUGH rejects 0, false, no, empty and unset (env-passthrough.test.ts:45-63)" {
+    assert !env_of([("MERIDIAN_PASSTHROUGH", "0")]).bool("PASSTHROUGH")
+    assert !env_of([("MERIDIAN_PASSTHROUGH", "false")]).bool("PASSTHROUGH")
+    assert !env_of([("MERIDIAN_PASSTHROUGH", "no")]).bool("PASSTHROUGH")
+    assert !env_of([("MERIDIAN_PASSTHROUGH", "")]).bool("PASSTHROUGH")
+    assert !Env.empty().bool("PASSTHROUGH")
+}
+
+test "envBool is case-sensitive and untrimmed (src/env.ts:52)" {
+    assert !env_of([("MERIDIAN_PASSTHROUGH", "TRUE")]).bool("PASSTHROUGH")
+    assert !env_of([("MERIDIAN_PASSTHROUGH", " 1")]).bool("PASSTHROUGH")
+    assert !env_of([("MERIDIAN_PASSTHROUGH", "Yes")]).bool("PASSTHROUGH")
+}
+
+test "envBool falls back to CLAUDE_PROXY_ and MERIDIAN_ wins (env-passthrough.test.ts:65-73)" {
+    assert env_of([("CLAUDE_PROXY_PASSTHROUGH", "1")]).bool("PASSTHROUGH")
+    assert !env_of([("MERIDIAN_PASSTHROUGH", "0"), ("CLAUDE_PROXY_PASSTHROUGH", "1")]).bool("PASSTHROUGH")
+}
+
+test "an empty MERIDIAN_ value shadows the alias because env() uses ?? (src/env.ts:13)" {
+    let e = env_of([("MERIDIAN_PASSTHROUGH", ""), ("CLAUDE_PROXY_PASSTHROUGH", "1")])
+    assert !e.bool("PASSTHROUGH")
+    assert e.alias("PASSTHROUGH") == .Some("")
+    assert e.alias_name("PASSTHROUGH") == .Some("MERIDIAN_PASSTHROUGH")
+}
+
+test "resolvePassthrough uses the default when unset or unrecognised (env-passthrough.test.ts:104-114)" {
+    assert Env.empty().passthrough(true)
+    assert !Env.empty().passthrough(false)
+    let maybe = env_of([("MERIDIAN_PASSTHROUGH", "maybe")])
+    assert maybe.passthrough(true)
+    assert !maybe.passthrough(false)
+}
+
+test "resolvePassthrough explicit values override the default (env-passthrough.test.ts:116-142)" {
+    for v in ["1", "true", "yes"] {
+        assert env_of([("MERIDIAN_PASSTHROUGH", v.clone())]).passthrough(false)
+    }
+    for v in ["0", "false", "no"] {
+        assert !env_of([("MERIDIAN_PASSTHROUGH", v.clone())]).passthrough(true)
+    }
+    assert !env_of([("MERIDIAN_PASSTHROUGH", "0"), ("CLAUDE_PROXY_PASSTHROUGH", "1")]).passthrough(true)
+    assert env_of([("CLAUDE_PROXY_PASSTHROUGH", "1")]).passthrough(false)
+}
+
+test "envInt parses with parseInt and falls back on empty or NaN (src/env.ts:81-95)" {
+    assert Env.empty().int("X", 5) == 5
+    assert env_of([("MERIDIAN_X", "")]).int("X", 5) == 5
+    assert env_of([("MERIDIAN_X", "abc")]).int("X", 5) == 5
+    assert env_of([("MERIDIAN_X", "12abc")]).int("X", 5) == 12
+    assert env_of([("MERIDIAN_X", " -3")]).int("X", 5) == -3
+    assert env_of([("MERIDIAN_X", "1e3")]).int("X", 5) == 1
+    assert env_of([("CLAUDE_PROXY_X", "9")]).int("X", 5) == 9
+    assert env_of([("MERIDIAN_X", ""), ("CLAUDE_PROXY_X", "9")]).int("X", 5) == 5
+}
+
+test "credential-like names report presence only (src/env.ts:17)" {
+    assert is_credential_name("MERIDIAN_API_KEY")
+    assert is_credential_name("MERIDIAN_ERROR_REPORTING_AUTH")
+    assert !is_credential_name("MERIDIAN_ROUTING")
+}

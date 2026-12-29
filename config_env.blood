@@ -1,0 +1,141 @@
+namespace blood_meridian.config
+
+// The environment as Meridian's `src/env.ts` reads it. Every lookup goes
+// through an injected `Env`, so the resolver never touches the process.
+
+/// A snapshot of environment variables. A variable set to `""` is present,
+/// which matters: Meridian distinguishes `??` (unset only) from `||` (unset
+/// or empty) case by case.
+pub struct Env {
+    priv vars: Map<str, str>
+}
+
+pub fn Env.empty() -> Env {
+    Env { vars: Map.new() }
+}
+
+/// An environment holding `pairs`; a later pair replaces an earlier one.
+pub fn Env.from_pairs(pairs: [(str, str)]) -> Env {
+    let vars: Map<str, str> = Map.new()
+    for p in pairs {
+        vars.insert(p.0.clone(), p.1.clone())
+    }
+    Env { vars }
+}
+
+/// `process.env[name]`: `.None` when unset, `.Some("")` when set empty.
+pub fn Env.raw(e: Env, name: str) -> Option<str> {
+    e.vars.lookup(name)
+}
+
+/// `process.env[name] || undefined`: unset and empty are both `.None`.
+pub fn Env.non_empty(e: Env, name: str) -> Option<str> {
+    if e.vars.lookup(name) is .Some(v) && !v.is_empty() {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Whether `name` is set at all (even to `""`).
+pub fn Env.has(e: Env, name: str) -> bool {
+    e.vars.contains(name)
+}
+
+/// `env(suffix)` (src/env.ts:13): `MERIDIAN_<suffix> ?? CLAUDE_PROXY_<suffix>`.
+/// An empty `MERIDIAN_` value wins over the alias, because `??` only falls
+/// through on `undefined`.
+pub fn Env.alias(e: Env, suffix: str) -> Option<str> {
+    if e.vars.lookup("MERIDIAN_$suffix") is .Some(v) {
+        return .Some(v)
+    }
+    e.vars.lookup("CLAUDE_PROXY_$suffix")
+}
+
+/// The variable name `env(suffix)` actually read, for the settings page
+/// (`envSource`, src/env.ts:40).
+pub fn Env.alias_name(e: Env, suffix: str) -> Option<str> {
+    if e.vars.contains("MERIDIAN_$suffix") {
+        return .Some("MERIDIAN_$suffix")
+    }
+    if e.vars.contains("CLAUDE_PROXY_$suffix") {
+        return .Some("CLAUDE_PROXY_$suffix")
+    }
+    .None
+}
+
+/// `envBool(suffix)` (src/env.ts:52): exactly `"1"`, `"true"` or `"yes"`.
+/// Case-sensitive and untrimmed, so `"TRUE"` and `" 1"` are false.
+pub fn Env.bool(e: Env, suffix: str) -> bool {
+    is_truthy_word(e.alias(suffix))
+}
+
+/// The `envBool` test on a raw value.
+pub fn is_truthy_word(v: Option<str>) -> bool {
+    if v is .Some(s) {
+        return s == "1" || s == "true" || s == "yes"
+    }
+    false
+}
+
+/// The `resolvePassthrough` false test on a raw value: `"0"`, `"false"`, `"no"`.
+pub fn is_falsy_word(v: Option<str>) -> bool {
+    if v is .Some(s) {
+        return s == "0" || s == "false" || s == "no"
+    }
+    false
+}
+
+/// `envIntValue(suffix)` (src/env.ts:89): `.None` when unset or empty, else
+/// `parseInt(v, 10)` when finite. `"12abc"` is 12 and `"abc"` is `.None`.
+pub fn Env.int_value(e: Env, suffix: str) -> Option<i64> {
+    let .Some(v) = e.alias(suffix) else { return .None }
+    if v.is_empty() {
+        return .None
+    }
+    js_int_to_i64(js_parse_int(v))
+}
+
+/// `envInt(suffix, default)` (src/env.ts:81).
+pub fn Env.int(e: Env, suffix: str, default: i64) -> i64 {
+    e.int_value(suffix) ?? default
+}
+
+/// A finite JavaScript integer as `i64`, saturating past the `i64` range
+/// (Meridian would keep the float; no setting means anything that large).
+pub fn js_int_to_i64(v: Option<f64>) -> Option<i64> {
+    if v is .Some(x) && x.is_finite() {
+        return .Some(x.to_i64())
+    }
+    .None
+}
+
+/// `resolvePassthrough(default)` (src/env.ts:72).
+pub fn Env.passthrough(e: Env, default: bool) -> bool {
+    let v = e.alias("PASSTHROUGH")
+    if is_truthy_word(v) {
+        return true
+    }
+    if is_falsy_word(v) {
+        return false
+    }
+    default
+}
+
+/// Whether a variable name is reported only as set on the settings page
+/// (`CREDENTIAL_NAME`, src/env.ts:17).
+pub fn is_credential_name(name: str) -> bool {
+    for word in ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSPHRASE", "CREDENTIAL", "AUTH"] {
+        if name.contains(word) {
+            return true
+        }
+    }
+    false
+}
+
+/// `a ?? b` on two optional strings.
+pub fn first_some(a: Option<str>, b: Option<str>) -> Option<str> {
+    if a is .Some(v) {
+        return .Some(v.clone())
+    }
+    b.clone()
+}

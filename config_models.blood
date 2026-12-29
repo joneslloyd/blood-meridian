@@ -1,0 +1,400 @@
+namespace blood_meridian.config
+
+// Model tiers, SDK child pins, tool-result limits, adapter selection and
+// related switches (src/proxy/models.ts, query.ts, passthroughTools.ts,
+// toolResultLimits.ts, compactionNote.ts, replayBudget.ts, betas.ts,
+// adapters/detect.ts, adapterInstances.ts, followActive.ts,
+// transcriptRetention.ts, oauthUsage.ts). All are read per request upstream.
+
+/// A per-tier context override: `MERIDIAN_FABLE_MODEL` or `MERIDIAN_OPUS_MODEL`.
+@derive(Eq, Show)
+pub enum TierOverride {
+    /// Unset, empty, or the documented no-op `<tier>[1m]`.
+    Default
+    /// `<tier>` after trimming and lowercasing: stay on the 200k variant.
+    OptOut
+    /// Anything else: ignored, with a once-per-process warning.
+    Unrecognized { raw: str }
+}
+
+/// `MERIDIAN_BETA_POLICY` (src/proxy/betas.ts:63).
+@derive(Copy, Eq, Show)
+pub enum BetaPolicy {
+    AllowSafe
+    StripAll
+    AllowAll
+}
+
+/// The SDK child's tier pins (src/proxy/models.ts:84): `MERIDIAN_DEFAULT_*`
+/// with `??`, so an empty value pins `""`.
+@derive(Eq, Show)
+pub struct ModelPins {
+    pub fable: str
+    pub opus: str
+    pub sonnet: str
+    pub haiku: str
+}
+
+@derive(Eq, Show)
+pub struct ModelConfig {
+    /// `env("1M_CONTEXT_SUPPORT")` is exactly `0`, `false` or `no`
+    /// (src/proxy/models.ts:240).
+    pub one_m_context_disabled: bool
+    pub fable_tier: TierOverride
+    pub opus_tier: TierOverride
+    /// `(MERIDIAN_SONNET_MODEL ?? CLAUDE_PROXY_SONNET_MODEL) === "sonnet[1m]"`,
+    /// untrimmed and case-sensitive (src/proxy/models.ts:349).
+    pub sonnet_1m: bool
+    pub pins: ModelPins
+    /// `MERIDIAN_CLAUDE_PATH`, empty meaning unset; whether it exists is
+    /// checked at use (src/proxy/models.ts:1074).
+    pub claude_path: Option<str>
+    /// src/proxy/passthroughTools.ts:236.
+    pub defer_tool_threshold: i64
+    /// src/proxy/toolResultLimits.ts:98.
+    pub tool_result_note: bool
+    /// src/proxy/compactionNote.ts:38.
+    pub compaction_note: bool
+    /// src/proxy/replayBudget.ts:73 (test-only override).
+    pub replay_budget_tokens: Option<i64>
+    pub beta_policy: BetaPolicy
+    /// `(MERIDIAN_DEFAULT_AGENT || "").toLowerCase()` (src/proxy/adapters/detect.ts:101).
+    pub default_agent: str
+    /// `MERIDIAN_ADAPTER_INSTANCES` when truthy: it replaces
+    /// adapter-instances.json, even when invalid (src/proxy/adapterInstances.ts:107).
+    pub adapter_instances_json: Option<str>
+    pub follow_active: FollowTarget
+    pub transcript_retention: TranscriptRetention
+    /// src/proxy/oauthUsage.ts:867: 30000 to 300000.
+    pub usage_cache_ttl_ms: i64
+}
+
+/// The tier pins Meridian ships (src/proxy/models.ts:70-73).
+pub const CANONICAL_FABLE_MODEL: str = "claude-fable-5-1"
+pub const CANONICAL_OPUS_MODEL: str = "claude-opus-5-5"
+pub const CANONICAL_SONNET_MODEL: str = "claude-sonnet-5-5"
+pub const CANONICAL_HAIKU_MODEL: str = "claude-haiku-5-5"
+
+pub fn resolve_models(env: Env, settings: Settings) -> (ModelConfig, Vec<str>) {
+    let warnings: Vec<str> = []
+    let fable_tier = tier_override(env, "FABLE_MODEL", "fable")
+    let opus_tier = tier_override(env, "OPUS_MODEL", "opus")
+    for t in [("FABLE_MODEL", "fable", fable_tier.clone()), ("OPUS_MODEL", "opus", opus_tier.clone())] {
+        if t.2 is .Unrecognized { raw } {
+            warnings.push(tier_warning(t.0, raw, t.1))
+        }
+    }
+    let one_m = env.alias("1M_CONTEXT_SUPPORT")
+    let cfg = ModelConfig {
+        one_m_context_disabled: is_falsy_word(one_m),
+        fable_tier,
+        opus_tier,
+        sonnet_1m: env.alias("SONNET_MODEL") == .Some("sonnet[1m]"),
+        pins: ModelPins {
+            fable: env.raw("MERIDIAN_DEFAULT_FABLE_MODEL") ?? CANONICAL_FABLE_MODEL,
+            opus: env.raw("MERIDIAN_DEFAULT_OPUS_MODEL") ?? CANONICAL_OPUS_MODEL,
+            sonnet: env.raw("MERIDIAN_DEFAULT_SONNET_MODEL") ?? CANONICAL_SONNET_MODEL,
+            haiku: env.raw("MERIDIAN_DEFAULT_HAIKU_MODEL") ?? CANONICAL_HAIKU_MODEL,
+        },
+        claude_path: env.non_empty("MERIDIAN_CLAUDE_PATH"),
+        defer_tool_threshold: resolve_defer_threshold(env),
+        tool_result_note: resolve_tool_result_note(env),
+        compaction_note: resolve_compaction_note(env),
+        replay_budget_tokens: positive_override(env.raw("MERIDIAN_REPLAY_BUDGET_TOKENS")),
+        beta_policy: resolve_beta_policy(env),
+        default_agent: js_lower(env.raw("MERIDIAN_DEFAULT_AGENT") ?? ""),
+        adapter_instances_json: env.non_empty("MERIDIAN_ADAPTER_INSTANCES"),
+        follow_active: parse_follow_target(env.alias("FOLLOW_ACTIVE")),
+        transcript_retention: resolve_transcript_retention(env, settings),
+        usage_cache_ttl_ms: std.num.min(300_000i64, std.num.max(30_000i64, env.int_value("USAGE_CACHE_TTL_MS") ?? 0)),
+    }
+    (cfg, warnings)
+}
+
+/// The Fable/Opus override (src/proxy/models.ts:310-316).
+pub fn tier_override(env: Env, suffix: str, tier: str) -> TierOverride {
+    let .Some(raw) = env.alias(suffix) else { return .Default }
+    let v = js_lower(js_trim(raw))
+    if v == tier {
+        return .OptOut
+    }
+    if !raw.is_empty() && v != "$tier[1m]" {
+        return .Unrecognized { raw }
+    }
+    .Default
+}
+
+/// The warning text, verbatim, including its em dash, and naming the
+/// `MERIDIAN_` variable even when the alias set it (src/proxy/models.ts:223).
+pub fn tier_warning(suffix: str, raw: str, tier: str) -> str {
+    "[PROXY] Unrecognized MERIDIAN_$suffix value \"$raw\"; expected \"$tier\" or \"$tier[1m]\" \u{2014} ignoring, $tier[1m] remains the default"
+}
+
+/// `getAutoDeferThreshold` (src/proxy/passthroughTools.ts:238): `parseInt`,
+/// 15 when unset, `NaN` or negative; `""` is `NaN`, so 15.
+pub fn resolve_defer_threshold(env: Env) -> i64 {
+    let .Some(raw) = env.raw("MERIDIAN_DEFER_TOOL_THRESHOLD") else { return 15 }
+    let .Some(n) = js_int_to_i64(js_parse_int(raw)) else { return 15 }
+    if n < 0 {
+        return 15
+    }
+    n
+}
+
+/// `!raw ? undefined : parseInt` kept when positive.
+priv fn positive_override(raw: Option<str>) -> Option<i64> {
+    if !js_truthy(raw) {
+        return .None
+    }
+    if js_int_to_i64(js_parse_int(raw ?? "")) is .Some(n) && n > 0 {
+        return .Some(n)
+    }
+    .None
+}
+
+/// `isToolResultNoteEnabled` (src/proxy/toolResultLimits.ts:98): `1` or
+/// `true` after trim and lowercase; the `NO_` kill switch wins. No aliases.
+pub fn resolve_tool_result_note(env: Env) -> bool {
+    let no = js_lower(js_trim(env.raw("MERIDIAN_NO_TOOL_RESULT_NOTE") ?? ""))
+    if no == "1" || no == "true" {
+        return false
+    }
+    let on = js_lower(js_trim(env.raw("MERIDIAN_TOOL_RESULT_NOTE") ?? ""))
+    on == "1" || on == "true"
+}
+
+priv fn truthy_env_word(v: Option<str>) -> bool {
+    let w = js_lower(js_trim(v ?? ""))
+    w == "1" || w == "true" || w == "yes" || w == "on"
+}
+
+/// `isCompactionNoteEnabled` (src/proxy/compactionNote.ts:38): `1`, `true`,
+/// `yes` or `on`, trimmed and lowercased; the `NO_` kill switch wins.
+pub fn resolve_compaction_note(env: Env) -> bool {
+    if truthy_env_word(env.raw("MERIDIAN_NO_COMPACTION_NOTE")) {
+        return false
+    }
+    truthy_env_word(env.raw("MERIDIAN_COMPACTION_NOTE"))
+}
+
+/// `getBetaPolicyFromEnv` (src/proxy/betas.ts:63): exact, else `allow-safe`.
+pub fn resolve_beta_policy(env: Env) -> BetaPolicy {
+    let v = env.raw("MERIDIAN_BETA_POLICY") ?? ""
+    if v == "strip-all" {
+        return .StripAll
+    }
+    if v == "allow-all" {
+        return .AllowAll
+    }
+    .AllowSafe
+}
+
+/// Tool-result byte limits; `.None` is `Infinity` (no limit).
+@derive(Copy, Eq, Show)
+pub struct ToolResultLimits {
+    pub window_tokens: i64
+    pub per_result_bytes: Option<i64>
+    pub per_turn_bytes: Option<i64>
+}
+
+/// `resolveToolResultLimits(windowTokens, env)` (src/proxy/toolResultLimits.ts:79).
+/// Percentages and bytes parse with `Number()`; 0 means off; there is no
+/// upper bound, and the exported 5 and 20 percent constants are not defaults.
+pub fn resolve_tool_result_limits(window_tokens: f64, env: Env) -> ToolResultLimits {
+    let window: f64 = if window_tokens.is_finite() && window_tokens > 0.0 { window_tokens.floor() } else { 200_000.0 }
+    let per_result = bytes_for_percent(window, env.raw("MERIDIAN_MAX_TOOL_RESULT_PCT"))
+    if parse_non_negative(env.raw("MERIDIAN_MAX_TOOL_RESULT_BYTES")) is .Some(b) {
+        per_result = if b == 0.0 { .None } else { .Some(std.num.max(1.0, b.floor()).to_i64()) }
+    }
+    ToolResultLimits {
+        window_tokens: window.to_i64(),
+        per_result_bytes: per_result,
+        per_turn_bytes: bytes_for_percent(window, env.raw("MERIDIAN_MAX_TURN_RESULTS_PCT")),
+    }
+}
+
+priv fn parse_non_negative(raw: Option<str>) -> Option<f64> {
+    let .Some(s) = raw else { return .None }
+    if js_trim(s).is_empty() {
+        return .None
+    }
+    if js_number(s) is .Some(n) && n.is_finite() && n >= 0.0 {
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn bytes_for_percent(window: f64, raw: Option<str>) -> Option<i64> {
+    let .Some(pct) = parse_non_negative(raw) else { return .None }
+    if pct == 0.0 {
+        return .None
+    }
+    .Some(std.num.max(1.0, (window * pct / 100.0 * 2.0).floor()).to_i64())
+}
+
+/// What the passthrough turn budget depends on besides the environment
+/// (src/proxy/query.ts:330-354).
+@derive(Copy, Eq, Show)
+pub struct TurnBudgetInputs {
+    /// The default base: 3, plus 1 when deferred tools exist.
+    pub default_base: i64
+    /// Early stop hands the batch to the client after one turn.
+    pub single_turn_handoff: bool
+    /// The request needs the normal SDK loop (structured output).
+    pub lift_single_turn_cap: bool
+    /// An advisor model adds 3 turns.
+    pub advisor: bool
+}
+
+/// `maxTurns` for a passthrough query (src/proxy/query.ts:346). A set but
+/// unparseable `PASSTHROUGH_MAX_TURNS` still counts as pinned, which lifts
+/// the single-turn cap.
+pub fn passthrough_max_turns(env: Env, t: TurnBudgetInputs) -> i64 {
+    let configured = env.int("PASSTHROUGH_MAX_TURNS", t.default_base)
+    let pinned = env.alias("PASSTHROUGH_MAX_TURNS").is_some() && configured > 0
+    let bump: i64 = if t.advisor { 3 } else { 0 }
+    if t.single_turn_handoff && !t.lift_single_turn_cap && !pinned {
+        return 1
+    }
+    let base = if configured > 0 { configured } else { t.default_base }
+    base + bump
+}
+
+/// Every `ADAPTER_MAP` key, in its order (src/proxy/adapters/detect.ts:27).
+pub const ADAPTER_KEYS: [str; 18] = ["opencode", "droid", "crush", "passthrough", "pi", "prime", "prime-agent", "forgecode", "claude-code", "claudecode", "cherry", "cherrystudio", "polytoken", "openai", "jcode", "letta", "codex", "zed"]
+
+/// The load-time warning for `MERIDIAN_DEFAULT_AGENT`, which tests the raw
+/// value, so `Pi` warns yet works (src/proxy/adapters/detect.ts:90).
+pub fn default_agent_warning(env: Env) -> Option<str> {
+    let raw = env.raw("MERIDIAN_DEFAULT_AGENT") ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    for k in ADAPTER_KEYS {
+        if k == raw {
+            return .None
+        }
+    }
+    let keys: Vec<str> = [k.clone() for k in ADAPTER_KEYS]
+    .Some("[meridian] Unknown MERIDIAN_DEFAULT_AGENT=\"$raw\". Valid values: ${std.text.join(keys, ", ")}. Falling back to opencode.")
+}
+
+/// `parseFollowTarget` (src/proxy/followActive.ts:79).
+@derive(Eq, Show)
+pub enum FollowTarget {
+    Off
+    On { url: str }
+    Invalid { raw: str, message: str }
+}
+
+/// `parseFollowTarget(env("FOLLOW_ACTIVE"))`: trimmed; a bare `host:port`
+/// gets `http://`; only http and https; reduced to `scheme://host[:port]`
+/// with a default port dropped. This implements the part of the WHATWG URL
+/// parser such a value exercises; the harness checks it against Node.
+pub fn parse_follow_target(raw: Option<str>) -> FollowTarget {
+    let .Some(r) = raw else { return .Off }
+    let t = js_trim(r)
+    if t.is_empty() {
+        return .Off
+    }
+    let with_scheme: str = if t.contains("://") { t.clone() } else { "http://$t" }
+    let colon = with_scheme.find(":") ?? 0
+    let scheme = js_lower(with_scheme[0..colon])
+    if !is_url_scheme(scheme) {
+        return .Invalid { raw: t, message: "not a URL" }
+    }
+    if scheme != "http" && scheme != "https" {
+        return .Invalid { raw: t, message: "unsupported scheme \"$scheme:\"" }
+    }
+    let rest: str = with_scheme[colon + 1..]
+    let at: u64 = 0
+    while at < rest.len() && (rest.byte(at) == '/' || rest.byte(at) == '\\') {
+        at += 1
+    }
+    let end = at
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' && rest.byte(end) != '\\' {
+        end += 1
+    }
+    let authority: str = rest[at..end]
+    let host_port: str = if (try std.text.rsplit_once(authority, "@")) is .Ok(p) { p.after.clone() } else { authority.clone() }
+    let host: str = host_port.clone()
+    let port: str = ""
+    let bracket_end = host_port.find("]") ?? 0
+    if (try std.text.rsplit_once(host_port, ":")) is .Ok(p) && (!host_port.starts_with("[") || p.before.len() >= bracket_end) {
+        host = p.before.clone()
+        port = p.after.clone()
+    }
+    if host.is_empty() {
+        return .Invalid { raw: t, message: "not a URL" }
+    }
+    if !port.is_empty() {
+        if !all_ascii_digits(port) {
+            return .Invalid { raw: t, message: "not a URL" }
+        }
+        let n = js_number(port) ?? 99999.0
+        if n > 65535.0 {
+            return .Invalid { raw: t, message: "not a URL" }
+        }
+        let canonical = n.to_i64()
+        port = if (scheme == "http" && canonical == 80) || (scheme == "https" && canonical == 443) { "" } else { "$canonical" }
+    }
+    let url: str = "$scheme://${js_lower(host)}"
+    if !port.is_empty() {
+        url.push(":")
+        url.push(port)
+    }
+    .On { url }
+}
+
+priv fn is_url_scheme(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0)
+    if first < 'a' || first > 'z' {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Where the transcript retention period came from (src/proxy/transcriptRetention.ts).
+@derive(Copy, Eq, Show)
+pub enum RetentionSource {
+    Env
+    Settings
+    Default
+}
+
+@derive(Copy, Eq, Show)
+pub struct TranscriptRetention {
+    /// 0 is off; otherwise 1 to 3650.
+    pub days: i64
+    pub source: RetentionSource
+}
+
+/// `meridianTranscriptRetention` (src/proxy/transcriptRetention.ts:68): the
+/// variable, trimmed and plain digits, if 0 or 1 to 3650; else the saved
+/// integer if 1 to 3650; else off. Out-of-range values are ignored, not
+/// clamped. A profile's own `cleanupPeriodDays` is applied later, per root.
+pub fn resolve_transcript_retention(env: Env, settings: Settings) -> TranscriptRetention {
+    if env.alias("TRANSCRIPT_RETENTION_DAYS") is .Some(raw) {
+        let t = js_trim(raw)
+        if all_ascii_digits(t) {
+            let days = js_number(t) ?? -1.0
+            if days == 0.0 || (days >= 1.0 && days <= 3650.0) {
+                return TranscriptRetention { days: days.to_i64(), source: .Env }
+            }
+        }
+    }
+    if settings.number("transcriptRetentionDays") is .Some(n) && n.trunc() == n && n >= 1.0 && n <= 3650.0 {
+        return TranscriptRetention { days: n.to_i64(), source: .Settings }
+    }
+    TranscriptRetention { days: 0, source: .Default }
+}

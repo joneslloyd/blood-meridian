@@ -1,0 +1,236 @@
+namespace blood_meridian.config
+
+// Telemetry, error reporting, update checks, build stamps, authentication
+// and the client directories `setup` writes to (src/telemetry/*,
+// src/errorReporting/index.ts, src/proxy/updateCheck.ts,
+// src/proxy/pluginUpdateCheck.ts, src/proxy/buildInfo.ts, src/proxy/auth.ts,
+// bin/cli.ts, src/proxy/priorityAttestation.ts, src/proxy/setup.ts,
+// src/proxy/piSetup.ts).
+
+@derive(Eq, Show)
+pub struct TelemetryConfig {
+    /// src/telemetry/index.ts:29: any set variable decides, even `""`.
+    pub persist: bool
+    /// `envInt("TELEMETRY_RETENTION_DAYS", getSetting(...) ?? 7)`
+    /// (src/telemetry/index.ts:50): the saved value is not validated here,
+    /// so it keeps its JSON type.
+    pub retention_days: JsValue
+    /// src/telemetry/store.ts:18.
+    pub telemetry_size: i64
+    /// src/telemetry/logStore.ts:27.
+    pub diagnostic_log_size: i64
+    /// `envBool("QUIET")` (src/telemetry/index.ts:113).
+    pub quiet: bool
+}
+
+pub fn resolve_telemetry(env: Env, settings: Settings) -> TelemetryConfig {
+    TelemetryConfig {
+        persist: resolve_telemetry_persist(env, settings),
+        retention_days: if env.int_value("TELEMETRY_RETENTION_DAYS") is .Some(n) {
+            .Num(n.to_f64())
+        } else {
+            settings.get("telemetryRetentionDays").or(.Num(7.0))
+        },
+        telemetry_size: resolve_telemetry_size(env, settings),
+        diagnostic_log_size: resolve_diagnostic_log_size(env, settings),
+        quiet: env.bool("QUIET"),
+    }
+}
+
+priv fn resolve_telemetry_persist(env: Env, settings: Settings) -> bool {
+    if env.alias("TELEMETRY_PERSIST") is .Some(raw) {
+        return raw == "1" || raw == "true" || raw == "yes"
+    }
+    settings.boolean("telemetryPersist") == .Some(true)
+}
+
+/// A saved capacity: a finite positive number, floored.
+priv fn saved_capacity(settings: Settings, key: str) -> Option<i64> {
+    if settings.number(key) is .Some(n) && n.is_finite() && n > 0.0 {
+        return .Some(n.floor().to_i64())
+    }
+    .None
+}
+
+/// `resolveTelemetryCapacity` (src/telemetry/store.ts:18): an empty variable
+/// defers to the setting; a set but invalid one forces 1000.
+pub fn resolve_telemetry_size(env: Env, settings: Settings) -> i64 {
+    let raw = env.alias("TELEMETRY_SIZE")
+    if js_truthy(raw) {
+        if js_int_to_i64(js_parse_int(raw ?? "")) is .Some(n) && n > 0 {
+            return n
+        }
+        return 1000
+    }
+    saved_capacity(settings, "telemetrySize") ?? 1000
+}
+
+/// `resolveDiagnosticLogCapacity` (src/telemetry/logStore.ts:27): any set
+/// variable, even `""`, outranks the setting; invalid forces 500.
+pub fn resolve_diagnostic_log_size(env: Env, settings: Settings) -> i64 {
+    if env.alias("DIAGNOSTIC_LOG_SIZE").is_some() {
+        if env.int_value("DIAGNOSTIC_LOG_SIZE") is .Some(n) && n > 0 {
+            return n
+        }
+        return 500
+    }
+    saved_capacity(settings, "diagnosticLogSize") ?? 500
+}
+
+/// `resolveErrorReportingDsn` (src/errorReporting/index.ts:83): the trimmed
+/// variable if non-empty (no alias), else the trimmed string setting. DSN
+/// validation happens where it is used.
+pub fn resolve_error_reporting_dsn(env: Env, settings: Settings) -> Option<str> {
+    if trimmed_non_empty(env.raw("MERIDIAN_ERROR_REPORTING_DSN")) is .Some(v) {
+        return .Some(v)
+    }
+    trimmed_non_empty(settings.string("errorReportingDsn"))
+}
+
+/// Update-check endpoints (src/proxy/updateCheck.ts:63, src/proxy/pluginUpdateCheck.ts:165).
+@derive(Eq, Show)
+pub struct UpdateCheckConfig {
+    /// `checkForUpdates === true` unless `NO_UPDATE_CHECK` (src/proxy/updateCheck.ts:150).
+    pub enabled: bool
+    /// `env("UPDATE_CHECK_URL") ?? <npm dist-tags>`; `""` is kept.
+    pub url: str
+    /// Plugin checks: the registry, trailing slashes removed, or `.None`
+    /// when a mirror URL is set without a registry.
+    pub plugin_registry: Option<str>
+}
+
+pub const DEFAULT_UPDATE_CHECK_URL: str = "https://registry.npmjs.org/-/package/@rynfar/meridian/dist-tags"
+
+pub fn resolve_update_check(env: Env, settings: Settings) -> UpdateCheckConfig {
+    let registry: Option<str> = if non_empty_opt(env.alias("UPDATE_CHECK_REGISTRY")) is .Some(r) {
+        .Some(strip_trailing_slashes(r))
+    } else if js_truthy(env.alias("UPDATE_CHECK_URL")) {
+        .None
+    } else {
+        .Some("https://registry.npmjs.org")
+    }
+    UpdateCheckConfig {
+        enabled: !env.bool("NO_UPDATE_CHECK") && settings.boolean("checkForUpdates") == .Some(true),
+        url: env.alias("UPDATE_CHECK_URL") ?? DEFAULT_UPDATE_CHECK_URL,
+        plugin_registry: registry,
+    }
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// `MERIDIAN_BUILD_SOURCE` (src/proxy/buildInfo.ts:140).
+@derive(Copy, Eq, Show)
+pub enum BuildSource {
+    Npm
+    Local
+    Dev
+}
+
+@derive(Eq, Show)
+pub struct BuildStamp {
+    pub source: BuildSource
+    pub sha: Option<str>
+    pub branch: Option<str>
+    /// `undefined` when unset; any other value but `1`/`true`/`yes` is false.
+    pub dirty: Option<bool>
+}
+
+/// `getBuildInfo`'s environment part (src/proxy/buildInfo.ts:160).
+/// `module_path` is where the running code lives.
+pub fn resolve_build_stamp(env: Env, module_path: str) -> BuildStamp {
+    let stamped = env.raw("MERIDIAN_BUILD_SOURCE") ?? ""
+    let source: BuildSource = if stamped == "npm" {
+        .Npm
+    } else if stamped == "local" {
+        .Local
+    } else if stamped == "dev" {
+        .Dev
+    } else if module_path.contains("node_modules") {
+        .Npm
+    } else {
+        .Local
+    }
+    let dirty_raw = env.raw("MERIDIAN_BUILD_DIRTY")
+    BuildStamp {
+        source,
+        sha: trimmed_non_empty(env.raw("MERIDIAN_BUILD_SHA")),
+        branch: trimmed_non_empty(env.raw("MERIDIAN_BUILD_BRANCH")),
+        dirty: if dirty_raw.is_some() { .Some(is_truthy_word(dirty_raw)) } else { .None },
+    }
+}
+
+/// Authentication and profile sources.
+@derive(Eq, Show)
+pub struct AuthConfig {
+    /// `MERIDIAN_API_KEY || undefined`, untrimmed (src/proxy/auth.ts:28).
+    pub api_key: Option<str>
+    /// `MERIDIAN_PROFILES` when truthy; parsed by the profiles subsystem,
+    /// which logs and ignores invalid JSON (bin/cli.ts:368).
+    pub profiles_json: Option<str>
+    /// Read only when `MERIDIAN_PROFILES` is set (bin/cli.ts:371); the
+    /// caller drops it if that JSON fails to parse.
+    pub default_profile: Option<str>
+    /// `MERIDIAN_OPENCODE_ATTESTATION_KEY` when set at all: even `""`
+    /// replaces the key file and so disables attestation
+    /// (src/proxy/priorityAttestation.ts:67).
+    pub attestation_key: Option<str>
+}
+
+pub fn resolve_auth(env: Env) -> AuthConfig {
+    let profiles_json = env.non_empty("MERIDIAN_PROFILES")
+    AuthConfig {
+        api_key: env.non_empty("MERIDIAN_API_KEY"),
+        default_profile: if profiles_json.is_some() { env.non_empty("MERIDIAN_DEFAULT_PROFILE") } else { .None },
+        profiles_json,
+        attestation_key: env.raw("MERIDIAN_OPENCODE_ATTESTATION_KEY"),
+    }
+}
+
+/// OpenCode's config directory for `setup` (src/proxy/setup.ts:80):
+/// `OPENCODE_CONFIG_DIR` verbatim, then `$XDG_CONFIG_HOME/opencode`, then
+/// `%APPDATA%/opencode` on Windows, then `~/.config/opencode`.
+pub fn opencode_config_dir(env: Env, home: str, windows: bool) -> str {
+    if env.non_empty("OPENCODE_CONFIG_DIR") is .Some(d) {
+        return d
+    }
+    if env.non_empty("XDG_CONFIG_HOME") is .Some(x) {
+        return node_join(x, "opencode")
+    }
+    if windows {
+        if env.non_empty("APPDATA") is .Some(a) {
+            return node_join(a, "opencode")
+        }
+    }
+    node_join(home, ".config/opencode")
+}
+
+/// Pi's agent directory (src/proxy/piSetup.ts:42). A value without `~` is
+/// `path.resolve`d against `cwd`.
+pub fn pi_agent_dir(env: Env, home: str, cwd: str) -> str {
+    let .Some(d) = env.non_empty("PI_CODING_AGENT_DIR") else { return node_join(home, ".pi/agent") }
+    if d == "~" {
+        return home.clone()
+    }
+    if d.starts_with("~/") {
+        return node_join(home, d[2..])
+    }
+    if d.starts_with("/") {
+        return node_resolve_tail(d)
+    }
+    node_resolve_tail(node_join(cwd, d))
+}
+
+/// `path.resolve` on an absolute path: normalised, without a trailing slash.
+priv fn node_resolve_tail(p: str) -> str {
+    let n = node_normalize(p)
+    if n.len() > 1 && n.ends_with("/") {
+        return n[0..n.len() - 1].clone()
+    }
+    n
+}

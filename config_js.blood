@@ -1,0 +1,284 @@
+namespace blood_meridian.config
+
+// JavaScript value semantics that Meridian's configuration parsing relies on.
+// Meridian runs on Node, so `parseInt`, `Number()`, `String.prototype.trim`
+// and `path.join` decide what a variable means. These reproduce them exactly
+// for the inputs an environment variable or a JSON file can carry.
+
+/// Whether `c` is whitespace to ECMAScript's `trim`, `parseInt` and `Number`
+/// (WhiteSpace plus LineTerminator).
+pub fn is_js_space(c: u32) -> bool {
+    if c == 0x09 || c == 0x0A || c == 0x0B || c == 0x0C || c == 0x0D || c == 0x20 {
+        return true
+    }
+    if c == 0xA0 || c == 0x1680 || c == 0x2028 || c == 0x2029 || c == 0x202F {
+        return true
+    }
+    if c == 0x205F || c == 0x3000 || c == 0xFEFF {
+        return true
+    }
+    c >= 0x2000 && c <= 0x200A
+}
+
+/// Byte offset of the first non-whitespace scalar in `s`.
+priv fn js_space_end(s: str) -> u64 {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !is_js_space(d.c) {
+            return at
+        }
+        at += d.len
+    }
+    at
+}
+
+/// Byte offset just past the last non-whitespace scalar in `s`.
+priv fn js_space_start_of_tail(s: str) -> u64 {
+    let at: u64 = 0
+    let last_end: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        if !is_js_space(d.c) {
+            last_end = at
+        }
+    }
+    last_end
+}
+
+/// `s.trim()` in JavaScript: strips Unicode whitespace, not only ASCII.
+pub fn js_trim(s: str) -> str {
+    let from = js_space_end(s)
+    if from == s.len() {
+        return ""
+    }
+    let to = js_space_start_of_tail(s)
+    s[from..to].clone()
+}
+
+/// `s.toLowerCase()` for the ASCII and Latin values configuration carries.
+pub fn js_lower(s: str) -> str {
+    std.text.lower(s)
+}
+
+/// `parseInt(s, 10)`: leading whitespace, an optional sign, then the longest
+/// run of decimal digits. `.None` is `NaN`; trailing text is ignored, so
+/// `"12abc"` is 12, `"1e3"` is 1 and `"1.9"` is 1.
+pub fn js_parse_int(s: str) -> Option<f64> {
+    let at = js_space_end(s)
+    let negative = false
+    if at < s.len() {
+        let b = s.byte(at)
+        if b == '-' {
+            negative = true
+            at += 1
+        } else if b == '+' {
+            at += 1
+        }
+    }
+    let value: f64 = 0.0
+    let digits: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if b < '0' || b > '9' {
+            break
+        }
+        value = value * 10.0 + (b - '0').to_f64()
+        digits += 1
+        at += 1
+    }
+    if digits == 0 {
+        return .None
+    }
+    if negative {
+        return .Some(0.0 - value)
+    }
+    .Some(value)
+}
+
+/// Whether every byte of `s` is a digit valid in `radix` (2, 8 or 16).
+priv fn all_radix_digits(s: view str, radix: u64) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if radix_digit(s.byte(i)) >= radix {
+            return false
+        }
+    }
+    true
+}
+
+priv fn radix_digit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_u64()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a').to_u64() + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A').to_u64() + 10
+    }
+    99
+}
+
+priv fn radix_value(s: view str, radix: u64) -> f64 {
+    let value: f64 = 0.0
+    for i in 0..s.len() {
+        value = value * radix.to_f64() + radix_digit(s.byte(i)).to_f64()
+    }
+    value
+}
+
+/// Whether `s` is a StrDecimalLiteral body without its sign: digits with an
+/// optional fraction and exponent, or `Infinity`.
+priv fn is_decimal_literal(s: view str) -> bool {
+    if s == "Infinity" {
+        return true
+    }
+    let at: u64 = 0
+    let int_digits: u64 = 0
+    while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' {
+        int_digits += 1
+        at += 1
+    }
+    let frac_digits: u64 = 0
+    if at < s.len() && s.byte(at) == '.' {
+        at += 1
+        while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' {
+            frac_digits += 1
+            at += 1
+        }
+    }
+    if int_digits + frac_digits == 0 {
+        return false
+    }
+    if at < s.len() && (s.byte(at) == 'e' || s.byte(at) == 'E') {
+        at += 1
+        if at < s.len() && (s.byte(at) == '+' || s.byte(at) == '-') {
+            at += 1
+        }
+        let exp_digits: u64 = 0
+        while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' {
+            exp_digits += 1
+            at += 1
+        }
+        if exp_digits == 0 {
+            return false
+        }
+    }
+    at == s.len()
+}
+
+/// `Number(s)` for a string: the whole trimmed text must be a number.
+/// `.None` is `NaN`. The empty and all-whitespace strings are 0; `0x10` is
+/// 16, `0b11` 3, `0o17` 15; `1e3` is 1000; `Infinity` is infinite; `12abc`,
+/// `1_000` and `- 1` are `NaN`.
+pub fn js_number(s: str) -> Option<f64> {
+    let t = js_trim(s)
+    if t.is_empty() {
+        return .Some(0.0)
+    }
+    if t.len() > 2 && t.byte(0) == '0' {
+        let tag = t.byte(1)
+        let body: view str = t[2..]
+        if tag == 'x' || tag == 'X' {
+            return if all_radix_digits(body, 16) { .Some(radix_value(body, 16)) } else { .None }
+        }
+        if tag == 'o' || tag == 'O' {
+            return if all_radix_digits(body, 8) { .Some(radix_value(body, 8)) } else { .None }
+        }
+        if tag == 'b' || tag == 'B' {
+            return if all_radix_digits(body, 2) { .Some(radix_value(body, 2)) } else { .None }
+        }
+    }
+    let negative = t.byte(0) == '-'
+    let unsigned: view str = if t.byte(0) == '-' || t.byte(0) == '+' { t[1..] } else { t[0..] }
+    if !is_decimal_literal(unsigned) {
+        return .None
+    }
+    let magnitude: f64 = if unsigned == "Infinity" {
+        std.f64.INFINITY
+    } else {
+        std.num.parse_f64(decimal_for_parse(unsigned)) ?? 0.0
+    }
+    if negative {
+        return .Some(0.0 - magnitude)
+    }
+    .Some(magnitude)
+}
+
+/// `parse_f64` wants a digit on each side of the point; JavaScript does not.
+priv fn decimal_for_parse(s: view str) -> str {
+    let out: str = ""
+    if s.byte(0) == '.' {
+        out.push("0")
+    }
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == '.' && (at + 1 == s.len() || s.byte(at + 1) == 'e' || s.byte(at + 1) == 'E') {
+            out.push(".0")
+        } else {
+            out.push(s[at..at + 1])
+        }
+        at += 1
+    }
+    out
+}
+
+/// `path.join(a, b)` on POSIX: join with `/`, then `path.normalize`, which
+/// folds `.` and `..` and repeated slashes but keeps a trailing slash. An
+/// empty result is `"."`.
+pub fn node_join(a: str, b: str) -> str {
+    let joined: str = ""
+    if !a.is_empty() {
+        joined.push(a)
+    }
+    if !b.is_empty() {
+        if !joined.is_empty() {
+            joined.push("/")
+        }
+        joined.push(b)
+    }
+    node_normalize(joined)
+}
+
+/// `path.normalize(p)` on POSIX.
+pub fn node_normalize(p: str) -> str {
+    if p.is_empty() {
+        return "."
+    }
+    let absolute = p.byte(0) == '/'
+    let trailing = p.byte(p.len() - 1) == '/'
+    let parts: Vec<str> = []
+    for seg in p.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            let n = parts.len()
+            if n > 0 && parts[n - 1] != ".." {
+                parts.truncate(n - 1)
+            } else if !absolute {
+                parts.push("..")
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    let body = std.text.join(parts, "/")
+    let out: str = ""
+    if absolute {
+        out.push("/")
+    }
+    out.push(body)
+    if out.is_empty() {
+        out.push(".")
+    }
+    if trailing && out != "/" {
+        out.push("/")
+    }
+    out
+}

@@ -1,0 +1,100 @@
+namespace blood_meridian.config
+
+// The configuration subsystem's entry point. `resolve` is pure: it takes the
+// environment, the process facts Node would ask the OS for, the text of
+// settings.json, and argv, and returns everything Meridian derives from
+// them. `config_io.blood` gathers those inputs from the real process.
+//
+// Read timing follows Meridian: the listener, session and telemetry groups
+// are read once at start; routing, request flags, models and reachability
+// are re-read per request, so callers resolve those again from a fresh
+// `Env` and `Settings` rather than caching this snapshot.
+
+/// What `resolve` reads.
+pub struct Inputs {
+    pub env: Env
+    /// `os.homedir()`.
+    pub home: str
+    /// `process.cwd()`.
+    pub cwd: str
+    /// `process.pid`, for socket activation.
+    pub pid: u64
+    /// The text of `<config dir>/settings.json`, `.None` when missing or
+    /// unreadable.
+    pub settings_text: Option<str>
+    /// `process.argv.slice(2)`.
+    pub args: Vec<str>
+}
+
+/// Everything Meridian derives from its environment, files and argv.
+pub struct Config {
+    pub command: Command
+    pub paths: Paths
+    pub settings: Settings
+    pub server: ServerConfig
+    /// `.Some(3)` when systemd handed over the listening socket.
+    pub socket_fd: Option<u64>
+    pub session: SessionConfig
+    pub telemetry: TelemetryConfig
+    pub models: ModelConfig
+    pub auth: AuthConfig
+    pub request: RequestFlags
+    pub routing: Result<RoutingMode, TypeErrorThrown>
+    pub priority_failback: Result<PriorityFailback, TypeErrorThrown>
+    pub extra_usage: Result<ExtraUsagePolicy, TypeErrorThrown>
+    pub profile_order: Option<Vec<JsValue>>
+    pub weekly_reserves: WeeklyReserves
+    pub cache_keepalive: CacheKeepaliveMode
+    pub cache_keepalive_max_beats: i64
+    pub cache_keepalive_max_in_flight: i64
+    pub reachability: ReachabilityThresholds
+    pub renewal_warn_days: f64
+    pub transcript_sweep_interval_ms: i64
+    pub error_reporting_dsn: Option<str>
+    pub update_check: UpdateCheckConfig
+    /// Lines Meridian prints to stderr while reading these values, in order.
+    pub warnings: Vec<str>
+}
+
+/// Resolve the whole configuration from `inputs`.
+pub fn resolve(inputs: Inputs) -> Config {
+    let env = inputs.env
+    let paths = resolve_paths(env, inputs.home)
+    let settings = Settings.parse(inputs.settings_text)
+    let warnings: Vec<str> = []
+    let server = resolve_server(env, paths)
+    let session = resolve_session(env)
+    let models = resolve_models(env, settings)
+    if default_agent_warning(env) is .Some(w) {
+        warnings.push(w)
+    }
+    warnings.append_move(server.1)
+    warnings.append_move(session.1)
+    warnings.append_move(models.1)
+    Config {
+        command: parse_command(inputs.args, env),
+        socket_fd: socket_activation_fd(env, inputs.pid),
+        server: server.0,
+        session: session.0,
+        telemetry: resolve_telemetry(env, settings),
+        models: models.0,
+        auth: resolve_auth(env),
+        request: resolve_request_flags(env),
+        routing: resolve_routing_mode(env, settings),
+        priority_failback: resolve_priority_failback(env, settings),
+        extra_usage: resolve_extra_usage(env, settings),
+        profile_order: resolve_profile_order(env, settings),
+        weekly_reserves: resolve_weekly_reserves(env, settings),
+        cache_keepalive: resolve_cache_keepalive(env, settings),
+        cache_keepalive_max_beats: resolve_cache_keepalive_max_beats(env),
+        cache_keepalive_max_in_flight: resolve_cache_keepalive_max_in_flight(env),
+        reachability: resolve_reachability(env, settings),
+        renewal_warn_days: resolve_renewal_warn_days(env),
+        transcript_sweep_interval_ms: std.num.max(0i64, env.int("TRANSCRIPT_SWEEP_INTERVAL_MS", 10_800_000)),
+        error_reporting_dsn: resolve_error_reporting_dsn(env, settings),
+        update_check: resolve_update_check(env, settings),
+        warnings,
+        paths,
+        settings,
+    }
+}

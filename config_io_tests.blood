@@ -1,0 +1,40 @@
+namespace blood_meridian.config
+
+// The I/O layer against a temporary directory, never the real home.
+
+test "settings.json read: missing is .None, invalid UTF-8 is replaced (src/settings.ts:197)" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bm-config")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let file = node_join(dir, "settings.json")
+        assert io_read_text(file) == .None
+        std.sys.Fs.write(file, b"{\"routing\":\"sticky\"}")?
+        let s = Settings.parse(io_read_text(file))
+        assert s.string("routing") == .Some("sticky")
+        std.sys.Fs.write(file, [0x22u8, 0xFF, 0x22])?
+        assert io_read_text(file) == .Some("\"\u{fffd}\"")
+        assert io_read_text(dir) == .None
+    }
+}
+
+test "session dir plan: legacy directory only is linked, otherwise the new one (src/proxy/sessionStore.ts:816)" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bm-home")?
+        let home = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let p = resolve_paths(Env.empty(), home)
+        assert io_session_dir(p) == SessionDirPlan { dir: node_join(home, ".cache/meridian"), link_from_legacy: .None }
+        std.sys.Fs.make_dir_all(node_join(home, ".cache/opencode-claude-max-proxy"))?
+        assert io_session_dir(p) == SessionDirPlan { dir: node_join(home, ".cache/meridian"), link_from_legacy: .Some(node_join(home, ".cache/opencode-claude-max-proxy")) }
+        std.sys.Fs.make_dir_all(node_join(home, ".cache/meridian"))?
+        assert io_session_dir(p).link_from_legacy == .None
+        let custom = resolve_paths(Env.from_pairs([("MERIDIAN_SESSION_DIR", "/elsewhere")]), home)
+        assert io_session_dir(custom).dir == "/elsewhere"
+    }
+}
+
+test "io_home keeps an empty HOME, as Node's homedir() does" {
+    assert io_home(Env.from_pairs([("HOME", "")])) == ""
+    assert io_home(Env.from_pairs([("HOME", "/u")])) == "/u"
+}

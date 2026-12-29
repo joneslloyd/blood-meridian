@@ -1,0 +1,94 @@
+namespace blood_meridian.config
+
+test "unset MERIDIAN_CONFIG_DIR resolves to the directory it always has (config-dir.test.ts:56-66)" {
+    let p = resolve_paths(Env.empty(), "/home/u")
+    assert p.config_dir == "/home/u/.config/meridian"
+    assert p.profiles_file == "/home/u/.config/meridian/profiles.json"
+    assert p.settings_file == "/home/u/.config/meridian/settings.json"
+    assert p.profile_dir("work") == "/home/u/.config/meridian/profiles/work"
+    assert p.adapter_instances_file == "/home/u/.config/meridian/adapter-instances.json"
+    assert p.sdk_features_file == "/home/u/.config/meridian/sdk-features.json"
+    assert p.pricing_file == "/home/u/.config/meridian/model-pricing.json"
+    assert p.telemetry_db == "/home/u/.config/meridian/telemetry.db"
+}
+
+test "an empty MERIDIAN_CONFIG_DIR is unset, not the root (config-dir.test.ts:68-71)" {
+    assert resolve_paths(Env.from_pairs([("MERIDIAN_CONFIG_DIR", "")]), "/home/u").config_dir == "/home/u/.config/meridian"
+}
+
+test "a set MERIDIAN_CONFIG_DIR moves every config path (config-dir.test.ts:73-78)" {
+    let p = resolve_paths(Env.from_pairs([("MERIDIAN_CONFIG_DIR", "/tmp/a")]), "/home/u")
+    assert p.config_dir == "/tmp/a"
+    assert p.profiles_file == "/tmp/a/profiles.json"
+    assert p.profile_dir("work") == "/tmp/a/profiles/work"
+    assert p.organizations_file == "/tmp/a/organizations.json"
+    assert p.attestation_key_file == "/tmp/a/opencode-turn.key"
+    assert p.default_config_dir == "/home/u/.config/meridian"
+}
+
+test "XDG_CONFIG_HOME is deliberately ignored (config-dir.test.ts:87-98)" {
+    let p = resolve_paths(Env.from_pairs([("XDG_CONFIG_HOME", "/x")]), "/home/u")
+    assert p.config_dir == "/home/u/.config/meridian"
+}
+
+test "the attestation key uses ?? so an empty dir makes it CWD-relative (src/proxy/priorityAttestation.ts:47)" {
+    assert resolve_paths(Env.from_pairs([("MERIDIAN_CONFIG_DIR", "")]), "/home/u").attestation_key_file == "opencode-turn.key"
+}
+
+test "design-token.json does not follow MERIDIAN_CONFIG_DIR (src/proxy/design.ts:51)" {
+    let p = resolve_paths(Env.from_pairs([("MERIDIAN_CONFIG_DIR", "/tmp/a")]), "/home/u")
+    assert p.design_token_file == "/home/u/.config/meridian/design-token.json"
+    assert resolve_paths(Env.from_pairs([("MERIDIAN_DESIGN_TOKEN_PATH", "/t.json")]), "/h").design_token_file == "/t.json"
+    assert resolve_paths(Env.from_pairs([("MERIDIAN_DESIGN_TOKEN_PATH", "")]), "/h").design_token_file == "/h/.config/meridian/design-token.json"
+}
+
+test "cache files never follow MERIDIAN_CONFIG_DIR (src/proxy/updateCheck.ts:58, pluginUpdateCheck.ts:103)" {
+    let p = resolve_paths(Env.from_pairs([("MERIDIAN_CONFIG_DIR", "/tmp/a")]), "/home/u")
+    assert p.update_check_file == "/home/u/.cache/meridian/update-check.json"
+    assert p.plugin_update_check_file == "/home/u/.cache/meridian/plugin-update-check.json"
+    assert p.session_dir == "/home/u/.cache/meridian"
+    assert p.session_dir_is_default
+    assert resolve_paths(Env.from_pairs([("MERIDIAN_UPDATE_CHECK_PATH", "")]), "/h").update_check_file == ""
+    assert resolve_paths(Env.from_pairs([("CLAUDE_PROXY_PLUGIN_UPDATE_CHECK_PATH", "/p")]), "/h").plugin_update_check_file == "/p"
+}
+
+test "the session dir chain uses || so empty falls through to the alias (src/proxy/sessionStore.ts:797)" {
+    let p = resolve_paths(Env.from_pairs([("MERIDIAN_SESSION_DIR", ""), ("CLAUDE_PROXY_SESSION_DIR", "/s")]), "/h")
+    assert p.session_dir == "/s"
+    assert !p.session_dir_is_default
+}
+
+test "pricing uses a truthy env(); telemetry DB uses ?? (pricingStore.ts:30, telemetry/index.ts:49)" {
+    assert resolve_paths(Env.from_pairs([("MERIDIAN_PRICING_CONFIG", "")]), "/h").pricing_file == "/h/.config/meridian/model-pricing.json"
+    assert resolve_paths(Env.from_pairs([("CLAUDE_PROXY_PRICING_CONFIG", "/p.json")]), "/h").pricing_file == "/p.json"
+    assert resolve_paths(Env.from_pairs([("MERIDIAN_TELEMETRY_DB", "")]), "/h").telemetry_db == ""
+}
+
+test "an empty HOME gives relative paths, as Node's homedir() does" {
+    assert resolve_paths(Env.empty(), "").config_dir == ".config/meridian"
+}
+
+test "a relative MERIDIAN_CONFIG_DIR stays relative and is normalised by path.join (src/configDir.ts:40)" {
+    let p = resolve_paths(Env.from_pairs([("MERIDIAN_CONFIG_DIR", "./dev//meridian/")]), "/h")
+    assert p.config_dir == "./dev//meridian/"
+    assert p.settings_file == "dev/meridian/settings.json"
+}
+
+test "resolve combines every group from one set of inputs" {
+    let inputs = Inputs {
+        env: Env.from_pairs([("MERIDIAN_PORT", "4000"), ("MERIDIAN_ROUTING", "sticky"), ("MERIDIAN_MAX_SESSIONS", "-1")]),
+        home: "/h",
+        cwd: "/w",
+        pid: 7,
+        settings_text: .Some("{\"cacheKeepalive\":\"client\"}"),
+        args: ["status"],
+    }
+    let c = resolve(inputs)
+    assert c.command == .Status
+    assert c.server.port == .Some(4000)
+    assert c.routing == .Ok(.Sticky)
+    assert c.cache_keepalive == .Client
+    assert c.socket_fd == .None
+    assert c.transcript_sweep_interval_ms == 10_800_000
+    assert c.warnings == ["[PROXY] Invalid MERIDIAN_MAX_SESSIONS value \"-1\"; using default 1000"]
+}

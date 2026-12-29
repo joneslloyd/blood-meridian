@@ -1,0 +1,111 @@
+namespace blood_meridian.config
+
+priv fn saved(json: str) -> Settings {
+    Settings.parse(.Some(json.clone()))
+}
+
+test "telemetry defaults (src/telemetry/index.ts:45-52)" {
+    let t = resolve_telemetry(Env.empty(), Settings.empty())
+    assert !t.persist
+    assert t.retention_days == .Num(7.0)
+    assert t.telemetry_size == 1000
+    assert t.diagnostic_log_size == 500
+    assert !t.quiet
+}
+
+test "any set TELEMETRY_PERSIST decides, even empty or 0 (src/telemetry/index.ts:29)" {
+    let on = saved("{\"telemetryPersist\":true}")
+    assert resolve_telemetry(Env.empty(), on).persist
+    assert !resolve_telemetry(Env.from_pairs([("MERIDIAN_TELEMETRY_PERSIST", "")]), on).persist
+    assert !resolve_telemetry(Env.from_pairs([("MERIDIAN_TELEMETRY_PERSIST", "TRUE")]), on).persist
+    assert resolve_telemetry(Env.from_pairs([("CLAUDE_PROXY_TELEMETRY_PERSIST", "yes")]), Settings.empty()).persist
+    assert !resolve_telemetry(Env.empty(), saved("{\"telemetryPersist\":\"true\"}")).persist
+}
+
+test "retention days: parseable env, else the raw saved value, else 7 (src/telemetry/index.ts:50)" {
+    let s = saved("{\"telemetryRetentionDays\":30}")
+    assert resolve_telemetry(Env.from_pairs([("MERIDIAN_TELEMETRY_RETENTION_DAYS", "0")]), s).retention_days == .Num(0.0)
+    assert resolve_telemetry(Env.from_pairs([("MERIDIAN_TELEMETRY_RETENTION_DAYS", "x")]), s).retention_days == .Num(30.0)
+    assert resolve_telemetry(Env.empty(), saved("{\"telemetryRetentionDays\":\"9\"}")).retention_days == .Str("9")
+    assert resolve_telemetry(Env.empty(), saved("{\"telemetryRetentionDays\":null}")).retention_days == .Num(7.0)
+}
+
+test "telemetry size: empty defers to the setting, invalid forces 1000 (src/telemetry/store.ts:18-37)" {
+    let s = saved("{\"telemetrySize\":250.7}")
+    assert resolve_telemetry_size(Env.empty(), s) == 250
+    assert resolve_telemetry_size(Env.from_pairs([("MERIDIAN_TELEMETRY_SIZE", "")]), s) == 250
+    assert resolve_telemetry_size(Env.from_pairs([("MERIDIAN_TELEMETRY_SIZE", "0")]), s) == 1000
+    assert resolve_telemetry_size(Env.from_pairs([("MERIDIAN_TELEMETRY_SIZE", "64rows")]), s) == 64
+    assert resolve_telemetry_size(Env.empty(), saved("{\"telemetrySize\":-1}")) == 1000
+}
+
+test "diagnostic log size: even an empty variable outranks the setting (src/telemetry/logStore.ts:27-48)" {
+    let s = saved("{\"diagnosticLogSize\":100}")
+    assert resolve_diagnostic_log_size(Env.empty(), s) == 100
+    assert resolve_diagnostic_log_size(Env.from_pairs([("MERIDIAN_DIAGNOSTIC_LOG_SIZE", "")]), s) == 500
+    assert resolve_diagnostic_log_size(Env.from_pairs([("CLAUDE_PROXY_DIAGNOSTIC_LOG_SIZE", "50")]), s) == 50
+}
+
+test "error reporting DSN: trimmed env wins, no alias (src/errorReporting/index.ts:83)" {
+    let s = saved("{\"errorReportingDsn\":\" https://k@h/1 \"}")
+    assert resolve_error_reporting_dsn(Env.empty(), s) == .Some("https://k@h/1")
+    assert resolve_error_reporting_dsn(Env.from_pairs([("MERIDIAN_ERROR_REPORTING_DSN", "  ")]), s) == .Some("https://k@h/1")
+    assert resolve_error_reporting_dsn(Env.from_pairs([("MERIDIAN_ERROR_REPORTING_DSN", " x ")]), s) == .Some("x")
+    assert resolve_error_reporting_dsn(Env.from_pairs([("CLAUDE_PROXY_ERROR_REPORTING_DSN", "x")]), Settings.empty()) == .None
+}
+
+test "update checks are opt-in and the env opt-out wins (update-check.test.ts, src/proxy/updateCheck.ts:150)" {
+    let on = saved("{\"checkForUpdates\":true}")
+    assert resolve_update_check(Env.empty(), on).enabled
+    assert !resolve_update_check(Env.empty(), Settings.empty()).enabled
+    assert !resolve_update_check(Env.from_pairs([("MERIDIAN_NO_UPDATE_CHECK", "1")]), on).enabled
+    assert resolve_update_check(Env.empty(), on).url == DEFAULT_UPDATE_CHECK_URL
+}
+
+test "a mirror URL without a registry turns plugin checks off (plugin-update-check.test.ts, src/proxy/pluginUpdateCheck.ts:165)" {
+    assert resolve_update_check(Env.empty(), Settings.empty()).plugin_registry == .Some("https://registry.npmjs.org")
+    assert resolve_update_check(Env.from_pairs([("MERIDIAN_UPDATE_CHECK_URL", "https://m/x")]), Settings.empty()).plugin_registry == .None
+    assert resolve_update_check(Env.from_pairs([("MERIDIAN_UPDATE_CHECK_URL", "https://m/x"), ("MERIDIAN_UPDATE_CHECK_REGISTRY", "https://m//")]), Settings.empty()).plugin_registry == .Some("https://m")
+    let empty = resolve_update_check(Env.from_pairs([("MERIDIAN_UPDATE_CHECK_URL", "")]), Settings.empty())
+    assert empty.url == ""
+    assert empty.plugin_registry == .Some("https://registry.npmjs.org")
+}
+
+test "build stamp (build-info.test.ts, src/proxy/buildInfo.ts:140-165)" {
+    let d = resolve_build_stamp(Env.empty(), "/usr/lib/node_modules/@rynfar/meridian/dist/cli.js")
+    assert d == BuildStamp { source: .Npm, sha: .None, branch: .None, dirty: .None }
+    assert resolve_build_stamp(Env.empty(), "/src/meridian/dist/cli.js").source == .Local
+    assert resolve_build_stamp(Env.from_pairs([("MERIDIAN_BUILD_SOURCE", "dev")]), "/x/node_modules/y").source == .Dev
+    assert resolve_build_stamp(Env.from_pairs([("MERIDIAN_BUILD_SOURCE", "DEV")]), "/x").source == .Local
+    let s = resolve_build_stamp(Env.from_pairs([("MERIDIAN_BUILD_SHA", " abc "), ("MERIDIAN_BUILD_BRANCH", " "), ("MERIDIAN_BUILD_DIRTY", "")]), "/x")
+    assert s.sha == .Some("abc")
+    assert s.branch == .None
+    assert s.dirty == .Some(false)
+}
+
+test "auth sources (src/proxy/auth.ts:28, bin/cli.ts:368-371, priorityAttestation.ts:67)" {
+    let a = resolve_auth(Env.from_pairs([("MERIDIAN_API_KEY", ""), ("MERIDIAN_DEFAULT_PROFILE", "work")]))
+    assert a.api_key == .None
+    assert a.profiles_json == .None
+    assert a.default_profile == .None
+    let b = resolve_auth(Env.from_pairs([("MERIDIAN_API_KEY", " k "), ("MERIDIAN_PROFILES", "[]"), ("MERIDIAN_DEFAULT_PROFILE", "work"), ("MERIDIAN_OPENCODE_ATTESTATION_KEY", "")]))
+    assert b.api_key == .Some(" k ")
+    assert b.default_profile == .Some("work")
+    assert b.attestation_key == .Some("")
+}
+
+test "OpenCode config directory order (src/proxy/setup.ts:80)" {
+    assert opencode_config_dir(Env.empty(), "/h", false) == "/h/.config/opencode"
+    assert opencode_config_dir(Env.from_pairs([("XDG_CONFIG_HOME", "/x")]), "/h", false) == "/x/opencode"
+    assert opencode_config_dir(Env.from_pairs([("XDG_CONFIG_HOME", "/x"), ("OPENCODE_CONFIG_DIR", "rel/oc")]), "/h", false) == "rel/oc"
+    assert opencode_config_dir(Env.from_pairs([("APPDATA", "C:/A")]), "/h", true) == "C:/A/opencode"
+    assert opencode_config_dir(Env.from_pairs([("APPDATA", "C:/A")]), "/h", false) == "/h/.config/opencode"
+}
+
+test "Pi agent directory (src/proxy/piSetup.ts:42)" {
+    assert pi_agent_dir(Env.empty(), "/h", "/cwd") == "/h/.pi/agent"
+    assert pi_agent_dir(Env.from_pairs([("PI_CODING_AGENT_DIR", "~")]), "/h", "/cwd") == "/h"
+    assert pi_agent_dir(Env.from_pairs([("PI_CODING_AGENT_DIR", "~/pi")]), "/h", "/cwd") == "/h/pi"
+    assert pi_agent_dir(Env.from_pairs([("PI_CODING_AGENT_DIR", "pi/agent/")]), "/h", "/cwd") == "/cwd/pi/agent"
+    assert pi_agent_dir(Env.from_pairs([("PI_CODING_AGENT_DIR", "/a/../b/")]), "/h", "/cwd") == "/b"
+}

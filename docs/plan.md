@@ -14,8 +14,8 @@ These items run in parallel:
 | --- | --- | --- | --- |
 | S1 | Spike: drive `claude.exe` over piped NDJSON while serving concurrent SSE (`spikes/process-sse/`). | None. | done |
 | S2 | Spike: `bsqlite` against Meridian's telemetry and SQLite bookkeeping files (`spikes/bsqlite/`). | None. | done |
-| H1 | Differential harness: stub CLI, fixtures from upstream mocks, side-by-side runner, Meridian-vs-Meridian self-check (`harness/`). | None. | running |
-| C1 | Port configuration and environment loading, with `docs/config-inventory.md`. | None. | running |
+| H1 | Differential harness: stub CLI, fixtures from upstream mocks, side-by-side runner, Meridian-vs-Meridian self-check (`harness/`). | None. | done |
+| C1 | Port configuration and environment loading, with `docs/config-inventory.md`. | None. | done |
 
 ## Phase 2: the Claude path
 
@@ -31,7 +31,7 @@ Each item is done when the harness shows no differences for it:
 | P3 | HTTP server skeleton: port 3456 binding, routing, health, admission and throttling, cancellation, error responses (`errors.ts`). Takes config as parameters until C1 lands. | S1. | running |
 | T1 | Client adapters and transforms (`adapters/`, `transforms/`, `adapter.ts`, `transform.ts`, `messages.ts`), as pure logic. | None. | running |
 | T2 | OpenAI translation (`openai.ts`, `openaiResponses.ts`), as pure logic. | None. | running |
-| T3 | Model catalogue and mapping (`models.ts`), as pure logic. | None. | running |
+| T3 | Model catalogue and mapping (`models.ts`), as pure logic. | None. | done |
 | P4 | `/v1/messages` (Anthropic), streaming and non-streaming. | P1, P2, P3, H1. | todo |
 | P5 | OpenAI-compatible endpoints (`/v1/chat/completions`, Responses). | P4. | todo |
 | P6 | Profiles, auth, and routing. | P4. | todo |

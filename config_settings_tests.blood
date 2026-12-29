@@ -1,0 +1,48 @@
+namespace blood_meridian.config
+
+// Mirrors upstream/src/__tests__/settings-unit.test.ts and src/settings.ts.
+
+test "a missing settings file reads as {} (settings-unit.test.ts:40)" {
+    let s = Settings.parse(.None)
+    assert s.get("routing") is .Undefined
+}
+
+test "corrupt JSON reads as {} instead of failing (settings-unit.test.ts:63)" {
+    let s = Settings.parse(.Some("not json{{{"))
+    assert s.get("routing") is .Undefined
+    assert !s.is_null()
+}
+
+test "settings keep each value's JSON type (src/settings.ts:197)" {
+    let s = Settings.parse(.Some("{\"routing\":\"sticky\",\"telemetrySize\":500,\"checkForUpdates\":true,\"profileOrder\":[\"a\"]}"))
+    assert s.string("routing") == .Some("sticky")
+    assert s.number("telemetrySize") == .Some(500.0)
+    assert s.boolean("checkForUpdates") == .Some(true)
+    assert s.string("telemetrySize") == .None
+    assert s.get("profileOrder") is .Json(_)
+}
+
+test "a duplicate key keeps the last value, as JSON.parse does" {
+    let s = Settings.parse(.Some("{\"routing\":\"sticky\",\"routing\":\"priority\"}"))
+    assert s.string("routing") == .Some("priority")
+}
+
+test "a non-object document has no keys, and null is flagged (src/settings.ts:213)" {
+    assert Settings.parse(.Some("[1,2]")).get("routing") is .Undefined
+    assert Settings.parse(.Some("5")).get("routing") is .Undefined
+    assert Settings.parse(.Some("null")).is_null()
+}
+
+test "?? falls through undefined and null only" {
+    assert JsValue.from_env(.None).or(.Str("x")) is .Str(_)
+    assert JsValue.Null.or(.Num(1.0)) is .Num(_)
+    assert JsValue.from_env(.Some("")).or(.Str("x")).as_str() == .Some("")
+}
+
+test "safe_int_in is Number.isSafeInteger with bounds" {
+    assert safe_int_in(.Some(3.0), 0.0, 10.0) == .Some(3)
+    assert safe_int_in(.Some(3.5), 0.0, 10.0) == .None
+    assert safe_int_in(.Some(-1.0), 0.0, 10.0) == .None
+    assert safe_int_in(.Some(9007199254740992.0), 0.0, 1e300) == .None
+    assert safe_int_in(.None, 0.0, 10.0) == .None
+}

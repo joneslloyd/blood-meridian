@@ -1,0 +1,218 @@
+namespace blood_meridian.models
+
+// String helpers that reproduce the JavaScript semantics `models.ts` relies
+// on, plus the small pure utilities from that file that are not about models.
+
+/// Whether `c` is whitespace to `String.prototype.trim` (ECMAScript
+/// WhiteSpace plus LineTerminator).
+priv fn is_js_space(c: u32) -> bool {
+    if c >= 0x09 && c <= 0x0d {
+        return true
+    }
+    if c == 0x20 || c == 0xa0 || c == 0x1680 || c == 0xfeff {
+        return true
+    }
+    if c >= 0x2000 && c <= 0x200a {
+        return true
+    }
+    c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+/// `s.trim()` in JavaScript: strips Unicode whitespace, not only ASCII.
+pub fn js_trim(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let d = std.text.decode_char(s, start)
+        if !is_js_space(d.c) {
+            break
+        }
+        start += d.len
+    }
+    let end: u64 = start
+    let at: u64 = start
+    while at < n {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        if !is_js_space(d.c) {
+            end = at
+        }
+    }
+    s[start..end].clone()
+}
+
+/// `s.toLowerCase()` as far as `models.ts` can observe it. ASCII folds as in
+/// JavaScript, and so does U+212A KELVIN SIGN, the one non-ASCII character
+/// whose lower case is ASCII (`k`) and could therefore satisfy one of the
+/// ASCII-only patterns compared afterwards. Every other non-ASCII character
+/// is kept: its JavaScript lower case is still non-ASCII, so it fails those
+/// patterns either way.
+pub fn js_lower(s: str) -> str {
+    let out: str = ""
+    let n = s.len()
+    let at: u64 = 0
+    while at < n {
+        let d = std.text.decode_char(s, at)
+        if d.c == 0x212a {
+            out.push("k")
+        } else if d.c < 128 {
+            out.push_byte(std.text.ascii_lower(d.c.to_u8()) & 127)
+        } else {
+            out.push(s[at..at + d.len])
+        }
+        at += d.len
+    }
+    out
+}
+
+/// `/\d/`: ASCII digits only.
+pub fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// `/[\w.-]/`: ASCII letters, digits, `_`, `.` and `-`.
+pub fn is_word_dot_dash(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-'
+}
+
+/// `s.replace(/\[1m\]$/, "")`.
+pub fn strip_1m_suffix(s: str) -> str {
+    if s.ends_with("[1m]") {
+        return s[0..s.len() - 4].clone()
+    }
+    s.clone()
+}
+
+/// `isClosedControllerError(error)` (models.ts:1639), given the message of a
+/// value that is an `Error`. A non-`Error` value is always false, so callers
+/// pass `.None` for those.
+pub fn is_closed_controller_error(message: Option<str>) -> bool {
+    if message is .Some(m) {
+        return m.contains("Controller is already closed")
+    }
+    false
+}
+
+const AUTH_STATUS_FAILURE_TTL_MS: u64 = 5_000
+const AUTH_STATUS_FAILURE_MAX_TTL_MS: u64 = 300_000
+
+/// `authStatusFailureTtlMs(n)` (models.ts:158): 5 s after the first failure,
+/// doubling per consecutive failure, capped at 5 min. `n <= 1` gives 5 s.
+pub fn auth_status_failure_ttl_ms(consecutive_failures: u64) -> u64 {
+    let doublings: u64 = if consecutive_failures > 1 { consecutive_failures - 1 } else { 0 }
+    // 5_000 * 2^6 = 320_000 already passes the cap.
+    if doublings >= 6 {
+        return AUTH_STATUS_FAILURE_MAX_TTL_MS
+    }
+    let ttl = AUTH_STATUS_FAILURE_TTL_MS << doublings
+    if ttl > AUTH_STATUS_FAILURE_MAX_TTL_MS { AUTH_STATUS_FAILURE_MAX_TTL_MS } else { ttl }
+}
+
+/// `CLAUDE_VERSION_OUTPUT` (models.ts:1195) applied to `stdout.trim()`:
+/// `^(\d+\.\d+\.\d+(?:[-+][\w.-]+)?) \(Claude Code\)$`. Returns group 1.
+pub fn claude_version_from_output(stdout: str) -> Option<str> {
+    let t = js_trim(stdout)
+    let suffix = " (Claude Code)"
+    if !t.ends_with(suffix) {
+        return .None
+    }
+    let v: view str = t[0..t.len() - suffix.len()]
+    if is_semverish(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+/// `\d+\.\d+\.\d+(?:[-+][\w.-]+)?` matched against the whole of `v`.
+priv fn is_semverish(v: str) -> bool {
+    let n = v.len()
+    let at: u64 = 0
+    for part in 0..3 {
+        let start = at
+        while at < n && is_digit(v.byte(at)) {
+            at += 1
+        }
+        if at == start {
+            return false
+        }
+        if part < 2 {
+            if at >= n || v.byte(at) != '.' {
+                return false
+            }
+            at += 1
+        }
+    }
+    if at == n {
+        return true
+    }
+    // A `.` right after the patch digits cannot start the optional group, and
+    // `\d+` cannot give digits back to make it, so this is exact.
+    let b = v.byte(at)
+    if b != '-' && b != '+' {
+        return false
+    }
+    at += 1
+    if at == n {
+        return false
+    }
+    while at < n {
+        if !is_word_dot_dash(v.byte(at)) {
+            return false
+        }
+        at += 1
+    }
+    true
+}
+
+/// `isClaudeVersionOutput(stdout)` (models.ts:1198).
+pub fn is_claude_version_output(stdout: str) -> bool {
+    claude_version_from_output(stdout).is_some()
+}
+
+/// The first line of `stdout.trim()`, split on `\r?\n`.
+priv fn first_line(stdout: str) -> str {
+    let t = js_trim(stdout)
+    if (try t.find("\n")) is .Ok(i) {
+        if i > 0 && t.byte(i - 1) == '\r' {
+            return t[0..i - 1].clone()
+        }
+        return t[0..i].clone()
+    }
+    t
+}
+
+/// `s.slice(0, n)` counted in UTF-16 code units, as JavaScript does.
+pub fn js_slice_utf16(s: str, n: u64) -> str {
+    let units: u64 = 0
+    let at: u64 = 0
+    let len = s.len()
+    while at < len {
+        let d = std.text.decode_char(s, at)
+        let w: u64 = if d.c >= 0x10000 { 2 } else { 1 }
+        if units + w > n {
+            // A split surrogate pair keeps its high half in JavaScript, which
+            // UTF-8 cannot hold; U+FFFD is what that half encodes to.
+            if units < n {
+                return "${s[0..at]}\u{fffd}"
+            }
+            break
+        }
+        units += w
+        at += d.len
+    }
+    s[0..at].clone()
+}
+
+/// The reason `judgeVersionOutput` (models.ts:1025) gives for an unusable
+/// `--version` answer, or `.None` when the answer is a Claude Code version.
+pub fn version_output_rejection(stdout: str) -> Option<str> {
+    if is_claude_version_output(stdout) {
+        return .None
+    }
+    let line = first_line(stdout)
+    if line.is_empty() {
+        return .Some("`--version` printed nothing")
+    }
+    let shown = js_slice_utf16(line, 80)
+    .Some("`--version` printed \"$shown\", which is not a Claude Code version")
+}

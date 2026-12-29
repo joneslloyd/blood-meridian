@@ -1,0 +1,144 @@
+namespace blood_meridian.config
+
+// settings.json as Meridian reads it (src/settings.ts). Meridian keeps the
+// parsed JSON untyped and every reader checks the shape it wants, so this
+// keeps the document and reproduces each reader's `typeof` test.
+
+/// A JavaScript value as configuration readers see it: what `process.env.X
+/// ?? getSetting("x")` can produce.
+@derive(Eq, Show)
+pub enum JsValue {
+    Undefined
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    /// An array or object, kept as JSON.
+    Json(std.json.Value)
+}
+
+/// The JavaScript value of a JSON value (`JSON.parse`).
+pub fn JsValue.from_json(v: std.json.Value) -> JsValue {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Number { value } => .Num(js_number(value.text) ?? std.f64.NAN),
+        .Str { value } => .Str(value.clone()),
+        _ => .Json(v.clone()),
+    }
+}
+
+/// `a ?? b`: `a` unless it is `undefined` or `null`.
+pub fn JsValue.or(move a: JsValue, move b: JsValue) -> JsValue {
+    if a is .Undefined | .Null {
+        return b
+    }
+    a
+}
+
+/// An optional string as a JavaScript value (`process.env.X`).
+pub fn JsValue.from_env(v: Option<str>) -> JsValue {
+    if v is .Some(s) {
+        return .Str(s.clone())
+    }
+    .Undefined
+}
+
+/// `typeof v === "string" ? v : undefined`.
+pub fn JsValue.as_str(v: JsValue) -> Option<str> {
+    if v is .Str(s) {
+        return .Some(s.clone())
+    }
+    .None
+}
+
+/// `typeof v === "number" ? v : undefined`.
+pub fn JsValue.as_num(v: JsValue) -> Option<f64> {
+    if v is .Num(n) {
+        return .Some(n)
+    }
+    .None
+}
+
+/// `typeof v === "boolean" ? v : undefined`.
+pub fn JsValue.as_bool(v: JsValue) -> Option<bool> {
+    if v is .Bool(b) {
+        return .Some(b)
+    }
+    .None
+}
+
+/// `Number.isSafeInteger(v) && lo <= v && v <= hi` on a number.
+pub fn safe_int_in(v: Option<f64>, lo: f64, hi: f64) -> Option<i64> {
+    let .Some(x) = v else { return .None }
+    if !x.is_finite() || x.trunc() != x || x > MAX_SAFE_INTEGER || x < 0.0 - MAX_SAFE_INTEGER {
+        return .None
+    }
+    if x < lo || x > hi {
+        return .None
+    }
+    .Some(x.to_i64())
+}
+
+/// `Number.MAX_SAFE_INTEGER`.
+pub const MAX_SAFE_INTEGER: f64 = 9007199254740991.0
+
+/// What `loadSettings()` returned (src/settings.ts:197).
+pub struct Settings {
+    /// The parsed document; `.None` when the file is missing, unreadable or
+    /// not JSON, which Meridian reads as `{}`.
+    priv root: Option<std.json.Value>
+}
+
+pub fn Settings.empty() -> Settings {
+    Settings { root: .None }
+}
+
+/// `loadSettings()` on the file's text: `.None` text (missing or unreadable)
+/// and text `JSON.parse` refuses are both `{}`.
+pub fn Settings.parse(text: Option<str>) -> Settings {
+    let .Some(t) = text else { return Settings.empty() }
+    let parsed = std.json.Value.parse(t) catch {
+        std.json.Bad { .. } => return Settings.empty(),
+    }
+    Settings { root: .Some(parsed) }
+}
+
+/// Whether the file held literal `null`. Meridian's `getSetting` then throws
+/// a TypeError (`null[key]`), so every reader of a setting fails; callers
+/// that must reproduce that check here.
+pub fn Settings.is_null(s: Settings) -> bool {
+    if s.root is .Some(v) {
+        return v.is_null()
+    }
+    false
+}
+
+/// `getSetting(key)`: the member's JavaScript value, or `undefined` when the
+/// document is not an object (an array, a number or a string has no such
+/// own key either) or lacks it.
+pub fn Settings.get(s: Settings, key: str) -> JsValue {
+    let .Some(root) = s.root else { return .Undefined }
+    if !root.is_object() {
+        return .Undefined
+    }
+    if root.get_view(key) is .Some(v) {
+        return JsValue.from_json(v)
+    }
+    .Undefined
+}
+
+/// `getSetting(key)` when the caller wants a string.
+pub fn Settings.string(s: Settings, key: str) -> Option<str> {
+    s.get(key).as_str()
+}
+
+/// `getSetting(key)` when the caller wants a number.
+pub fn Settings.number(s: Settings, key: str) -> Option<f64> {
+    s.get(key).as_num()
+}
+
+/// `getSetting(key)` when the caller wants a boolean.
+pub fn Settings.boolean(s: Settings, key: str) -> Option<bool> {
+    s.get(key).as_bool()
+}

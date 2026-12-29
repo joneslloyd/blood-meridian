@@ -1,0 +1,92 @@
+namespace blood_meridian.config
+
+// Where Meridian keeps its files (src/configDir.ts and each reader's own
+// override). `home` is Node's `os.homedir()`, which the I/O layer resolves:
+// `$HOME` when set, even to `""`, else the password database.
+// XDG_CONFIG_HOME is deliberately not honoured (src/configDir.ts:16).
+
+@derive(Eq, Show)
+pub struct Paths {
+    pub home: str
+    /// `MERIDIAN_CONFIG_DIR || ~/.config/meridian` (src/configDir.ts:35).
+    pub config_dir: str
+    /// `~/.config/meridian`, whatever `MERIDIAN_CONFIG_DIR` says.
+    pub default_config_dir: str
+    pub settings_file: str
+    pub profiles_file: str
+    /// Parent of each profile's `CLAUDE_CONFIG_DIR` (src/proxy/profiles.ts:433).
+    pub profiles_dir: str
+    pub adapter_instances_file: str
+    pub sdk_features_file: str
+    pub auth_lifecycle_file: str
+    pub error_reports_dir: str
+    /// `env("PRICING_CONFIG") || <config>/model-pricing.json`
+    /// (src/telemetry/pricingStore.ts:29).
+    pub pricing_file: str
+    /// `env("TELEMETRY_DB") ?? <config>/telemetry.db` (src/telemetry/index.ts:49);
+    /// `""` is kept.
+    pub telemetry_db: str
+    /// `MERIDIAN_CONFIG_DIR ?? ~/.config/meridian` + `opencode-turn.key`
+    /// (src/proxy/priorityAttestation.ts:47). `??`, so an empty variable
+    /// makes this the relative path `opencode-turn.key`.
+    pub attestation_key_file: str
+    /// src/proxy/organizationName.ts:47.
+    pub organizations_file: str
+    /// `MERIDIAN_DESIGN_TOKEN_PATH || ~/.config/meridian/design-token.json`;
+    /// does not follow `MERIDIAN_CONFIG_DIR` (src/proxy/design.ts:51).
+    pub design_token_file: str
+    /// `MERIDIAN_SESSION_DIR || CLAUDE_PROXY_SESSION_DIR || ~/.cache/meridian`
+    /// (src/proxy/sessionStore.ts:797). The legacy-directory migration in
+    /// `getDefaultCacheDir` is I/O and lives in `io_session_dir`.
+    pub session_dir: str
+    /// Whether `session_dir` is the default and so subject to that migration.
+    pub session_dir_is_default: bool
+    /// `env("UPDATE_CHECK_PATH") ?? ~/.cache/meridian/update-check.json`
+    /// (src/proxy/updateCheck.ts:58).
+    pub update_check_file: str
+    /// `env("PLUGIN_UPDATE_CHECK_PATH") ?? ~/.cache/meridian/plugin-update-check.json`
+    /// (src/proxy/pluginUpdateCheck.ts:103).
+    pub plugin_update_check_file: str
+}
+
+pub fn resolve_paths(env: Env, home: str) -> Paths {
+    let default_config_dir = node_join(home, ".config/meridian")
+    let config_dir = env.non_empty("MERIDIAN_CONFIG_DIR") ?? default_config_dir.clone()
+    let attestation_dir = env.raw("MERIDIAN_CONFIG_DIR") ?? default_config_dir.clone()
+    let session_override = first_some(env.non_empty("MERIDIAN_SESSION_DIR"), env.non_empty("CLAUDE_PROXY_SESSION_DIR"))
+    let cache_dir = node_join(home, ".cache/meridian")
+    Paths {
+        home: home.clone(),
+        settings_file: node_join(config_dir, "settings.json"),
+        profiles_file: node_join(config_dir, "profiles.json"),
+        profiles_dir: node_join(config_dir, "profiles"),
+        adapter_instances_file: node_join(config_dir, "adapter-instances.json"),
+        sdk_features_file: node_join(config_dir, "sdk-features.json"),
+        auth_lifecycle_file: node_join(config_dir, "auth-lifecycle.json"),
+        error_reports_dir: node_join(config_dir, "error-reports"),
+        pricing_file: non_empty_opt(env.alias("PRICING_CONFIG")) ?? node_join(config_dir, "model-pricing.json"),
+        telemetry_db: env.alias("TELEMETRY_DB") ?? node_join(config_dir, "telemetry.db"),
+        attestation_key_file: node_join(attestation_dir, "opencode-turn.key"),
+        organizations_file: node_join(config_dir, "organizations.json"),
+        design_token_file: env.non_empty("MERIDIAN_DESIGN_TOKEN_PATH") ?? node_join(default_config_dir, "design-token.json"),
+        session_dir_is_default: session_override.is_none(),
+        session_dir: session_override ?? cache_dir.clone(),
+        update_check_file: env.alias("UPDATE_CHECK_PATH") ?? node_join(cache_dir, "update-check.json"),
+        plugin_update_check_file: env.alias("PLUGIN_UPDATE_CHECK_PATH") ?? node_join(cache_dir, "plugin-update-check.json"),
+        config_dir,
+        default_config_dir,
+    }
+}
+
+/// A profile's isolated `CLAUDE_CONFIG_DIR` (src/proxy/profiles.ts:433).
+pub fn Paths.profile_dir(p: Paths, id: str) -> str {
+    node_join(p.profiles_dir, id)
+}
+
+/// `.Some(s)` only when `s` is not `""` (JavaScript `s || undefined`).
+pub fn non_empty_opt(o: Option<str>) -> Option<str> {
+    if o is .Some(s) && !s.is_empty() {
+        return .Some(s.clone())
+    }
+    .None
+}

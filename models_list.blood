@@ -1,0 +1,260 @@
+namespace blood_meridian.models
+
+// `GET /v1/models`: the static Claude list from `buildModelList`
+// (upstream/src/proxy/openai.ts:1232), the ChatGPT entries from
+// `chatGptModelList` (src/proxy/chatgpt/catalog.ts:104), and the route's
+// inputs and envelope (src/proxy/server.ts:14108). Serialised byte for byte
+// as Hono's `c.json`, which is `JSON.stringify` with no spacing.
+
+/// Which thinking types a model advertises.
+@derive(Copy, Eq, Show)
+pub enum ThinkingTypes {
+    /// `FULL_CAPABILITIES`: adaptive and enabled thinking.
+    Full
+    /// The 5.6, Opus 5.5, Fable 5.2 and Haiku 5.5 override: adaptive only.
+    AdaptiveOnly
+}
+
+/// One entry of the list (`OpenAiModel`, openai.ts:381).
+pub struct OpenAiModel {
+    pub id: str
+    pub created: u64
+    pub owned_by: str
+    pub display_name: str
+    pub context_window: u64
+    /// `.None` leaves `capabilities` out, as ChatGPT entries do.
+    pub capabilities: Option<ThinkingTypes> = .None
+}
+
+/// What the ChatGPT backend's catalog says about one model (`CatalogModel`,
+/// chatgpt/catalog.ts). Only the fields the list reads.
+pub struct ChatGptCatalogModel {
+    pub slug: str
+    pub display_name: str
+    pub context_window: Option<u64> = .None
+}
+
+const WINDOW_200K: u64 = 200_000
+const WINDOW_1M: u64 = 1_000_000
+/// `DEFAULT_CONTEXT_WINDOW` in chatgpt/catalog.ts.
+const CHATGPT_DEFAULT_CONTEXT_WINDOW: u64 = 272_000
+
+/// How an entry's window responds to the entitlement and the opt-out.
+@derive(Copy, Eq)
+priv enum Window {
+    /// 1M unless the SDK opt-out is set.
+    Native1m
+    /// Always 200k.
+    Fixed200k
+    /// 1M only when the plan includes legacy Opus 4.6's [1m] variant.
+    Legacy1m
+}
+
+priv struct Spec {
+    id: str
+    display_name: str
+    window: Window
+    thinking: ThinkingTypes
+}
+
+/// The catalogue in upstream's order.
+priv fn specs() -> Vec<Spec> {
+    [
+        Spec { id: "claude-sonnet-5-6", display_name: "Claude Sonnet 5.6", window: .Native1m, thinking: .AdaptiveOnly },
+        Spec { id: "claude-opus-5-6", display_name: "Claude Opus 5.6", window: .Native1m, thinking: .AdaptiveOnly },
+        Spec { id: "claude-sonnet-5-5", display_name: "Claude Sonnet 5.5", window: .Native1m, thinking: .Full },
+        Spec { id: "claude-sonnet-5", display_name: "Claude Sonnet 5", window: .Native1m, thinking: .Full },
+        Spec { id: "claude-sonnet-4-6", display_name: "Claude Sonnet 4.6", window: .Fixed200k, thinking: .Full },
+        Spec { id: "claude-opus-5-5", display_name: "Claude Opus 5.5", window: .Native1m, thinking: .AdaptiveOnly },
+        Spec { id: "claude-opus-5", display_name: "Claude Opus 5", window: .Native1m, thinking: .Full },
+        Spec { id: "claude-opus-4-6", display_name: "Claude Opus 4.6", window: .Legacy1m, thinking: .Full },
+        Spec { id: "claude-opus-4-7", display_name: "Claude Opus 4.7", window: .Native1m, thinking: .Full },
+        Spec { id: "claude-opus-4-8", display_name: "Claude Opus 4.8", window: .Native1m, thinking: .Full },
+        Spec { id: "claude-fable-5-2", display_name: "Claude Fable 5.2", window: .Native1m, thinking: .AdaptiveOnly },
+        Spec { id: "claude-fable-5-1", display_name: "Claude Fable 5.1", window: .Native1m, thinking: .Full },
+        Spec { id: "claude-fable-5", display_name: "Claude Fable 5", window: .Native1m, thinking: .Full },
+        Spec { id: "claude-haiku-5-5", display_name: "Claude Haiku 5.5", window: .Native1m, thinking: .AdaptiveOnly },
+        Spec { id: "claude-haiku-4-5", display_name: "Claude Haiku 4.5", window: .Fixed200k, thinking: .Full },
+    ]
+}
+
+/// The two switches `buildModelList` takes.
+@derive(Copy)
+pub struct ContextWindows {
+    /// Whether the plan includes legacy Opus 4.6's [1m] variant
+    /// (`subscription_includes_extended_context`).
+    pub extended_context_included: bool = false
+    /// The SDK opt-out (`disable_1m_context`): caps every window at 200k.
+    pub disable_1m_context: bool = false
+}
+
+/// `buildModelList(extendedContextIncluded, now, disable1mContext)`
+/// (openai.ts:1232). `now` is `Math.floor(Date.now() / 1000)`.
+pub fn build_model_list(windows: ContextWindows, now: u64) -> Vec<OpenAiModel> {
+    let disable_1m_context = windows.disable_1m_context
+    let extended = windows.extended_context_included && !disable_1m_context
+    let out: Vec<OpenAiModel> = []
+    for s in specs() {
+        let window = match s.window {
+            .Native1m => if disable_1m_context { WINDOW_200K } else { WINDOW_1M },
+            .Fixed200k => WINDOW_200K,
+            .Legacy1m => if extended { WINDOW_1M } else { WINDOW_200K },
+        }
+        out.push(OpenAiModel {
+            id: s.id.clone(),
+            created: now,
+            owned_by: "anthropic",
+            display_name: s.display_name.clone(),
+            context_window: window,
+            capabilities: .Some(s.thinking),
+        })
+    }
+    out
+}
+
+/// `chatGptModelList(models, created)` (chatgpt/catalog.ts:104).
+pub fn chatgpt_model_list(models: [ChatGptCatalogModel], created: u64) -> Vec<OpenAiModel> {
+    let out: Vec<OpenAiModel> = []
+    for m in models {
+        out.push(OpenAiModel {
+            id: m.slug.clone(),
+            created,
+            owned_by: "openai",
+            display_name: m.display_name.clone(),
+            context_window: m.context_window ?? CHATGPT_DEFAULT_CONTEXT_WINDOW,
+        })
+    }
+    out
+}
+
+/// The route's `disable1mContext` (server.ts:14116):
+/// `(profile.env.CLAUDE_CODE_DISABLE_1M_CONTEXT ??
+/// process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT) === "1"`.
+pub fn disable_1m_context(profile_value: Option<str>, process_value: Option<str>) -> bool {
+    if profile_value is .Some(v) {
+        return v == "1"
+    }
+    process_value is .Some(v) && v == "1"
+}
+
+/// Appends `s` as `JSON.stringify` would write it.
+pub fn push_js_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    let at: u64 = 0
+    while at < n {
+        let b = s.byte(at)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == 0x08 {
+            out.push_str("\\b")
+        } else if b == 0x0c {
+            out.push_str("\\f")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            let hex = "0123456789abcdef"
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+        at += 1
+    }
+    out.push_byte('"')
+}
+
+priv fn push_supported(mut out: std.bytes.Bytes, name: str, supported: bool) {
+    out.push_byte('"')
+    out.push_str(name)
+    out.push_str(if supported { "\":{\"supported\":true}" } else { "\":{\"supported\":false}" })
+}
+
+/// Appends the `capabilities` object in `FULL_CAPABILITIES` key order. The
+/// spread override keeps `thinking` in its original last position.
+priv fn push_capabilities(mut out: std.bytes.Bytes, thinking: ThinkingTypes) {
+    out.push_byte('{')
+    push_supported(mut out, "batch", true)
+    out.push_byte(',')
+    push_supported(mut out, "citations", true)
+    out.push_byte(',')
+    push_supported(mut out, "code_execution", true)
+    out.push_str(",\"context_management\":{")
+    push_supported(mut out, "clear_thinking_20251015", true)
+    out.push_byte(',')
+    push_supported(mut out, "clear_tool_uses_20250919", true)
+    out.push_byte(',')
+    push_supported(mut out, "compact_20260112", true)
+    out.push_str(",\"supported\":true},\"effort\":{")
+    push_supported(mut out, "high", true)
+    out.push_byte(',')
+    push_supported(mut out, "low", true)
+    out.push_byte(',')
+    push_supported(mut out, "max", true)
+    out.push_byte(',')
+    push_supported(mut out, "medium", true)
+    out.push_byte(',')
+    push_supported(mut out, "xhigh", true)
+    out.push_str(",\"supported\":true},")
+    push_supported(mut out, "image_input", true)
+    out.push_byte(',')
+    push_supported(mut out, "pdf_input", true)
+    out.push_byte(',')
+    push_supported(mut out, "structured_outputs", true)
+    out.push_str(",\"thinking\":{\"supported\":true,\"types\":{")
+    push_supported(mut out, "adaptive", true)
+    out.push_byte(',')
+    push_supported(mut out, "enabled", thinking is .Full)
+    out.push_str("}}}")
+}
+
+/// Appends one model as `JSON.stringify` writes an `OpenAiModel`.
+pub fn push_model_json(mut out: std.bytes.Bytes, m: OpenAiModel) {
+    out.push_str("{\"id\":")
+    push_js_json_str(mut out, m.id)
+    out.push_str(",\"object\":\"model\",\"created\":")
+    out.push_u64(m.created)
+    out.push_str(",\"owned_by\":")
+    push_js_json_str(mut out, m.owned_by)
+    out.push_str(",\"display_name\":")
+    push_js_json_str(mut out, m.display_name)
+    out.push_str(",\"context_window\":")
+    out.push_u64(m.context_window)
+    if m.capabilities is .Some(t) {
+        out.push_str(",\"capabilities\":")
+        push_capabilities(mut out, t)
+    }
+    out.push_byte('}')
+}
+
+/// The `/v1/models` body: `{"object":"list","data":[...]}` with the Claude
+/// list first and the ChatGPT entries after it. Upstream reads the clock
+/// separately for each part, so each takes its own `created`.
+pub fn models_response_json(windows: ContextWindows, now: u64, chatgpt: [ChatGptCatalogModel], chatgpt_created: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"object\":\"list\",\"data\":[")
+    let first = true
+    for m in build_model_list(windows, now) {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_model_json(mut out, m)
+    }
+    for m in chatgpt_model_list(chatgpt, chatgpt_created) {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_model_json(mut out, m)
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}

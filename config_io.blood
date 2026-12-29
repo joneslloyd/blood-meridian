@@ -1,0 +1,84 @@
+namespace blood_meridian.config
+
+// The thin I/O layer: gather `Inputs` from the real process. Everything
+// that decides a value lives in the pure resolvers; these functions only
+// read. Nothing here writes, so loading the configuration never touches
+// ~/.config/meridian or ~/.cache/meridian.
+
+/// The process environment, every variable whose name and value are UTF-8.
+pub fn io_env() -> Env needs { std.sys.Env } {
+    let pairs: Vec<(str, str)> = std.sys.Env.vars()
+    Env.from_pairs(pairs)
+}
+
+/// `os.homedir()` as Node computes it on POSIX: `$HOME` when set, even to
+/// `""`. When `HOME` is unset Node asks the password database; Blood has no
+/// such call yet, so this answers `""` there.
+pub fn io_home(env: Env) -> str {
+    env.raw("HOME") ?? ""
+}
+
+/// `readFileSync(path, "utf-8")` as `loadSettings` uses it: `.None` for a
+/// missing or unreadable file, invalid UTF-8 replaced with U+FFFD as Node
+/// does.
+pub fn io_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Gather `Inputs` from this process: its environment, home, working
+/// directory (`getcwd`, which `Fs.resolve(".")` matches: both name the physical directory), pid, arguments and settings.json.
+pub fn io_inputs() -> Inputs needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env = io_env()
+    let home = io_home(env)
+    let paths = resolve_paths(env, home)
+    let args: Vec<str> = []
+    loop (i: u64 = 0) {
+        let .Some(a) = std.sys.Env.arg(i) else { break }
+        args.push(a)
+        continue(i + 1)
+    }
+    Inputs {
+        settings_text: io_read_text(paths.settings_file),
+        cwd: std.sys.Fs.resolve(".") ?? "",
+        pid: std.sys.Process.pid().to_u64(),
+        env,
+        home,
+        args,
+    }
+}
+
+/// The session directory and, for the default one, the legacy migration
+/// `getDefaultCacheDir` performs (src/proxy/sessionStore.ts:816).
+@derive(Eq, Show)
+pub struct SessionDirPlan {
+    /// The directory Meridian uses when the migration succeeds.
+    pub dir: str
+    /// `~/.cache/opencode-claude-max-proxy` when only that exists: Meridian
+    /// symlinks `dir` to it, and uses this path instead if the symlink fails.
+    pub link_from_legacy: Option<str>
+}
+
+/// Plan the session directory without writing. The session store, which owns
+/// writes under ~/.cache/meridian, performs the symlink.
+pub fn io_session_dir(paths: Paths) -> SessionDirPlan needs { std.sys.Fs } {
+    let plain = SessionDirPlan { dir: paths.session_dir.clone(), link_from_legacy: .None }
+    if !paths.session_dir_is_default {
+        return plain
+    }
+    if std.sys.Fs.exists(paths.session_dir) ?? false {
+        return plain
+    }
+    let old = node_join(paths.home, ".cache/opencode-claude-max-proxy")
+    if std.sys.Fs.exists(old) ?? false {
+        return SessionDirPlan { dir: paths.session_dir.clone(), link_from_legacy: .Some(old) }
+    }
+    plain
+}
+
+/// Read the configuration of this process: `resolve(io_inputs())`.
+pub fn load() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    resolve(io_inputs())
+}

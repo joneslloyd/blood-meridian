@@ -1,0 +1,213 @@
+namespace blood_meridian.config
+
+// The command line as bin/cli.ts dispatches it. Meridian has no option
+// parser: it tests `args.includes(...)` and `args.indexOf(...)` in a fixed
+// order, so a flag anywhere on the line can change the command. This
+// reproduces that order exactly.
+
+/// What `meridian <args>` does.
+@derive(Eq, Show)
+pub enum Command {
+    /// `--version` or `-v` anywhere (bin/cli.ts:14).
+    Version
+    /// `--help` or `-h` anywhere, unless the first argument is
+    /// `chatgpt-migrate` or `instance-import` (bin/cli.ts:19).
+    Help
+    Profile(ProfileCommand)
+    /// `setup --antigravity` (bin/cli.ts:111). Later phase.
+    SetupAntigravity { args: Vec<str> }
+    /// `setup --client pi` (bin/cli.ts:148).
+    SetupPi
+    /// `setup` for OpenCode (bin/cli.ts:179).
+    SetupOpencode { force_v1: bool, force_v2: bool, binary: Option<str> }
+    /// `setup` refused before doing anything; prints `message` and exits 1.
+    SetupError { message: str }
+    /// `chatgpt-migrate` (bin/cli.ts:272). Later phase.
+    ChatgptMigrate { args: Vec<str> }
+    /// `instance-import` (bin/cli.ts:277). Later phase.
+    InstanceImport { args: Vec<str> }
+    /// `refresh-token` (bin/cli.ts:282).
+    RefreshToken
+    /// `test-error-report` (bin/cli.ts:294).
+    TestErrorReport
+    /// `status` (bin/cli.ts:339).
+    Status
+    /// Anything else, including an unknown first argument, starts the proxy.
+    Serve
+}
+
+/// `meridian profile <subcommand>` (bin/cli.ts:85-108).
+@derive(Eq, Show)
+pub enum ProfileCommand {
+    Add { id: str, headless: bool, chatgpt: bool }
+    /// `add <id> --oauth-token [token]`; a token starting `--` is dropped.
+    AddOauthToken { id: str, token: Option<str> }
+    List
+    Remove { id: str }
+    Rename { id: str, to: str }
+    Switch { id: str }
+    Login { id: str, headless: bool, chatgpt: bool }
+    /// Anything unrecognised, or a subcommand missing its argument.
+    Help
+}
+
+priv fn includes(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+/// `args.indexOf(flag, from)`.
+priv fn index_of(args: [str], flag: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < args.len() {
+        if args[i] == flag {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// `args[i]` (`undefined` past the end).
+priv fn arg_at(args: [str], i: u64) -> Option<str> {
+    if i < args.len() {
+        return .Some(args[i].clone())
+    }
+    .None
+}
+
+/// A JavaScript-truthy argument: present and not `""`.
+priv fn truthy_arg(args: [str], i: u64) -> Option<str> {
+    if arg_at(args, i) is .Some(a) && !a.is_empty() {
+        return .Some(a)
+    }
+    .None
+}
+
+/// Decide the command for `args` (`process.argv.slice(2)`) and the
+/// environment's `OPENCODE_BIN` (read by `setup`).
+pub fn parse_command(args: [str], env: Env) -> Command {
+    if includes(args, "--version") || includes(args, "-v") {
+        return .Version
+    }
+    let first: str = if args.len() > 0 { args[0].clone() } else { "" }
+    let has_first = args.len() > 0
+    if (includes(args, "--help") || includes(args, "-h")) && first != "chatgpt-migrate" && first != "instance-import" {
+        return .Help
+    }
+    if !has_first {
+        return .Serve
+    }
+    if first == "profile" {
+        return .Profile(parse_profile(args))
+    }
+    if first == "setup" {
+        return parse_setup(args, env)
+    }
+    let rest: Vec<str> = [a.clone() for a in args[1..]]
+    if first == "chatgpt-migrate" {
+        return .ChatgptMigrate { args: rest }
+    }
+    if first == "instance-import" {
+        return .InstanceImport { args: rest }
+    }
+    if first == "refresh-token" {
+        return .RefreshToken
+    }
+    if first == "test-error-report" {
+        return .TestErrorReport
+    }
+    if first == "status" {
+        return .Status
+    }
+    .Serve
+}
+
+priv fn parse_profile(args: [str]) -> ProfileCommand {
+    let sub: str = arg_at(args, 1) ?? ""
+    let id = truthy_arg(args, 2)
+    let headless = includes(args, "--headless")
+    let chatgpt = includes(args, "--chatgpt")
+    if sub == "add" && id is .Some(pid) {
+        if index_of(args, "--oauth-token", 3) is .Some(at) {
+            let token = arg_at(args, at + 1)
+            if token is .Some(t) && t.starts_with("--") {
+                return .AddOauthToken { id: pid.clone(), token: .None }
+            }
+            return .AddOauthToken { id: pid.clone(), token }
+        }
+        return .Add { id: pid.clone(), headless, chatgpt }
+    }
+    if sub == "list" || sub == "ls" {
+        return .List
+    }
+    if sub == "remove" && id is .Some(pid) {
+        return .Remove { id: pid.clone() }
+    }
+    if sub == "rename" && id is .Some(pid) {
+        if truthy_arg(args, 3) is .Some(to) {
+            return .Rename { id: pid.clone(), to: to.clone() }
+        }
+        return .Help
+    }
+    if sub == "switch" && id is .Some(pid) {
+        return .Switch { id: pid.clone() }
+    }
+    if sub == "login" && id is .Some(pid) {
+        return .Login { id: pid.clone(), headless, chatgpt }
+    }
+    .Help
+}
+
+priv fn parse_setup(args: [str], env: Env) -> Command {
+    if includes(args, "--antigravity") {
+        return .SetupAntigravity { args: [a.clone() for a in args[1..]] }
+    }
+    let inline_client: Option<str> = .None
+    for a in args {
+        if a.starts_with("--client=") {
+            let tail: str = a[9..].clone()
+            inline_client = .Some(tail)
+            break
+        }
+    }
+    let client: Option<str> = if inline_client is .Some(c) {
+        .Some(c.clone())
+    } else if index_of(args, "--client", 0) is .Some(at) {
+        arg_at(args, at + 1)
+    } else {
+        .Some("opencode")
+    }
+    let name: str = client ?? ""
+    if client.is_none() || (name != "opencode" && name != "pi") {
+        return .SetupError { message: "Choose --client opencode or --client pi" }
+    }
+    if name == "pi" {
+        if includes(args, "--v1") || includes(args, "--v2") || includes(args, "--opencode-bin") {
+            return .SetupError { message: "--v1, --v2 and --opencode-bin only apply to --client opencode" }
+        }
+        return .SetupPi
+    }
+    let force_v1 = includes(args, "--v1")
+    let force_v2 = includes(args, "--v2")
+    if force_v1 && force_v2 {
+        return .SetupError { message: "Choose only one OpenCode generation: --v1 or --v2" }
+    }
+    let binary: Option<str> = .None
+    if index_of(args, "--opencode-bin", 0) is .Some(at) {
+        let b = truthy_arg(args, at + 1)
+        if b is .Some(path) && !path.starts_with("--") {
+            binary = .Some(path.clone())
+        } else {
+            return .SetupError { message: "--opencode-bin requires an executable path" }
+        }
+    }
+    if binary.is_none() {
+        binary = env.non_empty("OPENCODE_BIN")
+    }
+    .SetupOpencode { force_v1, force_v2, binary }
+}

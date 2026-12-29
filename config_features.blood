@@ -1,0 +1,169 @@
+namespace blood_meridian.config
+
+// Request-path switches and the settings that combine an environment
+// variable with settings.json. Upstream re-reads most of these per request
+// or per evaluation; resolve them again with a fresh `Env` and `Settings`.
+
+/// `CacheKeepaliveMode` (src/proxy/cacheKeepalive.ts:70).
+@derive(Copy, Eq, Show)
+pub enum CacheKeepaliveMode {
+    Off
+    Auto
+    Client
+}
+
+/// `resolveCacheKeepaliveMode(env("CACHE_KEEPALIVE"), () => getSetting("cacheKeepalive"))`
+/// (src/proxy/cacheKeepalive.ts:74, src/proxy/server.ts:1707): the variable,
+/// trimmed and lowercased, if recognised; else the setting, where only
+/// `"client"` and `true` count.
+pub fn resolve_cache_keepalive(env: Env, settings: Settings) -> CacheKeepaliveMode {
+    if env.alias("CACHE_KEEPALIVE") is .Some(raw) {
+        let v = js_lower(js_trim(raw))
+        if v == "client" {
+            return .Client
+        }
+        if v == "1" || v == "true" || v == "yes" || v == "on" {
+            return .Auto
+        }
+        if v == "0" || v == "false" || v == "no" || v == "off" {
+            return .Off
+        }
+    }
+    let saved = settings.get("cacheKeepalive")
+    if saved is .Str(s) && s == "client" {
+        return .Client
+    }
+    if saved is .Bool(b) && b {
+        return .Auto
+    }
+    .Off
+}
+
+/// `resolveCacheKeepaliveMaxBeats(envIntValue(...))` (src/proxy/cacheKeepalive.ts:85).
+pub fn resolve_cache_keepalive_max_beats(env: Env) -> i64 {
+    let .Some(n) = env.int_value("CACHE_KEEPALIVE_MAX_BEATS") else { return 3 }
+    std.num.max(1i64, n)
+}
+
+/// `resolveCacheKeepaliveMaxInFlight` (src/proxy/cacheKeepalive.ts:91): 1 to 2.
+pub fn resolve_cache_keepalive_max_in_flight(env: Env) -> i64 {
+    let .Some(n) = env.int_value("CACHE_KEEPALIVE_MAX_IN_FLIGHT") else { return 1 }
+    std.num.min(2i64, std.num.max(1i64, n))
+}
+
+/// `resolveRenewalWarnDays(process.env.MERIDIAN_AUTH_RENEWAL_WARN_DAYS)`
+/// (src/proxy/tokenRefresh.ts:631): `Number()`, finite and at least 0, else 3.
+/// Fractions are kept.
+pub fn resolve_renewal_warn_days(env: Env) -> f64 {
+    let raw = env.raw("MERIDIAN_AUTH_RENEWAL_WARN_DAYS")
+    if !js_truthy(raw) {
+        return 3.0
+    }
+    if js_number(raw ?? "") is .Some(n) && n.is_finite() && n >= 0.0 {
+        return n
+    }
+    3.0
+}
+
+/// `ReachabilityThresholds` (src/proxy/upstreamReachability.ts:38).
+@derive(Copy, Eq, Show)
+pub struct ReachabilityThresholds {
+    pub unreachable_after_ms: i64
+    pub hold_ms: i64
+    pub min_failures: i64
+}
+
+/// `MAX_DATE_MS` (src/proxy/upstreamReachability.ts:254).
+pub const MAX_DATE_MS: f64 = 8640000000000000.0
+
+/// `resolveReachabilityThresholds` (src/proxy/upstreamReachabilityConfig.ts:10,
+/// src/proxy/upstreamReachability.ts:289). The variable, if non-blank and a
+/// non-negative safe integer by `Number()`; else the settings member, if a
+/// JSON number that is one; else the default. Strings in settings are
+/// ignored, and a settings document that is not an object counts as `{}`.
+pub fn resolve_reachability(env: Env, settings: Settings) -> ReachabilityThresholds {
+    ReachabilityThresholds {
+        unreachable_after_ms: reachability_pick(env, "UPSTREAM_UNREACHABLE_AFTER_MS", settings, "upstreamUnreachableAfterMs", 120_000, MAX_DATE_MS),
+        hold_ms: reachability_pick(env, "UPSTREAM_UNREACHABLE_HOLD_MS", settings, "upstreamUnreachableHoldMs", 300_000, MAX_DATE_MS),
+        min_failures: std.num.max(1i64, reachability_pick(env, "UPSTREAM_UNREACHABLE_MIN_FAILURES", settings, "upstreamUnreachableMinFailures", 3, MAX_SAFE_INTEGER)),
+    }
+}
+
+priv fn reachability_pick(env: Env, suffix: str, settings: Settings, key: str, fallback: i64, maximum: f64) -> i64 {
+    if env.alias(suffix) is .Some(raw) && !js_trim(raw).is_empty() {
+        if safe_int_in(js_number(raw), 0.0, maximum) is .Some(n) {
+            return n
+        }
+    }
+    safe_int_in(settings.number(key), 0.0, maximum) ?? fallback
+}
+
+/// `MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY` (src/proxy/server.ts:6363,7774).
+@derive(Copy, Eq, Show)
+pub enum UncapturedToolRecovery {
+    /// `"0"`: neither tracking nor recovery.
+    Off
+    /// Unset or anything else: confirmed-rejection recovery only.
+    Confirmed
+    /// `"1"`: also the experimental abort-window recovery.
+    Experimental
+}
+
+/// Per-request switches read straight from the environment.
+@derive(Eq, Show)
+pub struct RequestFlags {
+    /// `envBool("PASSTHROUGH")`, the server's own reading (src/proxy/server.ts:4738).
+    pub passthrough: bool
+    /// `!== "0"`, no alias (src/proxy/server.ts:5869).
+    pub passthrough_early_stop: bool
+    pub uncaptured_tool_recovery: UncapturedToolRecovery
+    /// `env("SILENT_TURN_RECOVERY") !== "0"` (src/proxy/server.ts:7783).
+    pub silent_turn_recovery: bool
+    /// `env("STRIP_THINKING") === "1"` (src/proxy/server.ts:5255).
+    pub strip_thinking: bool
+    /// `envBool("LOAD_CONTEXT")` (src/proxy/server.ts:5659).
+    pub load_context: bool
+    /// `envBool("ENFORCE_MAX_TOKENS")` (src/proxy/server.ts:3717).
+    pub enforce_max_tokens: bool
+    /// `!(MERIDIAN_NO_FILE_CHANGES ?? CLAUDE_PROXY_NO_FILE_CHANGES)`: any
+    /// non-empty value, `"0"` included, turns tracking off (src/proxy/server.ts:6057).
+    pub track_file_changes: bool
+    /// `env("DEBUG_FORCE_SILENT_TURN")` when truthy (src/proxy/turnOutcome.ts:132).
+    pub debug_force_silent_turn: Option<str>
+    /// `MERIDIAN_SUPPRESS_SCRATCHPAD !== "0"` (src/proxy/query.ts:640).
+    pub suppress_scratchpad: bool
+    /// `MERIDIAN_SUPPRESS_SCRATCHPAD_ENV === "1"` (src/proxy/query.ts:888).
+    pub suppress_scratchpad_env: bool
+    /// `MERIDIAN_SUPPRESS_IMPLICIT_ATTACHMENTS !== "0"` (src/proxy/query.ts:752).
+    pub suppress_implicit_attachments: bool
+    /// `envBool("NO_UPDATE_CHECK")` (src/proxy/updateCheck.ts:151).
+    pub no_update_check: bool
+    /// `MERIDIAN_WORKDIR ?? CLAUDE_PROXY_WORKDIR` (src/proxy/server.ts:4158);
+    /// the SDK path then treats `""` as unset with `||`.
+    pub workdir: Option<str>
+    /// `CLAUDE_CODE_DISABLE_1M_CONTEXT === "1"` from this process's
+    /// environment (src/proxy/server.ts:14116); a profile's own env wins.
+    pub disable_1m_context: bool
+}
+
+pub fn resolve_request_flags(env: Env) -> RequestFlags {
+    let uncaptured = env.alias("PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY")
+    let force = env.alias("DEBUG_FORCE_SILENT_TURN")
+    RequestFlags {
+        passthrough: env.bool("PASSTHROUGH"),
+        passthrough_early_stop: env.raw("MERIDIAN_PASSTHROUGH_EARLY_STOP") != .Some("0"),
+        uncaptured_tool_recovery: if uncaptured == .Some("0") { .Off } else if uncaptured == .Some("1") { .Experimental } else { .Confirmed },
+        silent_turn_recovery: env.alias("SILENT_TURN_RECOVERY") != .Some("0"),
+        strip_thinking: env.alias("STRIP_THINKING") == .Some("1"),
+        load_context: env.bool("LOAD_CONTEXT"),
+        enforce_max_tokens: env.bool("ENFORCE_MAX_TOKENS"),
+        track_file_changes: !js_truthy(env.alias("NO_FILE_CHANGES")),
+        debug_force_silent_turn: if js_truthy(force) { force } else { .None },
+        suppress_scratchpad: env.raw("MERIDIAN_SUPPRESS_SCRATCHPAD") != .Some("0"),
+        suppress_scratchpad_env: env.raw("MERIDIAN_SUPPRESS_SCRATCHPAD_ENV") == .Some("1"),
+        suppress_implicit_attachments: env.raw("MERIDIAN_SUPPRESS_IMPLICIT_ATTACHMENTS") != .Some("0"),
+        no_update_check: env.bool("NO_UPDATE_CHECK"),
+        workdir: env.alias("WORKDIR"),
+        disable_1m_context: env.raw("CLAUDE_CODE_DISABLE_1M_CONTEXT") == .Some("1"),
+    }
+}

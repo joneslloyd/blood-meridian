@@ -1,0 +1,368 @@
+namespace blood_meridian.config
+
+// Listener, process and session-store settings: bin/cli.ts, src/proxy/types.ts,
+// src/proxy/server.ts, src/proxy/concurrency.ts, src/proxy/socketActivation.ts,
+// src/proxy/sessionGcLimits.ts, src/proxy/sessionStore.ts and
+// src/proxy/session/*. Each function names the upstream line it mirrors.
+
+/// `MERIDIAN_BACKEND` (src/proxy/types.ts:74).
+@derive(Copy, Eq, Show)
+pub enum Backend {
+    Claude
+    Antigravity
+    Combined
+}
+
+/// `MERIDIAN_BOOKKEEPING` (src/proxy/session/bookkeeping/runtime.ts:24).
+@derive(Copy, Eq, Show)
+pub enum Bookkeeping {
+    Json
+    Sqlite
+}
+
+/// A configuration value Meridian refuses by throwing; the message is the
+/// one upstream throws.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+/// What the listener and the process read once at start.
+@derive(Eq, Show)
+pub struct ServerConfig {
+    /// `parseInt(MERIDIAN_PORT ?? CLAUDE_PROXY_PORT ?? "3456", 10)`;
+    /// `.None` is `NaN` (bin/cli.ts:324).
+    pub port: Option<i64>
+    /// The same variable unparsed, as `profile switch` uses it
+    /// (src/proxy/profileCli.ts:851).
+    pub port_text: str
+    /// `MERIDIAN_HOST ?? CLAUDE_PROXY_HOST ?? "127.0.0.1"`; `""` is kept.
+    pub host: str
+    /// `parseInt(... ?? "120", 10)`; `.None` is `NaN` (bin/cli.ts:326).
+    pub idle_timeout_seconds: Option<i64>
+    /// src/proxy/socketActivation.ts:59.
+    pub idle_exit_seconds: Option<i64>
+    /// `MERIDIAN_PLUGIN_DIR ?? <config dir>/plugins` (src/proxy/server.ts:1791).
+    pub plugin_dir: str
+    /// `MERIDIAN_PLUGIN_CONFIG ?? <config dir>/plugins.json`.
+    pub plugin_config: str
+    pub backend: Result<Backend, ConfigError>
+    /// `(MERIDIAN_DEBUG ?? CLAUDE_PROXY_DEBUG) === "1"` (src/proxy/types.ts:154).
+    pub debug: bool
+    /// The truthy reading of the same variable at src/proxy/server.ts:5240,
+    /// where `"0"` also turns agent debug logging on.
+    pub debug_agents: bool
+    /// `(MERIDIAN_SILENT ?? CLAUDE_PROXY_SILENT) === "1"` (src/proxy/types.ts:158).
+    pub silent: bool
+    /// src/proxy/concurrency.ts:31.
+    pub max_concurrent: i64
+    /// src/proxy/server.ts:433-474 (read once at import).
+    pub upstream_idle_ms: i64
+    pub deny_hold_timeout_ms: i64
+    pub upstream_idle_max_consecutive: i64
+    pub shutdown_grace_ms: i64
+    pub shutdown_cleanup_deadline_ms: i64
+    /// `parseInt(MERIDIAN_BUSY_RETRY_DELAY_MS ?? "500", 10)`; `.None` is `NaN`
+    /// (src/proxy/server.ts:1038). No alias.
+    pub busy_retry_delay_ms: Option<i64>
+    pub rate_limit_base_delay_ms: i64
+    /// `MERIDIAN_ALLOW_MISSING_BOOT_IDENTITY` (src/proxy/server.ts:14778).
+    pub allow_missing_boot_identity: bool
+    /// The pinned host id's input after trimming; `.None` when blank
+    /// (src/proxy/session/processIncarnation.ts:335).
+    pub host_id_pin: Option<str>
+    /// `MERIDIAN_CREDENTIALS_READONLY` (src/proxy/credentialsMode.ts:43).
+    pub credentials_readonly: bool
+    /// `OPENCODE_CLAUDE_PROVIDER_DEBUG` truthiness (src/logger.ts:7).
+    pub provider_debug: bool
+    /// `OPENCODE_CLAUDE_PROVIDER_STREAM_DEBUG` truthiness (src/logger.ts:8).
+    pub provider_stream_debug: bool
+}
+
+pub fn resolve_server(env: Env, paths: Paths) -> (ServerConfig, Vec<str>) {
+    let warnings: Vec<str> = []
+    let port_text = cli_alias(env, "PORT", "3456")
+    let upstream_idle_ms = env.int("UPSTREAM_IDLE_MS", 90_000)
+    let debug_raw = env.alias("DEBUG")
+    let max_concurrent = resolve_max_concurrent(env, mut warnings)
+    let cfg = ServerConfig {
+        port: js_int_to_i64(js_parse_int(port_text)),
+        port_text,
+        host: cli_alias(env, "HOST", "127.0.0.1"),
+        idle_timeout_seconds: js_int_to_i64(js_parse_int(cli_alias(env, "IDLE_TIMEOUT_SECONDS", "120"))),
+        idle_exit_seconds: parse_idle_exit_seconds(env),
+        plugin_dir: env.raw("MERIDIAN_PLUGIN_DIR") ?? node_join(paths.config_dir, "plugins"),
+        plugin_config: env.raw("MERIDIAN_PLUGIN_CONFIG") ?? node_join(paths.config_dir, "plugins.json"),
+        backend: resolve_backend(env),
+        debug: debug_raw == .Some("1"),
+        debug_agents: js_truthy(debug_raw),
+        silent: env.alias("SILENT") == .Some("1"),
+        max_concurrent,
+        upstream_idle_ms,
+        deny_hold_timeout_ms: env.int("DENY_HOLD_TIMEOUT_MS", upstream_idle_ms.saturating_add(30_000)),
+        upstream_idle_max_consecutive: env.int("UPSTREAM_IDLE_MAX_CONSECUTIVE", 3),
+        shutdown_grace_ms: env.int("SHUTDOWN_GRACE_MS", 30_000),
+        shutdown_cleanup_deadline_ms: std.num.max(1i64, env.int("SHUTDOWN_CLEANUP_DEADLINE_MS", 10_000)),
+        busy_retry_delay_ms: js_int_to_i64(js_parse_int(env.raw("MERIDIAN_BUSY_RETRY_DELAY_MS") ?? "500")),
+        rate_limit_base_delay_ms: env.int("RATE_LIMIT_BASE_DELAY_MS", 1000),
+        allow_missing_boot_identity: env.bool("ALLOW_MISSING_BOOT_IDENTITY"),
+        host_id_pin: trimmed_non_empty(env.raw("MERIDIAN_HOST_ID")),
+        credentials_readonly: env.bool("CREDENTIALS_READONLY"),
+        provider_debug: js_truthy(env.raw("OPENCODE_CLAUDE_PROVIDER_DEBUG")),
+        provider_stream_debug: js_truthy(env.raw("OPENCODE_CLAUDE_PROVIDER_STREAM_DEBUG")),
+    }
+    (cfg, warnings)
+}
+
+/// `process.env.MERIDIAN_X ?? process.env.CLAUDE_PROXY_X ?? fallback`.
+priv fn cli_alias(env: Env, suffix: str, fallback: str) -> str {
+    env.alias(suffix) ?? fallback
+}
+
+/// JavaScript truthiness of an optional string: set and not `""`.
+pub fn js_truthy(v: Option<str>) -> bool {
+    if v is .Some(s) {
+        return !s.is_empty()
+    }
+    false
+}
+
+/// `v?.trim()` when it is non-empty after trimming.
+pub fn trimmed_non_empty(v: Option<str>) -> Option<str> {
+    let .Some(s) = v else { return .None }
+    let t = js_trim(s)
+    if t.is_empty() {
+        return .None
+    }
+    .Some(t)
+}
+
+/// `/^\d+$/.test(s)`: ASCII digits only, at least one.
+pub fn all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// `parseIdleExitSeconds` (src/proxy/socketActivation.ts:59).
+pub fn parse_idle_exit_seconds(env: Env) -> Option<i64> {
+    let .Some(raw) = env.alias("IDLE_EXIT_SECONDS") else { return .None }
+    if !all_ascii_digits(raw) {
+        return .None
+    }
+    let seconds = js_number(raw) ?? 0.0
+    if seconds > MAX_SAFE_INTEGER || seconds < 1.0 || seconds > MAX_SAFE_INTEGER / 1000.0 {
+        return .None
+    }
+    .Some(seconds.to_i64())
+}
+
+/// `socketActivationFd(env, pid)` (src/proxy/socketActivation.ts:31): fd 3
+/// when `LISTEN_PID` is this process and `LISTEN_FDS` is at least one.
+pub fn socket_activation_fd(env: Env, pid: u64) -> Option<u64> {
+    let listen_pid = env.raw("LISTEN_PID") ?? ""
+    let listen_fds = env.raw("LISTEN_FDS") ?? ""
+    if !all_ascii_digits(listen_pid) || !all_ascii_digits(listen_fds) {
+        return .None
+    }
+    let p = js_number(listen_pid) ?? 0.0
+    let n = js_number(listen_fds) ?? 0.0
+    if p > MAX_SAFE_INTEGER || p != pid.to_f64() {
+        return .None
+    }
+    if n > MAX_SAFE_INTEGER || n < 1.0 {
+        return .None
+    }
+    .Some(3)
+}
+
+/// `resolveBackendConfig` (src/proxy/types.ts:74), for a CLI start (no
+/// `ProxyConfig.backend`). An empty value is an error, not the default.
+pub fn resolve_backend(env: Env) -> Result<Backend, ConfigError> {
+    let v = env.raw("MERIDIAN_BACKEND") ?? "claude"
+    if v == "claude" {
+        return .Ok(.Claude)
+    }
+    if v == "antigravity" {
+        return .Ok(.Antigravity)
+    }
+    if v == "combined" {
+        return .Ok(.Combined)
+    }
+    .Err(ConfigError { message: "MERIDIAN_BACKEND must be claude, antigravity or combined" })
+}
+
+/// `resolveMaxConcurrent` (src/proxy/concurrency.ts:31). Upstream warns
+/// once per process; the warning is returned for the caller to print once.
+pub fn resolve_max_concurrent(env: Env, mut warnings: Vec<str>) -> i64 {
+    let .Some(raw) = env.alias("MAX_CONCURRENT") else { return 10 }
+    if all_ascii_digits(raw) {
+        let n = js_number(raw) ?? 0.0
+        if n <= MAX_SAFE_INTEGER && n > 0.0 {
+            return n.to_i64()
+        }
+    }
+    warnings.push("[PROXY] Invalid MERIDIAN_MAX_CONCURRENT value \"$raw\"; using default 10")
+    10
+}
+
+/// The session lease, store and garbage-collection settings.
+@derive(Eq, Show)
+pub struct SessionConfig {
+    /// src/proxy/server.ts:1050-1078.
+    pub turn_max_hold_ms: i64
+    pub turn_stale_ms: i64
+    pub turn_acquire_timeout_ms: i64
+    pub turn_retry_ms: i64
+    pub turn_fence_retry_ms: i64
+    pub turn_fence_retry_max_ms: i64
+    /// src/proxy/sessionGcLimits.ts:104.
+    pub gc_max_deletes: i64
+    pub gc_shutdown_max_deletes: i64
+    pub gc_grace_ms: i64
+    pub gc_max_pending: i64
+    pub gc_interval_ms: i64
+    /// src/proxy/server.ts:1144-1160.
+    pub gc_prepared_grace_ms: i64
+    /// JSON bookkeeping's lock wait (src/proxy/server.ts:1152).
+    pub gc_lock_wait_ms: i64
+    /// SQLite bookkeeping's lock wait (src/proxy/session/bookkeeping/connection.ts:67).
+    pub bookkeeping_lock_wait_ms: i64
+    pub gc_delete_timeout_ms: i64
+    pub gc_handshake_timeout_ms: i64
+    pub gc_run_timeout_ms: i64
+    /// src/proxy/server.ts:1220-1221.
+    pub profile_copy_prune: bool
+    pub profile_copy_grace_ms: i64
+    /// src/proxy/session/cache.ts:75.
+    pub max_sessions: i64
+    /// src/proxy/sessionStore.ts:176-207.
+    pub max_stored_sessions: i64
+    pub max_priority_assignments: i64
+    pub max_priority_attempts: i64
+    pub lock_timeout_ms: i64
+    /// src/proxy/session/bookkeeping/runtime.ts:24.
+    pub bookkeeping: Result<Bookkeeping, ConfigError>
+    /// `BOOKKEEPING_ALLOW_UNVERIFIED_FS === "1"`, unprefixed
+    /// (src/proxy/session/bookkeeping/storagePaths.ts:29).
+    pub allow_unverified_fs: bool
+    /// `MERIDIAN_COMPACTION_SURVIVAL === "1"` (src/proxy/session/cache.ts:407).
+    pub compaction_survival: bool
+}
+
+pub fn resolve_session(env: Env) -> (SessionConfig, Vec<str>) {
+    let warnings: Vec<str> = []
+    let hold = env.int("SESSION_TURN_MAX_HOLD_MS", 600_000)
+    let fence = std.num.max(1i64, env.int("SESSION_TURN_FENCE_RETRY_MS", 1_000))
+    let gc_max_deletes = std.num.max(1i64, env.int("SESSION_GC_MAX_DELETES", 64))
+    let gc_grace_ms = std.num.max(0i64, env.int("SESSION_GC_GRACE_MS", hold.saturating_add(60_000)))
+    let gc_interval_ms = std.num.max(0i64, env.int("SESSION_GC_INTERVAL_MS", 60_000))
+    let pending_default = default_session_gc_max_pending(gc_grace_ms, gc_max_deletes, gc_interval_ms)
+    let prepared_floor = hold.saturating_add(60_000)
+    let max_sessions = resolve_max_sessions(env, mut warnings)
+    let cfg = SessionConfig {
+        turn_max_hold_ms: hold,
+        turn_stale_ms: std.num.max(1_000i64, env.int("SESSION_TURN_STALE_MS", 30_000)),
+        turn_acquire_timeout_ms: std.num.max(1_000i64, env.int("SESSION_TURN_ACQUIRE_TIMEOUT_MS", hold.saturating_add(30_000))),
+        turn_retry_ms: std.num.max(1i64, env.int("SESSION_TURN_RETRY_MS", 25)),
+        turn_fence_retry_ms: fence,
+        turn_fence_retry_max_ms: std.num.max(fence, env.int("SESSION_TURN_FENCE_RETRY_MAX_MS", 60_000)),
+        gc_max_deletes,
+        gc_shutdown_max_deletes: std.num.min(gc_max_deletes, 16i64),
+        gc_grace_ms,
+        gc_max_pending: std.num.max(1i64, env.int("SESSION_GC_MAX_PENDING", pending_default)),
+        gc_interval_ms,
+        gc_prepared_grace_ms: std.num.max(prepared_floor, env.int("SESSION_GC_PREPARED_GRACE_MS", prepared_floor)),
+        gc_lock_wait_ms: std.num.max(100i64, env.int("SESSION_GC_LOCK_WAIT_MS", 2_000)),
+        bookkeeping_lock_wait_ms: bookkeeping_lock_wait_ms(env),
+        gc_delete_timeout_ms: std.num.max(1_000i64, env.int("SESSION_GC_DELETE_TIMEOUT_MS", 30_000)),
+        gc_handshake_timeout_ms: std.num.max(1_000i64, env.int("SESSION_GC_HANDSHAKE_TIMEOUT_MS", 30_000)),
+        gc_run_timeout_ms: std.num.max(1_000i64, env.int("SESSION_GC_RUN_TIMEOUT_MS", 30_000)),
+        profile_copy_prune: env.bool("SESSION_PROFILE_COPY_PRUNE"),
+        profile_copy_grace_ms: std.num.max(0i64, env.int("SESSION_PROFILE_COPY_GRACE_MS", 86_400_000)),
+        max_sessions,
+        max_stored_sessions: positive_parse_int(env.alias("MAX_STORED_SESSIONS"), 10_000, false),
+        max_priority_assignments: positive_parse_int(env.raw("MERIDIAN_MAX_PRIORITY_ASSIGNMENTS"), 5_000, false),
+        max_priority_attempts: positive_parse_int(env.raw("MERIDIAN_MAX_PRIORITY_ATTEMPTS"), 5_000, false),
+        lock_timeout_ms: positive_parse_int(env.alias("SESSION_LOCK_TIMEOUT_MS"), 10_000, true),
+        bookkeeping: resolve_bookkeeping(env),
+        allow_unverified_fs: env.raw("BOOKKEEPING_ALLOW_UNVERIFIED_FS") == .Some("1"),
+        compaction_survival: env.raw("MERIDIAN_COMPACTION_SURVIVAL") == .Some("1"),
+    }
+    (cfg, warnings)
+}
+
+/// `defaultSessionGcMaxPending` (src/proxy/sessionGcLimits.ts:58): three
+/// graces of deletions, never under 256; an interval of 0 counts as 60000.
+pub fn default_session_gc_max_pending(grace_ms: i64, max_deletes: i64, interval_ms: i64) -> i64 {
+    let interval = if interval_ms > 0 { interval_ms } else { 60_000 }
+    let runs = grace_ms.to_f64() / interval.to_f64()
+    let pending = (max_deletes.to_f64() * runs).ceil() * 3.0
+    std.num.max(256i64, pending.to_i64())
+}
+
+/// The `!raw ? default : Number.parseInt` shape of src/proxy/sessionStore.ts:176-207.
+/// `allow_zero` keeps 0 (the lock timeout); otherwise 0 or less is the default.
+pub fn positive_parse_int(raw: Option<str>, default: i64, allow_zero: bool) -> i64 {
+    if !js_truthy(raw) {
+        return default
+    }
+    let .Some(n) = js_int_to_i64(js_parse_int(raw ?? "")) else { return default }
+    if n < 0 || (n == 0 && !allow_zero) {
+        return default
+    }
+    n
+}
+
+/// `getMaxSessionsLimit` (src/proxy/session/cache.ts:75), which warns on
+/// every call.
+pub fn resolve_max_sessions(env: Env, mut warnings: Vec<str>) -> i64 {
+    let raw = env.alias("MAX_SESSIONS")
+    if !js_truthy(raw) {
+        return 1000
+    }
+    let text = raw ?? ""
+    if js_int_to_i64(js_parse_int(text)) is .Some(n) && n > 0 {
+        return n
+    }
+    warnings.push("[PROXY] Invalid MERIDIAN_MAX_SESSIONS value \"$text\"; using default 1000")
+    1000
+}
+
+/// `getBookkeepingLockWaitMs` (src/proxy/session/bookkeeping/connection.ts:67):
+/// `Number()` parsing, an extra unprefixed `SESSION_GC_LOCK_WAIT_MS`, and the
+/// larger of the GC wait and the store lock timeout.
+pub fn bookkeeping_lock_wait_ms(env: Env) -> i64 {
+    let gc = first_some(env.alias("SESSION_GC_LOCK_WAIT_MS"), env.raw("SESSION_GC_LOCK_WAIT_MS"))
+    let lock = env.alias("SESSION_LOCK_TIMEOUT_MS")
+    std.num.max(number_or(gc, 2000), number_or(lock, 10_000))
+}
+
+/// `raw?.trim() ? Number(raw) : fallback`, kept only when a safe integer
+/// of 0 or more.
+priv fn number_or(raw: Option<str>, fallback: i64) -> i64 {
+    let .Some(s) = raw else { return fallback }
+    if js_trim(s).is_empty() {
+        return fallback
+    }
+    safe_int_in(js_number(s), 0.0, MAX_SAFE_INTEGER) ?? fallback
+}
+
+/// `bookkeepingMode` (src/proxy/session/bookkeeping/runtime.ts:24).
+pub fn resolve_bookkeeping(env: Env) -> Result<Bookkeeping, ConfigError> {
+    let v = env.raw("MERIDIAN_BOOKKEEPING") ?? "json"
+    if v == "json" {
+        return .Ok(.Json)
+    }
+    if v == "sqlite" {
+        return .Ok(.Sqlite)
+    }
+    .Err(ConfigError { message: "MERIDIAN_BOOKKEEPING must be json or sqlite" })
+}

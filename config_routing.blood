@@ -1,0 +1,305 @@
+namespace blood_meridian.config
+
+// Profile routing settings, re-read on every request from the environment
+// and settings.json (src/proxy/routing.ts, src/proxy/server.ts).
+
+/// `RoutingMode` (src/proxy/routing.ts:67).
+@derive(Copy, Eq, Show)
+pub enum RoutingMode {
+    Active
+    Sticky
+    Priority
+    ActivePriority
+}
+
+/// `PriorityFailbackPolicy` (src/proxy/routing.ts:79).
+@derive(Copy, Eq, Show)
+pub enum PriorityFailback {
+    NewConversation
+    NextUserTurn
+}
+
+/// `ClaudeExtraUsagePolicy` (src/proxy/routing.ts:1054).
+@derive(Copy, Eq, Show)
+pub enum ExtraUsagePolicy {
+    Never
+    Reserve
+    Immediately
+}
+
+/// A reader that throws `TypeError` because a setting has the wrong JSON
+/// type, as `raw?.toLowerCase()` does on a number.
+@derive(Eq, Show)
+pub struct TypeErrorThrown {
+    pub setting: str
+}
+
+/// `process.env.X ?? getSetting(key)` for a reader declared to take a
+/// string: `.None` for `undefined` or `null`, the string, or a `TypeError`
+/// for any other JSON type.
+pub fn env_or_setting_string(env: Env, name: str, settings: Settings, key: str) -> Result<Option<str>, TypeErrorThrown> {
+    let v = JsValue.from_env(env.raw(name)).or(settings.get(key))
+    match v {
+        .Undefined | .Null => .Ok(.None),
+        .Str(s) => .Ok(.Some(s.clone())),
+        _ => .Err(TypeErrorThrown { setting: key.clone() }),
+    }
+}
+
+/// `getRoutingMode(raw)` (src/proxy/routing.ts:67): exact `sticky` and
+/// `priority` after lowercasing (no trim); `active+priority` with any of
+/// whitespace, `+`, `_` and `-` removed; anything else `active`.
+pub fn routing_mode(raw: Option<str>) -> RoutingMode {
+    let .Some(r) = raw else { return .Active }
+    let lower = js_lower(r)
+    if lower == "sticky" {
+        return .Sticky
+    }
+    if lower == "priority" {
+        return .Priority
+    }
+    let squeezed: str = ""
+    let at: u64 = 0
+    while at < lower.len() {
+        let d = std.text.decode_char(lower, at)
+        let c = d.c
+        if !(is_js_space(c) || c == '+' || c == '_' || c == '-') {
+            std.text.push_char(mut squeezed, c)
+        }
+        at += d.len
+    }
+    if !lower.is_empty() && squeezed == "activepriority" {
+        return .ActivePriority
+    }
+    .Active
+}
+
+/// `isPoolRouting` (src/proxy/routing.ts:75).
+pub fn RoutingMode.is_pool(m: RoutingMode) -> bool {
+    m is .Priority | .ActivePriority
+}
+
+/// `getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing"))`
+/// (src/proxy/server.ts:3802). An empty variable overrides the setting.
+pub fn resolve_routing_mode(env: Env, settings: Settings) -> Result<RoutingMode, TypeErrorThrown> {
+    .Ok(routing_mode(env_or_setting_string(env, "MERIDIAN_ROUTING", settings, "routing")?))
+}
+
+/// `getPriorityFailbackPolicy` (src/proxy/routing.ts:79): lowercased, not trimmed.
+pub fn priority_failback(raw: Option<str>) -> PriorityFailback {
+    if raw is .Some(r) && js_lower(r) == "next-user-turn" {
+        return .NextUserTurn
+    }
+    .NewConversation
+}
+
+pub fn resolve_priority_failback(env: Env, settings: Settings) -> Result<PriorityFailback, TypeErrorThrown> {
+    .Ok(priority_failback(env_or_setting_string(env, "MERIDIAN_PRIORITY_FAILBACK", settings, "priorityFailback")?))
+}
+
+/// `getClaudeExtraUsagePolicy` (src/proxy/routing.ts:1054): trimmed and
+/// lowercased; anything unknown is `reserve`.
+pub fn extra_usage_policy(raw: Option<str>) -> ExtraUsagePolicy {
+    let .Some(r) = raw else { return .Reserve }
+    let v = js_lower(js_trim(r))
+    if v == "never" {
+        return .Never
+    }
+    if v == "immediately" {
+        return .Immediately
+    }
+    .Reserve
+}
+
+pub fn resolve_extra_usage(env: Env, settings: Settings) -> Result<ExtraUsagePolicy, TypeErrorThrown> {
+    .Ok(extra_usage_policy(env_or_setting_string(env, "MERIDIAN_CLAUDE_EXTRA_USAGE", settings, "claudeExtraUsage")?))
+}
+
+/// `priorityProfileOrderSetting` (src/proxy/server.ts:1947): a non-blank
+/// `MERIDIAN_PROFILE_ORDER` split on commas, trimmed, empties dropped; else
+/// a non-empty `profileOrder` array from settings, kept as it is (its items
+/// are not checked to be strings, so they come back as JSON).
+pub fn resolve_profile_order(env: Env, settings: Settings) -> Option<Vec<JsValue>> {
+    if env.raw("MERIDIAN_PROFILE_ORDER") is .Some(raw) && !js_trim(raw).is_empty() {
+        let out: Vec<JsValue> = []
+        for part in raw.split(",") {
+            let t = js_trim(part)
+            if !t.is_empty() {
+                out.push(.Str(t))
+            }
+        }
+        return .Some(out)
+    }
+    let v = settings.get("profileOrder")
+    if v is .Json(json) && json is .List { items } && items.len() > 0 {
+        let out: Vec<JsValue> = []
+        for i in 0..items.len() {
+            out.push(JsValue.from_json(items[i]))
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// What `parseWeeklyReserves` returns (src/proxy/routing.ts:912).
+@derive(Eq, Show)
+pub struct WeeklyReserves {
+    /// Profile id to percent, in insertion order; a repeated id keeps its
+    /// first position and its last value (JavaScript `Map.set`).
+    pub reserves: Vec<(str, f64)>
+    pub invalid: Vec<str>
+}
+
+priv fn reserve_set(mut r: WeeklyReserves, id: str, pct: f64) {
+    for entry in mut r.reserves {
+        if entry.0 == id {
+            entry.1 = pct
+            return
+        }
+    }
+    r.reserves.push((id.clone(), pct))
+}
+
+priv fn reserve_accept(mut r: WeeklyReserves, id: str, value: JsValue, label: str) {
+    let pct: f64 = match value {
+        .Num(n) => n,
+        .Str(s) => if js_trim(s).is_empty() { std.f64.NAN } else { js_number(s) ?? std.f64.NAN },
+        _ => std.f64.NAN,
+    }
+    if !id.is_empty() && pct.is_finite() && pct > 0.0 && pct < 100.0 {
+        reserve_set(mut r, id, pct)
+    } else {
+        r.invalid.push(label.clone())
+    }
+}
+
+/// `parseWeeklyReserves(process.env.MERIDIAN_WEEKLY_RESERVE,
+/// getSetting("weeklyReserve"))` (src/proxy/routing.ts:912). A non-blank
+/// variable replaces the setting entirely, even when every entry in it is
+/// invalid. The setting is read as any JSON object, arrays included.
+pub fn resolve_weekly_reserves(env: Env, settings: Settings) -> WeeklyReserves {
+    let r = WeeklyReserves { reserves: [], invalid: [] }
+    if env.raw("MERIDIAN_WEEKLY_RESERVE") is .Some(raw) && !js_trim(raw).is_empty() {
+        for part in raw.split(",") {
+            let entry = js_trim(part)
+            if entry.is_empty() {
+                continue
+            }
+            let eq = entry.find("=") ?? 0
+            if eq == 0 {
+                r.invalid.push(entry.clone())
+                continue
+            }
+            let id = js_trim(entry[0..eq])
+            let value = js_trim(entry[eq + 1..])
+            reserve_accept(mut r, id, .Str(value), entry)
+        }
+        return r
+    }
+    if settings.get("weeklyReserve") is .Json(json) {
+        for e in js_object_entries(json) {
+            let label = "${e.0}=${js_string(JsValue.from_json(e.1))}"
+            reserve_accept(mut r, js_trim(e.0), JsValue.from_json(e.1), label)
+        }
+    }
+    r
+}
+
+/// `Object.entries` on a parsed JSON object or array: array-index keys
+/// ascending first, then the rest in first-appearance order; a repeated key
+/// keeps its first position and its last value.
+pub fn js_object_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(("$i", items[i].clone()))
+            }
+        },
+        .Object { keys, values } => {
+            let index_keys: Vec<(u64, str)> = []
+            let named: Vec<str> = []
+            for ki in 0..keys.len() {
+                let k = keys[ki]
+                if js_array_index(k) is .Some(n) {
+                    if !index_keys.contains((n, k.clone())) {
+                        index_keys.push((n, k.clone()))
+                    }
+                } else if !named.contains(k) {
+                    named.push(k.clone())
+                }
+            }
+            index_keys.sort_by { a, b => a.0.cmp(b.0) }
+            for p in index_keys {
+                out.push((p.1.clone(), last_value(keys, values, p.1)))
+            }
+            for k in named {
+                out.push((k.clone(), last_value(keys, values, k)))
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn last_value(keys: buf<str>, values: buf<std.json.Value>, key: str) -> std.json.Value {
+    let found: u64 = 0
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            found = i
+        }
+    }
+    values[found].clone()
+}
+
+/// A canonical array index: `0`, or digits without a leading zero, below 2^32 - 1.
+priv fn js_array_index(k: str) -> Option<u64> {
+    if !all_ascii_digits(k) || (k.len() > 1 && k.byte(0) == '0') || k.len() > 10 {
+        return .None
+    }
+    let n = std.num.parse_u64(k) ?? std.u64.MAX
+    if n >= 4294967295 {
+        return .None
+    }
+    .Some(n)
+}
+
+/// `String(v)` for the values a settings member can hold.
+pub fn js_string(v: JsValue) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => js_number_string(n),
+        .Str(s) => s.clone(),
+        .Json(j) => match j {
+            .List { items } => {
+                let parts: Vec<str> = []
+                for i in 0..items.len() {
+                    let x = JsValue.from_json(items[i])
+                    parts.push(if x is .Null | .Undefined { "" } else { js_string(x) })
+                }
+                std.text.join(parts, ",")
+            },
+            _ => "[object Object]",
+        },
+    }
+}
+
+/// `String(n)` for a number: integers print without a fraction. Non-integer
+/// values print through Blood's shortest round-trip form, which matches
+/// JavaScript for the plain decimals a percentage setting holds.
+pub fn js_number_string(n: f64) -> str {
+    if n.is_nan() {
+        return "NaN"
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "Infinity" } else { "-Infinity" }
+    }
+    if n.trunc() == n && n < 1e21 && n > -1e21 {
+        let out: str = ""
+        std.text.push_i64(mut out, n.to_i64())
+        return out
+    }
+    "$n"
+}

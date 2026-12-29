@@ -1,0 +1,105 @@
+namespace blood_meridian.config
+
+// Mirrors the dispatch order in upstream/bin/cli.ts.
+
+priv fn cmd(args: [str]) -> Command {
+    parse_command(args, Env.empty())
+}
+
+test "no arguments starts the proxy (bin/cli.ts:494)" {
+    assert cmd([]) is .Serve
+}
+
+test "an unknown first argument also starts the proxy (bin/cli.ts:494)" {
+    assert cmd(["serve"]) is .Serve
+    assert cmd(["--port", "9"]) is .Serve
+}
+
+test "--version and -v win anywhere, even after a subcommand (bin/cli.ts:14)" {
+    assert cmd(["--version"]) is .Version
+    assert cmd(["profile", "list", "-v"]) is .Version
+    assert cmd(["chatgpt-migrate", "--version"]) is .Version
+    assert cmd(["status", "-h", "--version"]) is .Version
+}
+
+test "--help wins anywhere except under chatgpt-migrate and instance-import (bin/cli.ts:19)" {
+    assert cmd(["-h"]) is .Help
+    assert cmd(["profile", "add", "x", "--help"]) is .Help
+    assert cmd(["status", "--help"]) is .Help
+    assert cmd(["chatgpt-migrate", "--help"]) is .ChatgptMigrate { .. }
+    assert cmd(["instance-import", "-h"]) is .InstanceImport { .. }
+}
+
+test "simple subcommands (bin/cli.ts:282-345)" {
+    assert cmd(["refresh-token"]) is .RefreshToken
+    assert cmd(["test-error-report"]) is .TestErrorReport
+    assert cmd(["status"]) is .Status
+}
+
+test "profile add, with and without flags (bin/cli.ts:92-101)" {
+    assert cmd(["profile", "add", "work"]) == .Profile(.Add { id: "work", headless: false, chatgpt: false })
+    assert cmd(["profile", "add", "work", "--headless", "--chatgpt"]) == .Profile(.Add { id: "work", headless: true, chatgpt: true })
+    assert cmd(["profile", "add"]) == .Profile(.Help)
+}
+
+test "profile add takes the next argument as its id, even a flag (bin/cli.ts:88)" {
+    assert cmd(["profile", "add", "--headless"]) == .Profile(.Add { id: "--headless", headless: true, chatgpt: false })
+}
+
+test "profile add --oauth-token takes the token after it unless it is a flag (bin/cli.ts:95-98)" {
+    assert cmd(["profile", "add", "ci", "--oauth-token", "tok"]) == .Profile(.AddOauthToken { id: "ci", token: .Some("tok") })
+    assert cmd(["profile", "add", "ci", "--oauth-token"]) == .Profile(.AddOauthToken { id: "ci", token: .None })
+    assert cmd(["profile", "add", "ci", "--oauth-token", "--headless"]) == .Profile(.AddOauthToken { id: "ci", token: .None })
+}
+
+test "--oauth-token is only searched from the fourth argument (bin/cli.ts:95)" {
+    assert cmd(["profile", "add", "--oauth-token", "tok"]) == .Profile(.Add { id: "--oauth-token", headless: false, chatgpt: false })
+}
+
+test "other profile subcommands (bin/cli.ts:102-107)" {
+    assert cmd(["profile", "list"]) == .Profile(.List)
+    assert cmd(["profile", "ls"]) == .Profile(.List)
+    assert cmd(["profile", "remove", "a"]) == .Profile(.Remove { id: "a" })
+    assert cmd(["profile", "rename", "a", "b"]) == .Profile(.Rename { id: "a", to: "b" })
+    assert cmd(["profile", "rename", "a"]) == .Profile(.Help)
+    assert cmd(["profile", "rename", "a", ""]) == .Profile(.Help)
+    assert cmd(["profile", "switch", "a"]) == .Profile(.Switch { id: "a" })
+    assert cmd(["profile", "login", "a", "--headless"]) == .Profile(.Login { id: "a", headless: true, chatgpt: false })
+    assert cmd(["profile", "remove", ""]) == .Profile(.Help)
+    assert cmd(["profile", "bogus"]) == .Profile(.Help)
+    assert cmd(["profile"]) == .Profile(.Help)
+}
+
+test "setup defaults to OpenCode (bin/cli.ts:131-146)" {
+    assert cmd(["setup"]) == .SetupOpencode { force_v1: false, force_v2: false, binary: .None }
+    assert cmd(["setup", "--client", "opencode", "--v2"]) == .SetupOpencode { force_v1: false, force_v2: true, binary: .None }
+}
+
+test "setup --client= inline wins over --client <name> (bin/cli.ts:133-136)" {
+    assert cmd(["setup", "--client", "opencode", "--client=pi"]) is .SetupPi
+    assert cmd(["setup", "--client=pi"]) is .SetupPi
+}
+
+test "setup refuses an unknown or missing client (bin/cli.ts:137-140)" {
+    assert cmd(["setup", "--client"]) == .SetupError { message: "Choose --client opencode or --client pi" }
+    assert cmd(["setup", "--client", "zed"]) == .SetupError { message: "Choose --client opencode or --client pi" }
+    assert cmd(["setup", "--client="]) == .SetupError { message: "Choose --client opencode or --client pi" }
+}
+
+test "setup refuses OpenCode-only flags for pi and both generations (bin/cli.ts:141-197)" {
+    assert cmd(["setup", "--client", "pi", "--v1"]) == .SetupError { message: "--v1, --v2 and --opencode-bin only apply to --client opencode" }
+    assert cmd(["setup", "--v1", "--v2"]) == .SetupError { message: "Choose only one OpenCode generation: --v1 or --v2" }
+}
+
+test "setup --opencode-bin needs a path and wins over OPENCODE_BIN (bin/cli.ts:199-209)" {
+    assert cmd(["setup", "--opencode-bin"]) == .SetupError { message: "--opencode-bin requires an executable path" }
+    assert cmd(["setup", "--opencode-bin", "--v2"]) == .SetupError { message: "--opencode-bin requires an executable path" }
+    let e = Env.from_pairs([("OPENCODE_BIN", "/env/opencode")])
+    assert parse_command(["setup", "--opencode-bin", "/x/oc"], e) == .SetupOpencode { force_v1: false, force_v2: false, binary: .Some("/x/oc") }
+    assert parse_command(["setup"], e) == .SetupOpencode { force_v1: false, force_v2: false, binary: .Some("/env/opencode") }
+    assert parse_command(["setup"], Env.from_pairs([("OPENCODE_BIN", "")])) == .SetupOpencode { force_v1: false, force_v2: false, binary: .None }
+}
+
+test "setup --antigravity is checked before the client (bin/cli.ts:111)" {
+    assert cmd(["setup", "--client", "zed", "--antigravity"]) is .SetupAntigravity { .. }
+}

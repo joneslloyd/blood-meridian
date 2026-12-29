@@ -1,0 +1,159 @@
+namespace blood_meridian.models
+
+// The extended-context bench from models.ts:358-524: "[1m] is benched until"
+// timestamps, keyed by profile or by session within a profile. Upstream keeps
+// one process-wide map; here it is a value the caller owns, and every
+// operation takes `now_ms` (`Date.now()`).
+
+/// How long to skip [1m] after Extra Usage is found missing (1 hour).
+pub const EXTRA_USAGE_RETRY_MS: u64 = 3_600_000
+const DEFAULT_BENCH_KEY: str = "__default__"
+/// Bound on entries before expired ones are swept (`BENCH_MAX_ENTRIES`).
+pub const BENCH_MAX_ENTRIES: u64 = 5000
+
+/// The bench. Keys keep insertion order, as a JavaScript `Map` does, which
+/// decides ties when eviction drops the soonest-expiring entry.
+pub struct ExtendedContextBench {
+    priv until: std.OrderedMap<str, u64>
+}
+
+pub fn ExtendedContextBench.new() -> ExtendedContextBench {
+    ExtendedContextBench { until: std.OrderedMap.new() }
+}
+
+/// The number of live or not-yet-swept entries.
+pub fn ExtendedContextBench.len(b: ExtendedContextBench) -> u64 {
+    b.until.len()
+}
+
+/// `profileBenchKey` (models.ts:400): `profileId || "__default__"`.
+priv fn profile_bench_key(profile_id: Option<str>) -> str {
+    if profile_id is .Some(p) && !p.is_empty() {
+        return p.clone()
+    }
+    DEFAULT_BENCH_KEY
+}
+
+/// `sessionBenchKey` (models.ts:409): NUL-separated under the profile key.
+priv fn session_bench_key(profile_id: Option<str>, session_key: str) -> str {
+    let p = profile_bench_key(profile_id)
+    "$p\u{0}session:$session_key"
+}
+
+/// `pruneBenchEntries(now)` (models.ts:413).
+priv fn prune_bench_entries(mut b: ExtendedContextBench, now: u64) {
+    if b.until.len() < BENCH_MAX_ENTRIES {
+        return
+    }
+    let expired: Vec<str> = []
+    b.until.for_each { k, v =>
+        if v <= now {
+            expired.push(k.clone())
+        }
+    }
+    for k in expired {
+        let _ = b.until.remove(k)
+    }
+    while b.until.len() >= BENCH_MAX_ENTRIES {
+        let soonest_key: Option<str> = .None
+        let soonest: u64 = std.u64.MAX
+        // `until < Infinity` holds for every entry, so the first one seeds it.
+        let first = true
+        b.until.for_each { k, v =>
+            if first || v < soonest {
+                soonest = v
+                soonest_key = .Some(k.clone())
+                first = false
+            }
+        }
+        let .Some(key) = soonest_key else { return }
+        let _ = b.until.remove(key)
+    }
+}
+
+/// `benchExtendedContext(key, until)` (models.ts:437). A later mark extends
+/// an earlier one; an earlier mark never shortens it.
+priv fn bench_extended_context(mut b: ExtendedContextBench, key: str, until: u64, now: u64) {
+    if until <= now {
+        return
+    }
+    if b.until.get_view(key) is .Some(existing) && existing >= until {
+        return
+    }
+    prune_bench_entries(mut b, now)
+    // `Map.set` on an existing key keeps its position.
+    b.until.insert(key.clone(), until)
+}
+
+/// `benchActive(key, now)` (models.ts:446). Drops an expired entry.
+priv fn bench_active(mut b: ExtendedContextBench, key: str, now: u64) -> bool {
+    let .Some(until) = b.until.get_cloned(key) else { return false }
+    if until <= now {
+        let _ = b.until.remove(key)
+        return false
+    }
+    true
+}
+
+/// `recordExtendedContextUnavailable(profileId)` (models.ts:468): bench the
+/// whole profile for an hour.
+pub fn ExtendedContextBench.record_unavailable(mut b: ExtendedContextBench, profile_id: Option<str>, now_ms: u64) {
+    bench_extended_context(mut b, profile_bench_key(profile_id), now_ms + EXTRA_USAGE_RETRY_MS, now_ms)
+}
+
+/// `recordExtendedContextRateLimited(profileId, until, sessionKey)`
+/// (models.ts:486): session-scoped when a non-empty session key is given.
+pub fn ExtendedContextBench.record_rate_limited(mut b: ExtendedContextBench, profile_id: Option<str>, until: u64, session_key: Option<str>, now_ms: u64) {
+    let key = if session_key is .Some(s) && !s.is_empty() {
+        session_bench_key(profile_id, s)
+    } else {
+        profile_bench_key(profile_id)
+    }
+    bench_extended_context(mut b, key, until, now_ms)
+}
+
+/// `isExtendedContextKnownUnavailable(profileId, sessionKey,
+/// parentSessionKey)` (models.ts:503).
+pub fn ExtendedContextBench.is_known_unavailable(mut b: ExtendedContextBench, scope: BenchScope, now_ms: u64) -> bool {
+    if bench_active(mut b, profile_bench_key(scope.profile_id), now_ms) {
+        return true
+    }
+    if scope.session_key is .Some(s) && !s.is_empty() {
+        if bench_active(mut b, session_bench_key(scope.profile_id, s), now_ms) {
+            return true
+        }
+    }
+    if scope.parent_session_key is .Some(p) && !p.is_empty() {
+        // `parentSessionKey !== sessionKey`, where an unset session key is
+        // `undefined` and so differs from every string.
+        let same = scope.session_key is .Some(s) && s == p
+        if !same && bench_active(mut b, session_bench_key(scope.profile_id, p), now_ms) {
+            return true
+        }
+    }
+    false
+}
+
+/// `resetExtendedContextUnavailable(profileId)` (models.ts:514): clears a
+/// profile and every session under it, or everything when no id is given.
+pub fn ExtendedContextBench.reset(mut b: ExtendedContextBench, profile_id: Option<str>) {
+    let .Some(p) = profile_id else {
+        b.until = std.OrderedMap.new()
+        return
+    }
+    if p.is_empty() {
+        b.until = std.OrderedMap.new()
+        return
+    }
+    let prefix = "$p\u{0}"
+    let _ = b.until.remove(p)
+    let doomed: Vec<str> = []
+    b.until.for_each { k, _ =>
+        if k.starts_with(prefix) {
+            doomed.push(k.clone())
+        }
+    }
+    for k in doomed {
+        let _ = b.until.remove(k)
+    }
+}

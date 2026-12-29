@@ -1,0 +1,211 @@
+namespace blood_meridian.config
+
+priv fn server_of(pairs: [(str, str)]) -> ServerConfig {
+    let env = Env.from_pairs(pairs)
+    resolve_server(env, resolve_paths(env, "/home/u")).0
+}
+
+priv fn session_of(pairs: [(str, str)]) -> SessionConfig {
+    resolve_session(Env.from_pairs(pairs)).0
+}
+
+test "listener defaults (bin/cli.ts:324-328, src/proxy/types.ts:151)" {
+    let s = server_of([])
+    assert s.port == .Some(3456)
+    assert s.host == "127.0.0.1"
+    assert s.idle_timeout_seconds == .Some(120)
+    assert s.idle_exit_seconds == .None
+    assert s.plugin_dir == "/home/u/.config/meridian/plugins"
+    assert s.plugin_config == "/home/u/.config/meridian/plugins.json"
+    assert s.backend == .Ok(.Claude)
+    assert !s.debug && !s.silent
+    assert s.max_concurrent == 10
+}
+
+test "port is parseInt with ?? so an empty value is NaN, not 3456 (bin/cli.ts:324)" {
+    assert server_of([("MERIDIAN_PORT", "")]).port == .None
+    assert server_of([("MERIDIAN_PORT", ""), ("CLAUDE_PROXY_PORT", "9")]).port == .None
+    assert server_of([("CLAUDE_PROXY_PORT", "9")]).port == .Some(9)
+    assert server_of([("MERIDIAN_PORT", "3457abc")]).port == .Some(3457)
+    assert server_of([("MERIDIAN_PORT", "3457abc")]).port_text == "3457abc"
+    assert server_of([("MERIDIAN_PORT", "x")]).port == .None
+}
+
+test "host keeps an empty value and is not trimmed (bin/cli.ts:325)" {
+    assert server_of([("MERIDIAN_HOST", "")]).host == ""
+    assert server_of([("MERIDIAN_HOST", " 0.0.0.0")]).host == " 0.0.0.0"
+    assert server_of([("CLAUDE_PROXY_HOST", "::1")]).host == "::1"
+}
+
+test "idle timeout is parseInt with ?? (bin/cli.ts:326)" {
+    assert server_of([("MERIDIAN_IDLE_TIMEOUT_SECONDS", "")]).idle_timeout_seconds == .None
+    assert server_of([("MERIDIAN_IDLE_TIMEOUT_SECONDS", "30s")]).idle_timeout_seconds == .Some(30)
+}
+
+test "idle exit needs plain digits, at least 1 (socket-activation.test.ts, src/proxy/socketActivation.ts:59)" {
+    assert server_of([("MERIDIAN_IDLE_EXIT_SECONDS", "300")]).idle_exit_seconds == .Some(300)
+    assert server_of([("CLAUDE_PROXY_IDLE_EXIT_SECONDS", "5")]).idle_exit_seconds == .Some(5)
+    assert server_of([("MERIDIAN_IDLE_EXIT_SECONDS", "007")]).idle_exit_seconds == .Some(7)
+    for bad in ["", "0", " 5", "+5", "5.0", "1e3", "-1", "abc", "9007199254741"] {
+        assert server_of([("MERIDIAN_IDLE_EXIT_SECONDS", bad.clone())]).idle_exit_seconds == .None
+    }
+    assert server_of([("MERIDIAN_IDLE_EXIT_SECONDS", ""), ("CLAUDE_PROXY_IDLE_EXIT_SECONDS", "5")]).idle_exit_seconds == .None
+}
+
+test "socket activation needs LISTEN_PID to match and LISTEN_FDS >= 1 (src/proxy/socketActivation.ts:31)" {
+    let ok = Env.from_pairs([("LISTEN_PID", "42"), ("LISTEN_FDS", "1")])
+    assert socket_activation_fd(ok, 42) == .Some(3)
+    assert socket_activation_fd(ok, 43) == .None
+    assert socket_activation_fd(Env.from_pairs([("LISTEN_PID", "42"), ("LISTEN_FDS", "0")]), 42) == .None
+    assert socket_activation_fd(Env.from_pairs([("LISTEN_PID", "42")]), 42) == .None
+    assert socket_activation_fd(Env.from_pairs([("LISTEN_PID", " 42"), ("LISTEN_FDS", "1")]), 42) == .None
+    assert socket_activation_fd(Env.from_pairs([("LISTEN_PID", "042"), ("LISTEN_FDS", "2")]), 42) == .Some(3)
+}
+
+test "plugin paths keep an empty override (src/proxy/server.ts:1791)" {
+    assert server_of([("MERIDIAN_PLUGIN_DIR", "")]).plugin_dir == ""
+    assert server_of([("MERIDIAN_CONFIG_DIR", "/c")]).plugin_dir == "/c/plugins"
+    assert server_of([("MERIDIAN_PLUGIN_CONFIG", "/p.json")]).plugin_config == "/p.json"
+}
+
+test "backend accepts three exact names and refuses an empty value (src/proxy/types.ts:74)" {
+    assert server_of([("MERIDIAN_BACKEND", "antigravity")]).backend == .Ok(.Antigravity)
+    assert server_of([("MERIDIAN_BACKEND", "combined")]).backend == .Ok(.Combined)
+    let refused: Result<Backend, ConfigError> = .Err(ConfigError { message: "MERIDIAN_BACKEND must be claude, antigravity or combined" })
+    assert server_of([("MERIDIAN_BACKEND", "")]).backend == refused
+    assert server_of([("MERIDIAN_BACKEND", "Claude")]).backend == refused
+}
+
+test "debug is exactly 1 for the config but truthy for agent logging (src/proxy/types.ts:154, server.ts:5240)" {
+    let zero = server_of([("MERIDIAN_DEBUG", "0")])
+    assert !zero.debug
+    assert zero.debug_agents
+    assert server_of([("CLAUDE_PROXY_DEBUG", "1")]).debug
+    let empty = server_of([("MERIDIAN_DEBUG", ""), ("CLAUDE_PROXY_DEBUG", "1")])
+    assert !empty.debug && !empty.debug_agents
+    assert server_of([("MERIDIAN_SILENT", "1")]).silent
+    assert !server_of([("MERIDIAN_SILENT", "true")]).silent
+}
+
+test "max concurrent accepts positive digits and warns otherwise (concurrency.test.ts, src/proxy/concurrency.ts:31)" {
+    let env = Env.from_pairs([("MERIDIAN_MAX_CONCURRENT", "4")])
+    assert resolve_server(env, resolve_paths(env, "/h")).0.max_concurrent == 4
+    for bad in ["", "0", "-1", " 4", "4.0", "abc"] {
+        let e = Env.from_pairs([("MERIDIAN_MAX_CONCURRENT", bad.clone())])
+        let r = resolve_server(e, resolve_paths(e, "/h"))
+        assert r.0.max_concurrent == 10
+        assert r.1 == ["[PROXY] Invalid MERIDIAN_MAX_CONCURRENT value \"$bad\"; using default 10"]
+    }
+    assert server_of([("CLAUDE_PROXY_MAX_CONCURRENT", "7")]).max_concurrent == 7
+}
+
+test "stream guard timings derive from the idle window (src/proxy/server.ts:433-474)" {
+    let d = server_of([])
+    assert d.upstream_idle_ms == 90_000
+    assert d.deny_hold_timeout_ms == 120_000
+    assert d.upstream_idle_max_consecutive == 3
+    assert d.shutdown_grace_ms == 30_000
+    assert d.shutdown_cleanup_deadline_ms == 10_000
+    assert server_of([("MERIDIAN_UPSTREAM_IDLE_MS", "1000")]).deny_hold_timeout_ms == 31_000
+    assert server_of([("MERIDIAN_SHUTDOWN_CLEANUP_DEADLINE_MS", "-5")]).shutdown_cleanup_deadline_ms == 1
+    assert server_of([("MERIDIAN_SHUTDOWN_GRACE_MS", "-5")]).shutdown_grace_ms == -5
+}
+
+test "busy retry delay has no alias and empty is NaN (src/proxy/server.ts:1038)" {
+    assert server_of([]).busy_retry_delay_ms == .Some(500)
+    assert server_of([("MERIDIAN_BUSY_RETRY_DELAY_MS", "")]).busy_retry_delay_ms == .None
+    assert server_of([("CLAUDE_PROXY_BUSY_RETRY_DELAY_MS", "9")]).busy_retry_delay_ms == .Some(500)
+}
+
+test "host id pin is trimmed and blank is unset (src/proxy/session/processIncarnation.ts:335)" {
+    assert server_of([("MERIDIAN_HOST_ID", "  box-1 ")]).host_id_pin == .Some("box-1")
+    assert server_of([("MERIDIAN_HOST_ID", "   ")]).host_id_pin == .None
+}
+
+test "provider debug flags are truthy, so 0 turns them on (src/logger.ts:7)" {
+    assert server_of([("OPENCODE_CLAUDE_PROVIDER_DEBUG", "0")]).provider_debug
+    assert !server_of([("OPENCODE_CLAUDE_PROVIDER_DEBUG", "")]).provider_debug
+}
+
+test "session defaults (src/proxy/server.ts:1050-1221, sessionGcLimits.ts)" {
+    let s = session_of([])
+    assert s.turn_max_hold_ms == 600_000
+    assert s.turn_stale_ms == 30_000
+    assert s.turn_acquire_timeout_ms == 630_000
+    assert s.turn_retry_ms == 25
+    assert s.turn_fence_retry_ms == 1_000
+    assert s.turn_fence_retry_max_ms == 60_000
+    assert s.gc_max_deletes == 64
+    assert s.gc_shutdown_max_deletes == 16
+    assert s.gc_grace_ms == 660_000
+    assert s.gc_interval_ms == 60_000
+    assert s.gc_max_pending == 2112
+    assert s.gc_prepared_grace_ms == 660_000
+    assert s.gc_lock_wait_ms == 2_000
+    assert s.bookkeeping_lock_wait_ms == 10_000
+    assert s.profile_copy_grace_ms == 86_400_000
+    assert s.max_sessions == 1000
+    assert s.max_stored_sessions == 10_000
+    assert s.lock_timeout_ms == 10_000
+    assert s.bookkeeping == .Ok(.Json)
+}
+
+test "GC max pending follows the grace and the interval (session-gc-limits.test.ts)" {
+    assert default_session_gc_max_pending(660_000, 64, 60_000) == 2112
+    assert default_session_gc_max_pending(660_000, 64, 0) == 2112
+    assert default_session_gc_max_pending(60_000, 16, 60_000) == 256
+    assert default_session_gc_max_pending(660_000, 16, 60_000) == 528
+    assert session_of([("MERIDIAN_SESSION_GC_MAX_PENDING", "0")]).gc_max_pending == 1
+    assert session_of([("MERIDIAN_SESSION_GC_MAX_DELETES", "16")]).gc_max_pending == 528
+    assert session_of([("MERIDIAN_SESSION_TURN_MAX_HOLD_MS", "0")]).gc_grace_ms == 60_000
+}
+
+test "session clamps (src/proxy/server.ts:1054-1160)" {
+    assert session_of([("MERIDIAN_SESSION_TURN_STALE_MS", "5")]).turn_stale_ms == 1_000
+    assert session_of([("MERIDIAN_SESSION_TURN_FENCE_RETRY_MS", "5000"), ("MERIDIAN_SESSION_TURN_FENCE_RETRY_MAX_MS", "10")]).turn_fence_retry_max_ms == 5_000
+    assert session_of([("MERIDIAN_SESSION_GC_PREPARED_GRACE_MS", "5")]).gc_prepared_grace_ms == 660_000
+    assert session_of([("MERIDIAN_SESSION_GC_MAX_DELETES", "100")]).gc_shutdown_max_deletes == 16
+    assert session_of([("MERIDIAN_SESSION_GC_MAX_DELETES", "0")]).gc_max_deletes == 1
+}
+
+test "the two lock-wait parsers disagree on 1e3 (server.ts:1152 vs connection.ts:67)" {
+    let s = session_of([("MERIDIAN_SESSION_GC_LOCK_WAIT_MS", "1e3"), ("MERIDIAN_SESSION_LOCK_TIMEOUT_MS", "0")])
+    assert s.gc_lock_wait_ms == 100
+    assert s.bookkeeping_lock_wait_ms == 1_000
+    assert s.lock_timeout_ms == 0
+}
+
+test "the SQLite lock wait also reads the unprefixed name and uses Number() (connection.ts:67)" {
+    assert session_of([("SESSION_GC_LOCK_WAIT_MS", "20000")]).bookkeeping_lock_wait_ms == 20_000
+    assert session_of([("SESSION_GC_LOCK_WAIT_MS", "20000")]).gc_lock_wait_ms == 2_000
+    assert session_of([("MERIDIAN_SESSION_GC_LOCK_WAIT_MS", "0x4e20")]).bookkeeping_lock_wait_ms == 20_000
+    assert session_of([("MERIDIAN_SESSION_GC_LOCK_WAIT_MS", " 30000 ")]).bookkeeping_lock_wait_ms == 30_000
+    assert session_of([("MERIDIAN_SESSION_LOCK_TIMEOUT_MS", "-1")]).bookkeeping_lock_wait_ms == 10_000
+    assert session_of([("MERIDIAN_SESSION_LOCK_TIMEOUT_MS", "  ")]).bookkeeping_lock_wait_ms == 10_000
+}
+
+test "store limits use parseInt and fall back on zero or less (src/proxy/sessionStore.ts:176-207)" {
+    assert session_of([("MERIDIAN_MAX_STORED_SESSIONS", "50x")]).max_stored_sessions == 50
+    assert session_of([("MERIDIAN_MAX_STORED_SESSIONS", "0")]).max_stored_sessions == 10_000
+    assert session_of([("CLAUDE_PROXY_MAX_STORED_SESSIONS", "7")]).max_stored_sessions == 7
+    assert session_of([("CLAUDE_PROXY_MAX_PRIORITY_ATTEMPTS", "7")]).max_priority_attempts == 5_000
+    assert session_of([("MERIDIAN_MAX_PRIORITY_ASSIGNMENTS", "-3")]).max_priority_assignments == 5_000
+    assert session_of([("MERIDIAN_SESSION_LOCK_TIMEOUT_MS", "-1")]).lock_timeout_ms == 10_000
+}
+
+test "max sessions warns on every invalid read (src/proxy/session/cache.ts:75)" {
+    let r = resolve_session(Env.from_pairs([("MERIDIAN_MAX_SESSIONS", "0")]))
+    assert r.0.max_sessions == 1000
+    assert r.1 == ["[PROXY] Invalid MERIDIAN_MAX_SESSIONS value \"0\"; using default 1000"]
+    let quiet = resolve_session(Env.from_pairs([("MERIDIAN_MAX_SESSIONS", "")]))
+    assert quiet.1.is_empty()
+}
+
+test "bookkeeping is json or sqlite exactly, and empty throws (src/proxy/session/bookkeeping/runtime.ts:24)" {
+    assert session_of([("MERIDIAN_BOOKKEEPING", "sqlite")]).bookkeeping == .Ok(.Sqlite)
+    let refused: Result<Bookkeeping, ConfigError> = .Err(ConfigError { message: "MERIDIAN_BOOKKEEPING must be json or sqlite" })
+    assert session_of([("MERIDIAN_BOOKKEEPING", "")]).bookkeeping == refused
+    assert session_of([("MERIDIAN_BOOKKEEPING", "SQLITE")]).bookkeeping == refused
+    assert session_of([("BOOKKEEPING_ALLOW_UNVERIFIED_FS", "1")]).allow_unverified_fs
+    assert !session_of([("MERIDIAN_BOOKKEEPING_ALLOW_UNVERIFIED_FS", "1")]).allow_unverified_fs
+}

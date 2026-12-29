@@ -1,0 +1,549 @@
+namespace blood_meridian.models
+
+// Generated from upstream meridian-v1.101.0 by running its own functions under
+// Bun (models.ts, openai.ts buildModelList, chatgpt/catalog.ts chatGptModelList)
+// on synthetic inputs. Each expected value is upstream's output, byte for byte.
+
+priv fn golden_map(pairs: [(str, str)], model: str, subagent: bool) -> str {
+    let env = ModelEnv.from_env(blood_meridian.config.Env.from_pairs(pairs))
+    let bench = ExtendedContextBench.new()
+    let warnings = TierWarnings.new()
+    let mode: Option<str> = if subagent { .Some("subagent") } else { .None }
+    map_model_to_claude_model(model, mode, BenchScope {}, env, mut bench, mut warnings, 0).model.as_str()
+}
+
+priv fn golden_pin(model: str) -> str {
+    let .Some(pairs) = explicit_model_pin(model) else { return "null" }
+    let parts: Vec<str> = []
+    for p in pairs {
+        parts.push("${p.0}=${p.1}")
+    }
+    std.text.join(parts, ";")
+}
+
+test "golden: mapModelToClaudeModel under env none" {
+    let pairs: Vec<(str, str)> = []
+    assert golden_map(pairs, "claude-opus-4-6", false) == "opus[1m]"
+    assert golden_map(pairs, "claude-opus-4-6", true) == "opus"
+    assert golden_map(pairs, "opus", false) == "opus[1m]"
+    assert golden_map(pairs, "opus", true) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", true) == "opus"
+    assert golden_map(pairs, "claude-haiku-4-5", false) == "haiku"
+    assert golden_map(pairs, "claude-haiku-4-5", true) == "haiku"
+    assert golden_map(pairs, "haiku", false) == "haiku"
+    assert golden_map(pairs, "haiku", true) == "haiku"
+    assert golden_map(pairs, "claude-sonnet-4-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-6", true) == "sonnet"
+    assert golden_map(pairs, "sonnet", false) == "sonnet"
+    assert golden_map(pairs, "sonnet", true) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", true) == "sonnet"
+    assert golden_map(pairs, "unknown-model", false) == "sonnet"
+    assert golden_map(pairs, "unknown-model", true) == "sonnet"
+    assert golden_map(pairs, "", false) == "sonnet"
+    assert golden_map(pairs, "", true) == "sonnet"
+    assert golden_map(pairs, "claude-fable-5", false) == "fable[1m]"
+    assert golden_map(pairs, "claude-fable-5", true) == "fable"
+    assert golden_map(pairs, "fable", false) == "fable[1m]"
+    assert golden_map(pairs, "fable", true) == "fable"
+    assert golden_map(pairs, "claude-mythos-5", false) == "fable[1m]"
+    assert golden_map(pairs, "claude-mythos-5", true) == "fable"
+    assert golden_map(pairs, "mythos", false) == "fable[1m]"
+    assert golden_map(pairs, "mythos", true) == "fable"
+    assert golden_map(pairs, "claude-opus-5-6", false) == "opus[1m]"
+    assert golden_map(pairs, "claude-opus-5-6", true) == "opus"
+    assert golden_map(pairs, "claude-sonnet-5-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-5-6", true) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", false) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", true) == "sonnet"
+    assert golden_map(pairs, "OPUS", false) == "sonnet"
+    assert golden_map(pairs, "OPUS", true) == "sonnet"
+    assert golden_map(pairs, "claude-opus-4.5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4.5", true) == "opus"
+    assert golden_map(pairs, "gpt-4o", false) == "sonnet"
+    assert golden_map(pairs, "gpt-4o", true) == "sonnet"
+}
+
+test "golden: mapModelToClaudeModel under env off0" {
+    let pairs = [("MERIDIAN_1M_CONTEXT_SUPPORT", "0")]
+    assert golden_map(pairs, "claude-opus-4-6", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4-6", true) == "opus"
+    assert golden_map(pairs, "opus", false) == "opus"
+    assert golden_map(pairs, "opus", true) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", true) == "opus"
+    assert golden_map(pairs, "claude-haiku-4-5", false) == "haiku"
+    assert golden_map(pairs, "claude-haiku-4-5", true) == "haiku"
+    assert golden_map(pairs, "haiku", false) == "haiku"
+    assert golden_map(pairs, "haiku", true) == "haiku"
+    assert golden_map(pairs, "claude-sonnet-4-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-6", true) == "sonnet"
+    assert golden_map(pairs, "sonnet", false) == "sonnet"
+    assert golden_map(pairs, "sonnet", true) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", true) == "sonnet"
+    assert golden_map(pairs, "unknown-model", false) == "sonnet"
+    assert golden_map(pairs, "unknown-model", true) == "sonnet"
+    assert golden_map(pairs, "", false) == "sonnet"
+    assert golden_map(pairs, "", true) == "sonnet"
+    assert golden_map(pairs, "claude-fable-5", false) == "fable"
+    assert golden_map(pairs, "claude-fable-5", true) == "fable"
+    assert golden_map(pairs, "fable", false) == "fable"
+    assert golden_map(pairs, "fable", true) == "fable"
+    assert golden_map(pairs, "claude-mythos-5", false) == "fable"
+    assert golden_map(pairs, "claude-mythos-5", true) == "fable"
+    assert golden_map(pairs, "mythos", false) == "fable"
+    assert golden_map(pairs, "mythos", true) == "fable"
+    assert golden_map(pairs, "claude-opus-5-6", false) == "opus"
+    assert golden_map(pairs, "claude-opus-5-6", true) == "opus"
+    assert golden_map(pairs, "claude-sonnet-5-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-5-6", true) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", false) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", true) == "sonnet"
+    assert golden_map(pairs, "OPUS", false) == "sonnet"
+    assert golden_map(pairs, "OPUS", true) == "sonnet"
+    assert golden_map(pairs, "claude-opus-4.5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4.5", true) == "opus"
+    assert golden_map(pairs, "gpt-4o", false) == "sonnet"
+    assert golden_map(pairs, "gpt-4o", true) == "sonnet"
+}
+
+test "golden: mapModelToClaudeModel under env offAlias" {
+    let pairs = [("CLAUDE_PROXY_1M_CONTEXT_SUPPORT", "no")]
+    assert golden_map(pairs, "claude-opus-4-6", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4-6", true) == "opus"
+    assert golden_map(pairs, "opus", false) == "opus"
+    assert golden_map(pairs, "opus", true) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", true) == "opus"
+    assert golden_map(pairs, "claude-haiku-4-5", false) == "haiku"
+    assert golden_map(pairs, "claude-haiku-4-5", true) == "haiku"
+    assert golden_map(pairs, "haiku", false) == "haiku"
+    assert golden_map(pairs, "haiku", true) == "haiku"
+    assert golden_map(pairs, "claude-sonnet-4-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-6", true) == "sonnet"
+    assert golden_map(pairs, "sonnet", false) == "sonnet"
+    assert golden_map(pairs, "sonnet", true) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", true) == "sonnet"
+    assert golden_map(pairs, "unknown-model", false) == "sonnet"
+    assert golden_map(pairs, "unknown-model", true) == "sonnet"
+    assert golden_map(pairs, "", false) == "sonnet"
+    assert golden_map(pairs, "", true) == "sonnet"
+    assert golden_map(pairs, "claude-fable-5", false) == "fable"
+    assert golden_map(pairs, "claude-fable-5", true) == "fable"
+    assert golden_map(pairs, "fable", false) == "fable"
+    assert golden_map(pairs, "fable", true) == "fable"
+    assert golden_map(pairs, "claude-mythos-5", false) == "fable"
+    assert golden_map(pairs, "claude-mythos-5", true) == "fable"
+    assert golden_map(pairs, "mythos", false) == "fable"
+    assert golden_map(pairs, "mythos", true) == "fable"
+    assert golden_map(pairs, "claude-opus-5-6", false) == "opus"
+    assert golden_map(pairs, "claude-opus-5-6", true) == "opus"
+    assert golden_map(pairs, "claude-sonnet-5-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-5-6", true) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", false) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", true) == "sonnet"
+    assert golden_map(pairs, "OPUS", false) == "sonnet"
+    assert golden_map(pairs, "OPUS", true) == "sonnet"
+    assert golden_map(pairs, "claude-opus-4.5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4.5", true) == "opus"
+    assert golden_map(pairs, "gpt-4o", false) == "sonnet"
+    assert golden_map(pairs, "gpt-4o", true) == "sonnet"
+}
+
+test "golden: mapModelToClaudeModel under env sonnet1m" {
+    let pairs = [("MERIDIAN_SONNET_MODEL", "sonnet[1m]")]
+    assert golden_map(pairs, "claude-opus-4-6", false) == "opus[1m]"
+    assert golden_map(pairs, "claude-opus-4-6", true) == "opus"
+    assert golden_map(pairs, "opus", false) == "opus[1m]"
+    assert golden_map(pairs, "opus", true) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", true) == "opus"
+    assert golden_map(pairs, "claude-haiku-4-5", false) == "haiku"
+    assert golden_map(pairs, "claude-haiku-4-5", true) == "haiku"
+    assert golden_map(pairs, "haiku", false) == "haiku"
+    assert golden_map(pairs, "haiku", true) == "haiku"
+    assert golden_map(pairs, "claude-sonnet-4-6", false) == "sonnet[1m]"
+    assert golden_map(pairs, "claude-sonnet-4-6", true) == "sonnet"
+    assert golden_map(pairs, "sonnet", false) == "sonnet[1m]"
+    assert golden_map(pairs, "sonnet", true) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", true) == "sonnet"
+    assert golden_map(pairs, "unknown-model", false) == "sonnet[1m]"
+    assert golden_map(pairs, "unknown-model", true) == "sonnet"
+    assert golden_map(pairs, "", false) == "sonnet[1m]"
+    assert golden_map(pairs, "", true) == "sonnet"
+    assert golden_map(pairs, "claude-fable-5", false) == "fable[1m]"
+    assert golden_map(pairs, "claude-fable-5", true) == "fable"
+    assert golden_map(pairs, "fable", false) == "fable[1m]"
+    assert golden_map(pairs, "fable", true) == "fable"
+    assert golden_map(pairs, "claude-mythos-5", false) == "fable[1m]"
+    assert golden_map(pairs, "claude-mythos-5", true) == "fable"
+    assert golden_map(pairs, "mythos", false) == "fable[1m]"
+    assert golden_map(pairs, "mythos", true) == "fable"
+    assert golden_map(pairs, "claude-opus-5-6", false) == "opus[1m]"
+    assert golden_map(pairs, "claude-opus-5-6", true) == "opus"
+    assert golden_map(pairs, "claude-sonnet-5-6", false) == "sonnet[1m]"
+    assert golden_map(pairs, "claude-sonnet-5-6", true) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", false) == "sonnet[1m]"
+    assert golden_map(pairs, "Claude-Opus-4-6", true) == "sonnet"
+    assert golden_map(pairs, "OPUS", false) == "sonnet[1m]"
+    assert golden_map(pairs, "OPUS", true) == "sonnet"
+    assert golden_map(pairs, "claude-opus-4.5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4.5", true) == "opus"
+    assert golden_map(pairs, "gpt-4o", false) == "sonnet[1m]"
+    assert golden_map(pairs, "gpt-4o", true) == "sonnet"
+}
+
+test "golden: mapModelToClaudeModel under env sonnet1mAlias" {
+    let pairs = [("CLAUDE_PROXY_SONNET_MODEL", "sonnet[1m]")]
+    assert golden_map(pairs, "claude-opus-4-6", false) == "opus[1m]"
+    assert golden_map(pairs, "claude-opus-4-6", true) == "opus"
+    assert golden_map(pairs, "opus", false) == "opus[1m]"
+    assert golden_map(pairs, "opus", true) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", true) == "opus"
+    assert golden_map(pairs, "claude-haiku-4-5", false) == "haiku"
+    assert golden_map(pairs, "claude-haiku-4-5", true) == "haiku"
+    assert golden_map(pairs, "haiku", false) == "haiku"
+    assert golden_map(pairs, "haiku", true) == "haiku"
+    assert golden_map(pairs, "claude-sonnet-4-6", false) == "sonnet[1m]"
+    assert golden_map(pairs, "claude-sonnet-4-6", true) == "sonnet"
+    assert golden_map(pairs, "sonnet", false) == "sonnet[1m]"
+    assert golden_map(pairs, "sonnet", true) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", true) == "sonnet"
+    assert golden_map(pairs, "unknown-model", false) == "sonnet[1m]"
+    assert golden_map(pairs, "unknown-model", true) == "sonnet"
+    assert golden_map(pairs, "", false) == "sonnet[1m]"
+    assert golden_map(pairs, "", true) == "sonnet"
+    assert golden_map(pairs, "claude-fable-5", false) == "fable[1m]"
+    assert golden_map(pairs, "claude-fable-5", true) == "fable"
+    assert golden_map(pairs, "fable", false) == "fable[1m]"
+    assert golden_map(pairs, "fable", true) == "fable"
+    assert golden_map(pairs, "claude-mythos-5", false) == "fable[1m]"
+    assert golden_map(pairs, "claude-mythos-5", true) == "fable"
+    assert golden_map(pairs, "mythos", false) == "fable[1m]"
+    assert golden_map(pairs, "mythos", true) == "fable"
+    assert golden_map(pairs, "claude-opus-5-6", false) == "opus[1m]"
+    assert golden_map(pairs, "claude-opus-5-6", true) == "opus"
+    assert golden_map(pairs, "claude-sonnet-5-6", false) == "sonnet[1m]"
+    assert golden_map(pairs, "claude-sonnet-5-6", true) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", false) == "sonnet[1m]"
+    assert golden_map(pairs, "Claude-Opus-4-6", true) == "sonnet"
+    assert golden_map(pairs, "OPUS", false) == "sonnet[1m]"
+    assert golden_map(pairs, "OPUS", true) == "sonnet"
+    assert golden_map(pairs, "claude-opus-4.5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4.5", true) == "opus"
+    assert golden_map(pairs, "gpt-4o", false) == "sonnet[1m]"
+    assert golden_map(pairs, "gpt-4o", true) == "sonnet"
+}
+
+test "golden: mapModelToClaudeModel under env sonnet1mEmptyShadow" {
+    let pairs = [("MERIDIAN_SONNET_MODEL", ""), ("CLAUDE_PROXY_SONNET_MODEL", "sonnet[1m]")]
+    assert golden_map(pairs, "claude-opus-4-6", false) == "opus[1m]"
+    assert golden_map(pairs, "claude-opus-4-6", true) == "opus"
+    assert golden_map(pairs, "opus", false) == "opus[1m]"
+    assert golden_map(pairs, "opus", true) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", true) == "opus"
+    assert golden_map(pairs, "claude-haiku-4-5", false) == "haiku"
+    assert golden_map(pairs, "claude-haiku-4-5", true) == "haiku"
+    assert golden_map(pairs, "haiku", false) == "haiku"
+    assert golden_map(pairs, "haiku", true) == "haiku"
+    assert golden_map(pairs, "claude-sonnet-4-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-6", true) == "sonnet"
+    assert golden_map(pairs, "sonnet", false) == "sonnet"
+    assert golden_map(pairs, "sonnet", true) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", true) == "sonnet"
+    assert golden_map(pairs, "unknown-model", false) == "sonnet"
+    assert golden_map(pairs, "unknown-model", true) == "sonnet"
+    assert golden_map(pairs, "", false) == "sonnet"
+    assert golden_map(pairs, "", true) == "sonnet"
+    assert golden_map(pairs, "claude-fable-5", false) == "fable[1m]"
+    assert golden_map(pairs, "claude-fable-5", true) == "fable"
+    assert golden_map(pairs, "fable", false) == "fable[1m]"
+    assert golden_map(pairs, "fable", true) == "fable"
+    assert golden_map(pairs, "claude-mythos-5", false) == "fable[1m]"
+    assert golden_map(pairs, "claude-mythos-5", true) == "fable"
+    assert golden_map(pairs, "mythos", false) == "fable[1m]"
+    assert golden_map(pairs, "mythos", true) == "fable"
+    assert golden_map(pairs, "claude-opus-5-6", false) == "opus[1m]"
+    assert golden_map(pairs, "claude-opus-5-6", true) == "opus"
+    assert golden_map(pairs, "claude-sonnet-5-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-5-6", true) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", false) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", true) == "sonnet"
+    assert golden_map(pairs, "OPUS", false) == "sonnet"
+    assert golden_map(pairs, "OPUS", true) == "sonnet"
+    assert golden_map(pairs, "claude-opus-4.5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4.5", true) == "opus"
+    assert golden_map(pairs, "gpt-4o", false) == "sonnet"
+    assert golden_map(pairs, "gpt-4o", true) == "sonnet"
+}
+
+test "golden: mapModelToClaudeModel under env tierOpt" {
+    let pairs = [("MERIDIAN_FABLE_MODEL", "  Fable "), ("MERIDIAN_OPUS_MODEL", "OPUS")]
+    assert golden_map(pairs, "claude-opus-4-6", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4-6", true) == "opus"
+    assert golden_map(pairs, "opus", false) == "opus"
+    assert golden_map(pairs, "opus", true) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", true) == "opus"
+    assert golden_map(pairs, "claude-haiku-4-5", false) == "haiku"
+    assert golden_map(pairs, "claude-haiku-4-5", true) == "haiku"
+    assert golden_map(pairs, "haiku", false) == "haiku"
+    assert golden_map(pairs, "haiku", true) == "haiku"
+    assert golden_map(pairs, "claude-sonnet-4-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-6", true) == "sonnet"
+    assert golden_map(pairs, "sonnet", false) == "sonnet"
+    assert golden_map(pairs, "sonnet", true) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", true) == "sonnet"
+    assert golden_map(pairs, "unknown-model", false) == "sonnet"
+    assert golden_map(pairs, "unknown-model", true) == "sonnet"
+    assert golden_map(pairs, "", false) == "sonnet"
+    assert golden_map(pairs, "", true) == "sonnet"
+    assert golden_map(pairs, "claude-fable-5", false) == "fable"
+    assert golden_map(pairs, "claude-fable-5", true) == "fable"
+    assert golden_map(pairs, "fable", false) == "fable"
+    assert golden_map(pairs, "fable", true) == "fable"
+    assert golden_map(pairs, "claude-mythos-5", false) == "fable"
+    assert golden_map(pairs, "claude-mythos-5", true) == "fable"
+    assert golden_map(pairs, "mythos", false) == "fable"
+    assert golden_map(pairs, "mythos", true) == "fable"
+    assert golden_map(pairs, "claude-opus-5-6", false) == "opus"
+    assert golden_map(pairs, "claude-opus-5-6", true) == "opus"
+    assert golden_map(pairs, "claude-sonnet-5-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-5-6", true) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", false) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", true) == "sonnet"
+    assert golden_map(pairs, "OPUS", false) == "sonnet"
+    assert golden_map(pairs, "OPUS", true) == "sonnet"
+    assert golden_map(pairs, "claude-opus-4.5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4.5", true) == "opus"
+    assert golden_map(pairs, "gpt-4o", false) == "sonnet"
+    assert golden_map(pairs, "gpt-4o", true) == "sonnet"
+}
+
+test "golden: mapModelToClaudeModel under env tierNoop" {
+    let pairs = [("MERIDIAN_FABLE_MODEL", " fable[1m] "), ("MERIDIAN_OPUS_MODEL", "opus[1m]")]
+    assert golden_map(pairs, "claude-opus-4-6", false) == "opus[1m]"
+    assert golden_map(pairs, "claude-opus-4-6", true) == "opus"
+    assert golden_map(pairs, "opus", false) == "opus[1m]"
+    assert golden_map(pairs, "opus", true) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", true) == "opus"
+    assert golden_map(pairs, "claude-haiku-4-5", false) == "haiku"
+    assert golden_map(pairs, "claude-haiku-4-5", true) == "haiku"
+    assert golden_map(pairs, "haiku", false) == "haiku"
+    assert golden_map(pairs, "haiku", true) == "haiku"
+    assert golden_map(pairs, "claude-sonnet-4-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-6", true) == "sonnet"
+    assert golden_map(pairs, "sonnet", false) == "sonnet"
+    assert golden_map(pairs, "sonnet", true) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", true) == "sonnet"
+    assert golden_map(pairs, "unknown-model", false) == "sonnet"
+    assert golden_map(pairs, "unknown-model", true) == "sonnet"
+    assert golden_map(pairs, "", false) == "sonnet"
+    assert golden_map(pairs, "", true) == "sonnet"
+    assert golden_map(pairs, "claude-fable-5", false) == "fable[1m]"
+    assert golden_map(pairs, "claude-fable-5", true) == "fable"
+    assert golden_map(pairs, "fable", false) == "fable[1m]"
+    assert golden_map(pairs, "fable", true) == "fable"
+    assert golden_map(pairs, "claude-mythos-5", false) == "fable[1m]"
+    assert golden_map(pairs, "claude-mythos-5", true) == "fable"
+    assert golden_map(pairs, "mythos", false) == "fable[1m]"
+    assert golden_map(pairs, "mythos", true) == "fable"
+    assert golden_map(pairs, "claude-opus-5-6", false) == "opus[1m]"
+    assert golden_map(pairs, "claude-opus-5-6", true) == "opus"
+    assert golden_map(pairs, "claude-sonnet-5-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-5-6", true) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", false) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", true) == "sonnet"
+    assert golden_map(pairs, "OPUS", false) == "sonnet"
+    assert golden_map(pairs, "OPUS", true) == "sonnet"
+    assert golden_map(pairs, "claude-opus-4.5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4.5", true) == "opus"
+    assert golden_map(pairs, "gpt-4o", false) == "sonnet"
+    assert golden_map(pairs, "gpt-4o", true) == "sonnet"
+}
+
+test "golden: mapModelToClaudeModel under env tierTypo" {
+    let pairs = [("MERIDIAN_FABLE_MODEL", "typo"), ("MERIDIAN_OPUS_MODEL", "")]
+    assert golden_map(pairs, "claude-opus-4-6", false) == "opus[1m]"
+    assert golden_map(pairs, "claude-opus-4-6", true) == "opus"
+    assert golden_map(pairs, "opus", false) == "opus[1m]"
+    assert golden_map(pairs, "opus", true) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4-5", true) == "opus"
+    assert golden_map(pairs, "claude-haiku-4-5", false) == "haiku"
+    assert golden_map(pairs, "claude-haiku-4-5", true) == "haiku"
+    assert golden_map(pairs, "haiku", false) == "haiku"
+    assert golden_map(pairs, "haiku", true) == "haiku"
+    assert golden_map(pairs, "claude-sonnet-4-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-6", true) == "sonnet"
+    assert golden_map(pairs, "sonnet", false) == "sonnet"
+    assert golden_map(pairs, "sonnet", true) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-4-5", true) == "sonnet"
+    assert golden_map(pairs, "unknown-model", false) == "sonnet"
+    assert golden_map(pairs, "unknown-model", true) == "sonnet"
+    assert golden_map(pairs, "", false) == "sonnet"
+    assert golden_map(pairs, "", true) == "sonnet"
+    assert golden_map(pairs, "claude-fable-5", false) == "fable[1m]"
+    assert golden_map(pairs, "claude-fable-5", true) == "fable"
+    assert golden_map(pairs, "fable", false) == "fable[1m]"
+    assert golden_map(pairs, "fable", true) == "fable"
+    assert golden_map(pairs, "claude-mythos-5", false) == "fable[1m]"
+    assert golden_map(pairs, "claude-mythos-5", true) == "fable"
+    assert golden_map(pairs, "mythos", false) == "fable[1m]"
+    assert golden_map(pairs, "mythos", true) == "fable"
+    assert golden_map(pairs, "claude-opus-5-6", false) == "opus[1m]"
+    assert golden_map(pairs, "claude-opus-5-6", true) == "opus"
+    assert golden_map(pairs, "claude-sonnet-5-6", false) == "sonnet"
+    assert golden_map(pairs, "claude-sonnet-5-6", true) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", false) == "sonnet"
+    assert golden_map(pairs, "Claude-Opus-4-6", true) == "sonnet"
+    assert golden_map(pairs, "OPUS", false) == "sonnet"
+    assert golden_map(pairs, "OPUS", true) == "sonnet"
+    assert golden_map(pairs, "claude-opus-4.5", false) == "opus"
+    assert golden_map(pairs, "claude-opus-4.5", true) == "opus"
+    assert golden_map(pairs, "gpt-4o", false) == "sonnet"
+    assert golden_map(pairs, "gpt-4o", true) == "sonnet"
+}
+
+test "golden: tier warning text (models.ts:222)" {
+    let env = ModelEnv { fable_model: .Some("typo") }
+    let bench = ExtendedContextBench.new()
+    let warnings = TierWarnings.new()
+    let first = map_model_to_claude_model("claude-fable-5", .None, BenchScope {}, env, mut bench, mut warnings, 0)
+    let second = map_model_to_claude_model("claude-fable-5", .None, BenchScope {}, env, mut bench, mut warnings, 0)
+    assert first.warning == .Some("[PROXY] Unrecognized MERIDIAN_FABLE_MODEL value \"typo\"; expected \"fable\" or \"fable[1m]\" \u{2014} ignoring, fable[1m] remains the default")
+    assert second.warning == .None
+}
+
+test "golden: explicitModelPin" {
+    assert golden_pin("claude-sonnet-5-5") == "ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-5;CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1"
+    assert golden_pin("  Claude-Opus-5-6[1m] ") == "ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-6;CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1"
+    assert golden_pin("claude-mythos-5-2") == "ANTHROPIC_DEFAULT_FABLE_MODEL=claude-mythos-5-2;CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1"
+    assert golden_pin("claude-haiku-4-5-20251001") == "ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-4-5-20251001;CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1"
+    assert golden_pin("claude-fable-5-2[1m]") == "ANTHROPIC_DEFAULT_FABLE_MODEL=claude-fable-5-2;CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1"
+    assert golden_pin("sonnet") == "null"
+    assert golden_pin("claude-opus") == "null"
+    assert golden_pin("claude-opus-5_x.y-z") == "ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5_x.y-z;CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1"
+    assert golden_pin("claude-opus-5!") == "null"
+    assert golden_pin("claude-sonnet-5[1m][1m]") == "null"
+    assert golden_pin("claude-opus-\u{212a}") == "null"
+    assert golden_pin("claude-opus-5-\u{212a}elvin") == "ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-kelvin;CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1"
+    assert golden_pin("gpt-4o") == "null"
+    assert golden_pin("") == "null"
+}
+
+test "golden: sonnetHasNative1mContext" {
+    assert sonnet_has_native_1m_context(.Some("claude-sonnet-5-5")) == true
+    assert sonnet_has_native_1m_context(.Some("claude-sonnet-5")) == true
+    assert sonnet_has_native_1m_context(.Some("claude-sonnet-5[1m]")) == true
+    assert sonnet_has_native_1m_context(.Some(" Claude-Sonnet-6-0 ")) == true
+    assert sonnet_has_native_1m_context(.Some("claude-sonnet-4-6")) == false
+    assert sonnet_has_native_1m_context(.Some("claude-sonnet-10")) == true
+    assert sonnet_has_native_1m_context(.Some("claude-sonnet-05")) == true
+    assert sonnet_has_native_1m_context(.Some("claude-sonnet-004")) == false
+    assert sonnet_has_native_1m_context(.Some("claude-sonnet-5x")) == false
+    assert sonnet_has_native_1m_context(.Some("claude-sonnet-")) == false
+    assert sonnet_has_native_1m_context(.Some("sonnet")) == false
+    assert sonnet_has_native_1m_context(.Some("")) == false
+    assert sonnet_has_native_1m_context(.Some("\u{a0}claude-sonnet-5\u{3000}")) == true
+}
+
+test "golden: opusHasNative1mContext" {
+    assert opus_has_native_1m_context(.Some("claude-opus-5-6")) == true
+    assert opus_has_native_1m_context(.Some("claude-opus-5-6[1m]")) == true
+    assert opus_has_native_1m_context(.Some(" CLAUDE-OPUS-5-6-20270101 ")) == true
+    assert opus_has_native_1m_context(.Some("claude-opus-5-60")) == false
+    assert opus_has_native_1m_context(.Some("claude-opus-5-5")) == false
+    assert opus_has_native_1m_context(.Some("claude-opus-5-6[1m][1m]")) == false
+    assert opus_has_native_1m_context(.Some("")) == false
+}
+
+test "golden: subscriptionIncludesExtendedContext" {
+    assert subscription_includes_extended_context(.Some("max")) == true
+    assert subscription_includes_extended_context(.Some("max_5x")) == true
+    assert subscription_includes_extended_context(.Some("MAX_20X")) == true
+    assert subscription_includes_extended_context(.Some("  Team ")) == true
+    assert subscription_includes_extended_context(.Some("enterprise")) == true
+    assert subscription_includes_extended_context(.Some("pro")) == false
+    assert subscription_includes_extended_context(.Some("free")) == false
+    assert subscription_includes_extended_context(.Some("")) == false
+    assert subscription_includes_extended_context(.Some("   ")) == false
+    assert subscription_includes_extended_context(.Some("maximal")) == true
+    assert subscription_includes_extended_context(.Some("\u{2003}max")) == true
+}
+
+test "golden: authStatusFailureTtlMs" {
+    assert auth_status_failure_ttl_ms(0) == 5000
+    assert auth_status_failure_ttl_ms(1) == 5000
+    assert auth_status_failure_ttl_ms(2) == 10000
+    assert auth_status_failure_ttl_ms(3) == 20000
+    assert auth_status_failure_ttl_ms(6) == 160000
+    assert auth_status_failure_ttl_ms(7) == 300000
+    assert auth_status_failure_ttl_ms(1000) == 300000
+}
+
+test "golden: resolveSdkModelDefaults" {
+    let a = resolve_sdk_model_defaults(ModelEnv {})
+    let b = resolve_sdk_model_defaults(ModelEnv { default_opus_model: .Some(""), default_haiku_model: .Some("claude-haiku-5-0") })
+    assert a[0].0 == "ANTHROPIC_DEFAULT_FABLE_MODEL"
+    assert a[0].1 == "claude-fable-5-1"
+    assert a[1].0 == "ANTHROPIC_DEFAULT_OPUS_MODEL"
+    assert a[1].1 == "claude-opus-5-5"
+    assert a[2].0 == "ANTHROPIC_DEFAULT_SONNET_MODEL"
+    assert a[2].1 == "claude-sonnet-5-5"
+    assert a[3].0 == "ANTHROPIC_DEFAULT_HAIKU_MODEL"
+    assert a[3].1 == "claude-haiku-5-5"
+    assert b[0].0 == "ANTHROPIC_DEFAULT_FABLE_MODEL"
+    assert b[0].1 == "claude-fable-5-1"
+    assert b[1].0 == "ANTHROPIC_DEFAULT_OPUS_MODEL"
+    assert b[1].1 == ""
+    assert b[2].0 == "ANTHROPIC_DEFAULT_SONNET_MODEL"
+    assert b[2].1 == "claude-sonnet-5-5"
+    assert b[3].0 == "ANTHROPIC_DEFAULT_HAIKU_MODEL"
+    assert b[3].1 == "claude-haiku-5-0"
+}
+
+priv fn golden_chat() -> Vec<ChatGptCatalogModel> {
+    [
+        ChatGptCatalogModel { slug: "gpt-5.5", display_name: "GPT-5.5", context_window: .Some(400000) },
+        ChatGptCatalogModel { slug: "gpt-\"q\"\n", display_name: "Tab\there \u{e9}" },
+    ]
+}
+
+test "golden: GET /v1/models body, extended=false, disable1m=false" {
+    let want = "{\"object\":\"list\",\"data\":[{\"id\":\"claude-sonnet-5-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5.6\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-opus-5-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5.6\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-sonnet-5-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5.5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-sonnet-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-sonnet-4-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 4.6\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-5-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5.5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-opus-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.6\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-7\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.7\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-8\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.8\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-fable-5-2\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5.2\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-fable-5-1\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5.1\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-fable-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-haiku-5-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Haiku 5.5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-haiku-4-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Haiku 4.5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"gpt-5.5\",\"object\":\"model\",\"created\":1767225601,\"owned_by\":\"openai\",\"display_name\":\"GPT-5.5\",\"context_window\":400000},{\"id\":\"gpt-\\\"q\\\"\\n\",\"object\":\"model\",\"created\":1767225601,\"owned_by\":\"openai\",\"display_name\":\"Tab\\there \u{e9}\",\"context_window\":272000}]}"
+    assert models_response_json(ContextWindows { extended_context_included: false, disable_1m_context: false }, 1767225600, golden_chat(), 1767225601) == want
+}
+
+test "golden: GET /v1/models body, extended=false, disable1m=true" {
+    let want = "{\"object\":\"list\",\"data\":[{\"id\":\"claude-sonnet-5-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5.6\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-opus-5-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5.6\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-sonnet-5-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5.5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-sonnet-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-sonnet-4-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 4.6\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-5-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5.5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-opus-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.6\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-7\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.7\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-8\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.8\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-fable-5-2\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5.2\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-fable-5-1\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5.1\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-fable-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-haiku-5-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Haiku 5.5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-haiku-4-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Haiku 4.5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"gpt-5.5\",\"object\":\"model\",\"created\":1767225601,\"owned_by\":\"openai\",\"display_name\":\"GPT-5.5\",\"context_window\":400000},{\"id\":\"gpt-\\\"q\\\"\\n\",\"object\":\"model\",\"created\":1767225601,\"owned_by\":\"openai\",\"display_name\":\"Tab\\there \u{e9}\",\"context_window\":272000}]}"
+    assert models_response_json(ContextWindows { extended_context_included: false, disable_1m_context: true }, 1767225600, golden_chat(), 1767225601) == want
+}
+
+test "golden: GET /v1/models body, extended=true, disable1m=false" {
+    let want = "{\"object\":\"list\",\"data\":[{\"id\":\"claude-sonnet-5-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5.6\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-opus-5-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5.6\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-sonnet-5-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5.5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-sonnet-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-sonnet-4-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 4.6\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-5-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5.5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-opus-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.6\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-7\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.7\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-8\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.8\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-fable-5-2\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5.2\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-fable-5-1\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5.1\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-fable-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-haiku-5-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Haiku 5.5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-haiku-4-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Haiku 4.5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"gpt-5.5\",\"object\":\"model\",\"created\":1767225601,\"owned_by\":\"openai\",\"display_name\":\"GPT-5.5\",\"context_window\":400000},{\"id\":\"gpt-\\\"q\\\"\\n\",\"object\":\"model\",\"created\":1767225601,\"owned_by\":\"openai\",\"display_name\":\"Tab\\there \u{e9}\",\"context_window\":272000}]}"
+    assert models_response_json(ContextWindows { extended_context_included: true, disable_1m_context: false }, 1767225600, golden_chat(), 1767225601) == want
+}
+
+test "golden: GET /v1/models body, extended=true, disable1m=true" {
+    let want = "{\"object\":\"list\",\"data\":[{\"id\":\"claude-sonnet-5-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5.6\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-opus-5-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5.6\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-sonnet-5-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5.5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-sonnet-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-sonnet-4-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 4.6\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-5-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5.5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-opus-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-6\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.6\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-7\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.7\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-8\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.8\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-fable-5-2\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5.2\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-fable-5-1\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5.1\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-fable-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-haiku-5-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Haiku 5.5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-haiku-4-5\",\"object\":\"model\",\"created\":1767225600,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Haiku 4.5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"gpt-5.5\",\"object\":\"model\",\"created\":1767225601,\"owned_by\":\"openai\",\"display_name\":\"GPT-5.5\",\"context_window\":400000},{\"id\":\"gpt-\\\"q\\\"\\n\",\"object\":\"model\",\"created\":1767225601,\"owned_by\":\"openai\",\"display_name\":\"Tab\\there \u{e9}\",\"context_window\":272000}]}"
+    assert models_response_json(ContextWindows { extended_context_included: true, disable_1m_context: true }, 1767225600, golden_chat(), 1767225601) == want
+}
+
+test "golden: GET /v1/models body with no ChatGPT models" {
+    let none: Vec<ChatGptCatalogModel> = []
+    let want = "{\"object\":\"list\",\"data\":[{\"id\":\"claude-sonnet-5-6\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5.6\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-opus-5-6\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5.6\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-sonnet-5-5\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5.5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-sonnet-5\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-sonnet-4-6\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Sonnet 4.6\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-5-5\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5.5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-opus-5\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-6\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.6\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-7\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.7\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-opus-4-8\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Opus 4.8\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-fable-5-2\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5.2\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-fable-5-1\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5.1\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-fable-5\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Fable 5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}},{\"id\":\"claude-haiku-5-5\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Haiku 5.5\",\"context_window\":1000000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":false}}}}},{\"id\":\"claude-haiku-4-5\",\"object\":\"model\",\"created\":42,\"owned_by\":\"anthropic\",\"display_name\":\"Claude Haiku 4.5\",\"context_window\":200000,\"capabilities\":{\"batch\":{\"supported\":true},\"citations\":{\"supported\":true},\"code_execution\":{\"supported\":true},\"context_management\":{\"clear_thinking_20251015\":{\"supported\":true},\"clear_tool_uses_20250919\":{\"supported\":true},\"compact_20260112\":{\"supported\":true},\"supported\":true},\"effort\":{\"high\":{\"supported\":true},\"low\":{\"supported\":true},\"max\":{\"supported\":true},\"medium\":{\"supported\":true},\"xhigh\":{\"supported\":true},\"supported\":true},\"image_input\":{\"supported\":true},\"pdf_input\":{\"supported\":true},\"structured_outputs\":{\"supported\":true},\"thinking\":{\"supported\":true,\"types\":{\"adaptive\":{\"supported\":true},\"enabled\":{\"supported\":true}}}}}]}"
+    assert models_response_json(ContextWindows { extended_context_included: true }, 42, none, 42) == want
+}

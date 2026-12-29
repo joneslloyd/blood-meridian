@@ -1,0 +1,167 @@
+namespace blood_meridian.config
+
+priv fn models_of(pairs: [(str, str)]) -> ModelConfig {
+    resolve_models(Env.from_pairs(pairs), Settings.empty()).0
+}
+
+test "model defaults (src/proxy/models.ts:70-93, 240, 310-353)" {
+    let m = models_of([])
+    assert !m.one_m_context_disabled
+    assert m.fable_tier == .Default
+    assert m.opus_tier == .Default
+    assert !m.sonnet_1m
+    assert m.pins == ModelPins { fable: "claude-fable-5-1", opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5", haiku: "claude-haiku-5-5" }
+    assert m.claude_path == .None
+    assert m.defer_tool_threshold == 15
+    assert !m.tool_result_note && !m.compaction_note
+    assert m.beta_policy == .AllowSafe
+    assert m.default_agent == ""
+    assert m.follow_active == .Off
+    assert m.transcript_retention == TranscriptRetention { days: 0, source: .Default }
+    assert m.usage_cache_ttl_ms == 30_000
+}
+
+test "1M support turns off only for exact 0, false or no (src/proxy/models.ts:240)" {
+    for v in ["0", "false", "no"] {
+        assert models_of([("MERIDIAN_1M_CONTEXT_SUPPORT", v.clone())]).one_m_context_disabled
+    }
+    for v in ["", "FALSE", " 0", "off"] {
+        assert !models_of([("MERIDIAN_1M_CONTEXT_SUPPORT", v.clone())]).one_m_context_disabled
+    }
+    assert models_of([("CLAUDE_PROXY_1M_CONTEXT_SUPPORT", "no")]).one_m_context_disabled
+}
+
+test "tier overrides are trimmed and lowercased; [1m] is a no-op; others warn (src/proxy/models.ts:310-339)" {
+    assert models_of([("MERIDIAN_FABLE_MODEL", " Fable ")]).fable_tier == .OptOut
+    assert models_of([("MERIDIAN_OPUS_MODEL", "opus")]).opus_tier == .OptOut
+    assert models_of([("MERIDIAN_OPUS_MODEL", "OPUS[1M]")]).opus_tier == .Default
+    assert models_of([("MERIDIAN_FABLE_MODEL", "")]).fable_tier == .Default
+    assert models_of([("MERIDIAN_FABLE_MODEL", "  ")]).fable_tier == .Unrecognized { raw: "  " }
+    let r = resolve_models(Env.from_pairs([("CLAUDE_PROXY_OPUS_MODEL", "opus-200k")]), Settings.empty())
+    assert r.0.opus_tier == .Unrecognized { raw: "opus-200k" }
+    assert r.1 == ["[PROXY] Unrecognized MERIDIAN_OPUS_MODEL value \"opus-200k\"; expected \"opus\" or \"opus[1m]\" \u{2014} ignoring, opus[1m] remains the default"]
+}
+
+test "sonnet[1m] is exact, untrimmed and case-sensitive (src/proxy/models.ts:349)" {
+    assert models_of([("MERIDIAN_SONNET_MODEL", "sonnet[1m]")]).sonnet_1m
+    assert models_of([("CLAUDE_PROXY_SONNET_MODEL", "sonnet[1m]")]).sonnet_1m
+    assert !models_of([("MERIDIAN_SONNET_MODEL", "Sonnet[1m]")]).sonnet_1m
+    assert !models_of([("MERIDIAN_SONNET_MODEL", " sonnet[1m]")]).sonnet_1m
+}
+
+test "model pins use ?? so an empty value pins the empty string (src/proxy/models.ts:84)" {
+    let m = models_of([("MERIDIAN_DEFAULT_OPUS_MODEL", ""), ("MERIDIAN_DEFAULT_HAIKU_MODEL", "claude-haiku-4-5")])
+    assert m.pins.opus == ""
+    assert m.pins.haiku == "claude-haiku-4-5"
+    assert models_of([("CLAUDE_PROXY_DEFAULT_OPUS_MODEL", "x")]).pins.opus == "claude-opus-5-5"
+}
+
+test "MERIDIAN_CLAUDE_PATH treats empty as unset (src/proxy/models.ts:1074)" {
+    assert models_of([("MERIDIAN_CLAUDE_PATH", "")]).claude_path == .None
+    assert models_of([("MERIDIAN_CLAUDE_PATH", "/opt/claude")]).claude_path == .Some("/opt/claude")
+}
+
+test "defer threshold uses parseInt and rejects negatives (src/proxy/passthroughTools.ts:238)" {
+    assert models_of([("MERIDIAN_DEFER_TOOL_THRESHOLD", "0")]).defer_tool_threshold == 0
+    assert models_of([("MERIDIAN_DEFER_TOOL_THRESHOLD", "7.9")]).defer_tool_threshold == 7
+    assert models_of([("MERIDIAN_DEFER_TOOL_THRESHOLD", "")]).defer_tool_threshold == 15
+    assert models_of([("MERIDIAN_DEFER_TOOL_THRESHOLD", "-1")]).defer_tool_threshold == 15
+}
+
+test "tool result limits (tool-result-limits.test.ts, src/proxy/toolResultLimits.ts:79)" {
+    let off = resolve_tool_result_limits(1_000_000.0, Env.empty())
+    assert off == ToolResultLimits { window_tokens: 1_000_000, per_result_bytes: .None, per_turn_bytes: .None }
+    let pct = resolve_tool_result_limits(1_000_000.0, Env.from_pairs([("MERIDIAN_MAX_TOOL_RESULT_PCT", "5")]))
+    assert pct.per_result_bytes == .Some(100_000)
+    assert resolve_tool_result_limits(200_000.0, Env.from_pairs([("MERIDIAN_MAX_TOOL_RESULT_PCT", "5")])).per_result_bytes == .Some(20_000)
+    let both = Env.from_pairs([("MERIDIAN_MAX_TOOL_RESULT_PCT", "5"), ("MERIDIAN_MAX_TOOL_RESULT_BYTES", "0")])
+    assert resolve_tool_result_limits(1_000_000.0, both).per_result_bytes == .None
+    let bytes = Env.from_pairs([("MERIDIAN_MAX_TOOL_RESULT_BYTES", " 1e3 ")])
+    assert resolve_tool_result_limits(1_000_000.0, bytes).per_result_bytes == .Some(1000)
+    assert resolve_tool_result_limits(0.0, Env.from_pairs([("MERIDIAN_MAX_TURN_RESULTS_PCT", "20")])) == ToolResultLimits { window_tokens: 200_000, per_result_bytes: .None, per_turn_bytes: .Some(80_000) }
+    assert resolve_tool_result_limits(1_000.0, Env.from_pairs([("MERIDIAN_MAX_TOOL_RESULT_PCT", "-1")])).per_result_bytes == .None
+    assert resolve_tool_result_limits(10.0, Env.from_pairs([("MERIDIAN_MAX_TOOL_RESULT_PCT", "0.001")])).per_result_bytes == .Some(1)
+}
+
+test "tool result note: 1 or true, trimmed; the kill switch wins (src/proxy/toolResultLimits.ts:98)" {
+    assert models_of([("MERIDIAN_TOOL_RESULT_NOTE", " TRUE ")]).tool_result_note
+    assert !models_of([("MERIDIAN_TOOL_RESULT_NOTE", "yes")]).tool_result_note
+    assert !models_of([("MERIDIAN_TOOL_RESULT_NOTE", "1"), ("MERIDIAN_NO_TOOL_RESULT_NOTE", "true")]).tool_result_note
+    assert !models_of([("CLAUDE_PROXY_TOOL_RESULT_NOTE", "1")]).tool_result_note
+}
+
+test "compaction note accepts yes and on; the kill switch wins (compaction-note.test.ts, src/proxy/compactionNote.ts:38)" {
+    assert models_of([("MERIDIAN_COMPACTION_NOTE", "On")]).compaction_note
+    assert models_of([("MERIDIAN_COMPACTION_NOTE", "yes")]).compaction_note
+    assert !models_of([("MERIDIAN_COMPACTION_NOTE", "1"), ("MERIDIAN_NO_COMPACTION_NOTE", " yes")]).compaction_note
+}
+
+test "replay budget override is positive parseInt or nothing (replay-budget.test.ts, src/proxy/replayBudget.ts:73)" {
+    assert models_of([("MERIDIAN_REPLAY_BUDGET_TOKENS", "5000tokens")]).replay_budget_tokens == .Some(5000)
+    assert models_of([("MERIDIAN_REPLAY_BUDGET_TOKENS", "0")]).replay_budget_tokens == .None
+    assert models_of([("MERIDIAN_REPLAY_BUDGET_TOKENS", "")]).replay_budget_tokens == .None
+}
+
+test "beta policy is exact (betas-unit.test.ts, src/proxy/betas.ts:63)" {
+    assert models_of([("MERIDIAN_BETA_POLICY", "strip-all")]).beta_policy == .StripAll
+    assert models_of([("MERIDIAN_BETA_POLICY", "allow-all")]).beta_policy == .AllowAll
+    assert models_of([("MERIDIAN_BETA_POLICY", "Strip-All")]).beta_policy == .AllowSafe
+    assert models_of([("MERIDIAN_BETA_POLICY", " allow-all")]).beta_policy == .AllowSafe
+}
+
+test "default agent is lowercased at runtime but warned about raw (src/proxy/adapters/detect.ts:90-103)" {
+    let e = Env.from_pairs([("MERIDIAN_DEFAULT_AGENT", "Pi")])
+    assert resolve_models(e, Settings.empty()).0.default_agent == "pi"
+    assert default_agent_warning(e) == .Some("[meridian] Unknown MERIDIAN_DEFAULT_AGENT=\"Pi\". Valid values: opencode, droid, crush, passthrough, pi, prime, prime-agent, forgecode, claude-code, claudecode, cherry, cherrystudio, polytoken, openai, jcode, letta, codex, zed. Falling back to opencode.")
+    assert default_agent_warning(Env.from_pairs([("MERIDIAN_DEFAULT_AGENT", "pi")])) == .None
+    assert default_agent_warning(Env.empty()) == .None
+}
+
+test "adapter instances from the environment replace the file when truthy (src/proxy/adapterInstances.ts:107)" {
+    assert models_of([("MERIDIAN_ADAPTER_INSTANCES", "")]).adapter_instances_json == .None
+    assert models_of([("MERIDIAN_ADAPTER_INSTANCES", "not json")]).adapter_instances_json == .Some("not json")
+}
+
+test "follow target matches Node's URL handling (follow-active.test.ts, src/proxy/followActive.ts:79)" {
+    assert parse_follow_target(.Some("127.0.0.1:3456")) == .On { url: "http://127.0.0.1:3456" }
+    assert parse_follow_target(.Some(" http://LocalHost:3456/x?y ")) == .On { url: "http://localhost:3456" }
+    assert parse_follow_target(.Some(" HTTPS://example.com:443/")) == .On { url: "https://example.com" }
+    assert parse_follow_target(.Some("http://u:p@h:80")) == .On { url: "http://h" }
+    assert parse_follow_target(.Some("ftp://h")) == .Invalid { raw: "ftp://h", message: "unsupported scheme \"ftp:\"" }
+    assert parse_follow_target(.Some("http://[::1]:3456")) == .On { url: "http://[::1]:3456" }
+    assert parse_follow_target(.Some("https://h:8443")) == .On { url: "https://h:8443" }
+    assert parse_follow_target(.Some("http://h:99999")) == .Invalid { raw: "http://h:99999", message: "not a URL" }
+    assert parse_follow_target(.Some("")) == .Off
+    assert parse_follow_target(.Some("  ")) == .Off
+    assert parse_follow_target(.Some("host")) == .On { url: "http://host" }
+    assert parse_follow_target(.Some("http://")) == .Invalid { raw: "http://", message: "not a URL" }
+    assert parse_follow_target(.Some("http:///h")) == .On { url: "http://h" }
+}
+
+test "transcript retention: env digits 0 or 1-3650, then settings, else off (transcript-retention.test.ts)" {
+    let saved = Settings.parse(.Some("{\"transcriptRetentionDays\":30}"))
+    assert resolve_transcript_retention(Env.empty(), saved) == TranscriptRetention { days: 30, source: .Settings }
+    assert resolve_transcript_retention(Env.from_pairs([("MERIDIAN_TRANSCRIPT_RETENTION_DAYS", " 14 ")]), saved) == TranscriptRetention { days: 14, source: .Env }
+    assert resolve_transcript_retention(Env.from_pairs([("MERIDIAN_TRANSCRIPT_RETENTION_DAYS", "0")]), saved) == TranscriptRetention { days: 0, source: .Env }
+    for bad in ["+5", "5.0", "-1", "3651", "", "x"] {
+        assert resolve_transcript_retention(Env.from_pairs([("MERIDIAN_TRANSCRIPT_RETENTION_DAYS", bad.clone())]), saved).source == .Settings
+    }
+    assert resolve_transcript_retention(Env.empty(), Settings.parse(.Some("{\"transcriptRetentionDays\":3651}"))).source == .Default
+    assert resolve_transcript_retention(Env.empty(), Settings.parse(.Some("{\"transcriptRetentionDays\":\"30\"}"))).source == .Default
+    assert resolve_transcript_retention(Env.from_pairs([("CLAUDE_PROXY_TRANSCRIPT_RETENTION_DAYS", "7")]), saved).days == 7
+}
+
+test "usage cache TTL can only be raised, up to five minutes (src/proxy/oauthUsage.ts:867)" {
+    assert models_of([("MERIDIAN_USAGE_CACHE_TTL_MS", "1000")]).usage_cache_ttl_ms == 30_000
+    assert models_of([("MERIDIAN_USAGE_CACHE_TTL_MS", "150000")]).usage_cache_ttl_ms == 150_000
+    assert models_of([("CLAUDE_PROXY_USAGE_CACHE_TTL_MS", "9999999")]).usage_cache_ttl_ms == 300_000
+}
+
+test "passthrough max turns: unparseable still pins (src/proxy/query.ts:346)" {
+    assert passthrough_max_turns(Env.empty(), TurnBudgetInputs { default_base: 3, single_turn_handoff: true, lift_single_turn_cap: false, advisor: false }) == 1
+    assert passthrough_max_turns(Env.empty(), TurnBudgetInputs { default_base: 3, single_turn_handoff: false, lift_single_turn_cap: false, advisor: true }) == 6
+    assert passthrough_max_turns(Env.from_pairs([("MERIDIAN_PASSTHROUGH_MAX_TURNS", "abc")]), TurnBudgetInputs { default_base: 3, single_turn_handoff: true, lift_single_turn_cap: false, advisor: false }) == 3
+    assert passthrough_max_turns(Env.from_pairs([("MERIDIAN_PASSTHROUGH_MAX_TURNS", "8")]), TurnBudgetInputs { default_base: 3, single_turn_handoff: true, lift_single_turn_cap: false, advisor: false }) == 8
+    assert passthrough_max_turns(Env.from_pairs([("MERIDIAN_PASSTHROUGH_MAX_TURNS", "0")]), TurnBudgetInputs { default_base: 3, single_turn_handoff: true, lift_single_turn_cap: false, advisor: false }) == 1
+    assert passthrough_max_turns(Env.from_pairs([("MERIDIAN_PASSTHROUGH_MAX_TURNS", "-2")]), TurnBudgetInputs { default_base: 4, single_turn_handoff: false, lift_single_turn_cap: false, advisor: false }) == 4
+}

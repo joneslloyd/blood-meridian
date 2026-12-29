@@ -1,0 +1,113 @@
+namespace blood_meridian.config
+
+priv fn json_settings(text: str) -> Settings {
+    Settings.parse(.Some(text.clone()))
+}
+
+test "cache keepalive: the variable wins when recognised (cache-keepalive-unit.test.ts:50-53)" {
+    let client = json_settings("{\"cacheKeepalive\":\"client\"}")
+    assert resolve_cache_keepalive(Env.from_pairs([("MERIDIAN_CACHE_KEEPALIVE", "client")]), json_settings("{\"cacheKeepalive\":false}")) == .Client
+    assert resolve_cache_keepalive(Env.empty(), client) == .Client
+    assert resolve_cache_keepalive(Env.from_pairs([("MERIDIAN_CACHE_KEEPALIVE", "1")]), client) == .Auto
+    assert resolve_cache_keepalive(Env.from_pairs([("MERIDIAN_CACHE_KEEPALIVE", "0")]), client) == .Off
+}
+
+test "cache keepalive is trimmed and case-insensitive; unknown defers to the setting (src/proxy/cacheKeepalive.ts:74)" {
+    let on = json_settings("{\"cacheKeepalive\":true}")
+    assert resolve_cache_keepalive(Env.from_pairs([("MERIDIAN_CACHE_KEEPALIVE", " ON ")]), Settings.empty()) == .Auto
+    assert resolve_cache_keepalive(Env.from_pairs([("MERIDIAN_CACHE_KEEPALIVE", "maybe")]), on) == .Auto
+    assert resolve_cache_keepalive(Env.from_pairs([("MERIDIAN_CACHE_KEEPALIVE", "")]), on) == .Auto
+    assert resolve_cache_keepalive(Env.empty(), json_settings("{\"cacheKeepalive\":\"true\"}")) == .Off
+    assert resolve_cache_keepalive(Env.from_pairs([("CLAUDE_PROXY_CACHE_KEEPALIVE", "yes")]), Settings.empty()) == .Auto
+}
+
+test "cache keepalive caps (cache-keepalive-unit.test.ts:60-71)" {
+    assert resolve_cache_keepalive_max_beats(Env.empty()) == 3
+    assert resolve_cache_keepalive_max_beats(Env.from_pairs([("MERIDIAN_CACHE_KEEPALIVE_MAX_BEATS", "6")])) == 6
+    assert resolve_cache_keepalive_max_beats(Env.from_pairs([("MERIDIAN_CACHE_KEEPALIVE_MAX_BEATS", "0")])) == 1
+    assert resolve_cache_keepalive_max_beats(Env.from_pairs([("MERIDIAN_CACHE_KEEPALIVE_MAX_BEATS", "x")])) == 3
+    assert resolve_cache_keepalive_max_in_flight(Env.empty()) == 1
+    assert resolve_cache_keepalive_max_in_flight(Env.from_pairs([("MERIDIAN_CACHE_KEEPALIVE_MAX_IN_FLIGHT", "0")])) == 1
+    assert resolve_cache_keepalive_max_in_flight(Env.from_pairs([("MERIDIAN_CACHE_KEEPALIVE_MAX_IN_FLIGHT", "2")])) == 2
+    assert resolve_cache_keepalive_max_in_flight(Env.from_pairs([("MERIDIAN_CACHE_KEEPALIVE_MAX_IN_FLIGHT", "50")])) == 2
+}
+
+test "renewal warn days: Number(), finite and non-negative, else 3 (src/proxy/tokenRefresh.ts:631)" {
+    assert resolve_renewal_warn_days(Env.empty()) == 3.0
+    assert resolve_renewal_warn_days(Env.from_pairs([("MERIDIAN_AUTH_RENEWAL_WARN_DAYS", "")])) == 3.0
+    assert resolve_renewal_warn_days(Env.from_pairs([("MERIDIAN_AUTH_RENEWAL_WARN_DAYS", " 5 ")])) == 5.0
+    assert resolve_renewal_warn_days(Env.from_pairs([("MERIDIAN_AUTH_RENEWAL_WARN_DAYS", "0")])) == 0.0
+    assert resolve_renewal_warn_days(Env.from_pairs([("MERIDIAN_AUTH_RENEWAL_WARN_DAYS", "1.5")])) == 1.5
+    assert resolve_renewal_warn_days(Env.from_pairs([("MERIDIAN_AUTH_RENEWAL_WARN_DAYS", "0x10")])) == 16.0
+    assert resolve_renewal_warn_days(Env.from_pairs([("MERIDIAN_AUTH_RENEWAL_WARN_DAYS", "-1")])) == 3.0
+    assert resolve_renewal_warn_days(Env.from_pairs([("MERIDIAN_AUTH_RENEWAL_WARN_DAYS", "   ")])) == 0.0
+}
+
+test "reachability falls back to defaults (upstream-reachability-config.test.ts:9-11)" {
+    assert resolve_reachability(Env.empty(), Settings.empty()) == ReachabilityThresholds { unreachable_after_ms: 120_000, hold_ms: 300_000, min_failures: 3 }
+}
+
+test "reachability reads settings and the environment wins (upstream-reachability-config.test.ts:13-22)" {
+    let s = json_settings("{\"upstreamUnreachableAfterMs\":60000,\"upstreamUnreachableHoldMs\":0,\"upstreamUnreachableMinFailures\":5}")
+    assert resolve_reachability(Env.empty(), s) == ReachabilityThresholds { unreachable_after_ms: 60_000, hold_ms: 0, min_failures: 5 }
+    let e = Env.from_pairs([("MERIDIAN_UPSTREAM_UNREACHABLE_AFTER_MS", "10000"), ("MERIDIAN_UPSTREAM_UNREACHABLE_HOLD_MS", "20000"), ("MERIDIAN_UPSTREAM_UNREACHABLE_MIN_FAILURES", "2")])
+    assert resolve_reachability(e, s) == ReachabilityThresholds { unreachable_after_ms: 10_000, hold_ms: 20_000, min_failures: 2 }
+}
+
+test "reachability ignores non-integers and needs at least one failure (upstream-reachability-config.test.ts:24-28)" {
+    let e = Env.from_pairs([("MERIDIAN_UPSTREAM_UNREACHABLE_AFTER_MS", "two minutes"), ("MERIDIAN_UPSTREAM_UNREACHABLE_HOLD_MS", "-5")])
+    let s = json_settings("{\"upstreamUnreachableHoldMs\":1.5,\"upstreamUnreachableMinFailures\":0}")
+    assert resolve_reachability(e, s) == ReachabilityThresholds { unreachable_after_ms: 120_000, hold_ms: 300_000, min_failures: 1 }
+}
+
+test "reachability aliases: MERIDIAN_ first, then CLAUDE_PROXY_ (upstream-reachability-config.test.ts:43-62)" {
+    let e = Env.from_pairs([("CLAUDE_PROXY_UPSTREAM_UNREACHABLE_AFTER_MS", "30"), ("CLAUDE_PROXY_UPSTREAM_UNREACHABLE_HOLD_MS", "90"), ("MERIDIAN_UPSTREAM_UNREACHABLE_MIN_FAILURES", "2")])
+    assert resolve_reachability(e, Settings.empty()) == ReachabilityThresholds { unreachable_after_ms: 30, hold_ms: 90, min_failures: 2 }
+    let blank = Env.from_pairs([("MERIDIAN_UPSTREAM_UNREACHABLE_AFTER_MS", " "), ("CLAUDE_PROXY_UPSTREAM_UNREACHABLE_AFTER_MS", "30")])
+    assert resolve_reachability(blank, json_settings("{\"upstreamUnreachableAfterMs\":15}")).unreachable_after_ms == 15
+}
+
+test "reachability ignores non-record settings and unrepresentable numbers (upstream-reachability-config.test.ts:71-85)" {
+    let defaults = ReachabilityThresholds { unreachable_after_ms: 120_000, hold_ms: 300_000, min_failures: 3 }
+    for doc in ["null", "[]", "\"settings\"", "23", "false"] {
+        assert resolve_reachability(Env.empty(), json_settings(doc)) == defaults
+    }
+    for n in ["9007199254740991", "9007199254740992", "1e400"] {
+        assert resolve_reachability(Env.empty(), json_settings("{\"upstreamUnreachableAfterMs\":$n,\"upstreamUnreachableHoldMs\":$n}")) == defaults
+    }
+    assert resolve_reachability(Env.empty(), json_settings("{\"upstreamUnreachableAfterMs\":\"0\",\"upstreamUnreachableHoldMs\":\"0\",\"upstreamUnreachableMinFailures\":\"1\"}")) == defaults
+}
+
+test "reachability parses the variable with Number() (src/proxy/upstreamReachability.ts:265)" {
+    assert resolve_reachability(Env.from_pairs([("MERIDIAN_UPSTREAM_UNREACHABLE_AFTER_MS", " 1e3 ")]), Settings.empty()).unreachable_after_ms == 1_000
+    assert resolve_reachability(Env.from_pairs([("MERIDIAN_UPSTREAM_UNREACHABLE_AFTER_MS", "0x10")]), Settings.empty()).unreachable_after_ms == 16
+}
+
+test "request flags default (src/proxy/server.ts, src/proxy/query.ts)" {
+    let f = resolve_request_flags(Env.empty())
+    assert !f.passthrough
+    assert f.passthrough_early_stop
+    assert f.uncaptured_tool_recovery == .Confirmed
+    assert f.silent_turn_recovery
+    assert !f.strip_thinking
+    assert f.track_file_changes
+    assert f.suppress_scratchpad
+    assert !f.suppress_scratchpad_env
+    assert f.suppress_implicit_attachments
+    assert f.workdir == .None
+}
+
+test "request flag quirks: truthy NO_FILE_CHANGES, exact-1 STRIP_THINKING, no-alias early stop" {
+    assert !resolve_request_flags(Env.from_pairs([("MERIDIAN_NO_FILE_CHANGES", "0")])).track_file_changes
+    assert resolve_request_flags(Env.from_pairs([("MERIDIAN_NO_FILE_CHANGES", ""), ("CLAUDE_PROXY_NO_FILE_CHANGES", "1")])).track_file_changes
+    assert !resolve_request_flags(Env.from_pairs([("MERIDIAN_STRIP_THINKING", "true")])).strip_thinking
+    assert resolve_request_flags(Env.from_pairs([("CLAUDE_PROXY_STRIP_THINKING", "1")])).strip_thinking
+    assert resolve_request_flags(Env.from_pairs([("CLAUDE_PROXY_PASSTHROUGH_EARLY_STOP", "0")])).passthrough_early_stop
+    assert !resolve_request_flags(Env.from_pairs([("MERIDIAN_PASSTHROUGH_EARLY_STOP", "0")])).passthrough_early_stop
+    assert resolve_request_flags(Env.from_pairs([("MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY", "1")])).uncaptured_tool_recovery == .Experimental
+    assert resolve_request_flags(Env.from_pairs([("MERIDIAN_PASSTHROUGH_UNCAPTURED_TOOL_RECOVERY", "0")])).uncaptured_tool_recovery == .Off
+    assert !resolve_request_flags(Env.from_pairs([("MERIDIAN_SILENT_TURN_RECOVERY", "0")])).silent_turn_recovery
+    assert resolve_request_flags(Env.from_pairs([("MERIDIAN_DEBUG_FORCE_SILENT_TURN", "")])).debug_force_silent_turn == .None
+    assert resolve_request_flags(Env.from_pairs([("MERIDIAN_WORKDIR", "")])).workdir == .Some("")
+    assert !resolve_request_flags(Env.from_pairs([("MERIDIAN_PASSTHROUGH", "TRUE")])).passthrough
+}

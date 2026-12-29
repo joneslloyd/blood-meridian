@@ -1,0 +1,59 @@
+namespace blood_meridian.config
+
+// ECMAScript semantics: these values are what Node itself returns.
+
+test "js_parse_int matches parseInt(s, 10)" {
+    assert js_parse_int("42") == .Some(42.0)
+    assert js_parse_int("  7") == .Some(7.0)
+    assert js_parse_int("\t-5") == .Some(-5.0)
+    assert js_parse_int("+8") == .Some(8.0)
+    assert js_parse_int("12abc") == .Some(12.0)
+    assert js_parse_int("1e3") == .Some(1.0)
+    assert js_parse_int("1.9") == .Some(1.0)
+    assert js_parse_int("0x10") == .Some(0.0)
+    assert js_parse_int("") == .None
+    assert js_parse_int("abc") == .None
+    assert js_parse_int("-") == .None
+    assert js_parse_int(" ") == .None
+    assert js_parse_int("\u{a0}9") == .Some(9.0)
+}
+
+test "js_number matches Number(s)" {
+    assert js_number("") == .Some(0.0)
+    assert js_number("   ") == .Some(0.0)
+    assert js_number(" 12 ") == .Some(12.0)
+    assert js_number("1e3") == .Some(1000.0)
+    assert js_number("1.5") == .Some(1.5)
+    assert js_number(".5") == .Some(0.5)
+    assert js_number("5.") == .Some(5.0)
+    assert js_number("-3") == .Some(-3.0)
+    assert js_number("+3") == .Some(3.0)
+    assert js_number("0x10") == .Some(16.0)
+    assert js_number("0b11") == .Some(3.0)
+    assert js_number("0o17") == .Some(15.0)
+    assert js_number("-0x10") == .None
+    assert js_number("12abc") == .None
+    assert js_number("1_000") == .None
+    assert js_number("abc") == .None
+    assert js_number(".") == .None
+    assert js_number("1e") == .None
+}
+
+test "js_trim strips Unicode whitespace like String.prototype.trim" {
+    assert js_trim("  a b  ") == "a b"
+    assert js_trim("\u{feff}x\u{3000}") == "x"
+    assert js_trim("\n\t") == ""
+    assert js_trim("") == ""
+}
+
+test "node_join matches path.join on POSIX" {
+    assert node_join("/home/u", ".config/meridian") == "/home/u/.config/meridian"
+    assert node_join("/a/b/", "settings.json") == "/a/b/settings.json"
+    assert node_join("a//b/../c", "f") == "a/c/f"
+    assert node_join("rel", "") == "rel"
+    assert node_join("", "") == "."
+    assert node_join("/x/", "") == "/x/"
+    assert node_join("~/.config/m", "plugins") == "~/.config/m/plugins"
+    assert node_normalize("../a/..") == ".."
+    assert node_normalize("/..") == "/"
+}

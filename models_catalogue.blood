@@ -1,0 +1,344 @@
+namespace blood_meridian.models
+
+// The model catalogue and request-model mapping from
+// upstream/src/proxy/models.ts. Every input that upstream reads from
+// `process.env` or module state arrives as a parameter.
+
+/// `ClaudeModel` (models.ts:52): the SDK alias a request runs on.
+@derive(Copy, Eq, Show)
+pub enum ClaudeModel {
+    Sonnet
+    Sonnet1m
+    Opus
+    Opus1m
+    Haiku
+    Fable
+    Fable1m
+}
+
+/// The alias as the SDK and Meridian's telemetry spell it.
+pub fn ClaudeModel.as_str(m: ClaudeModel) -> str {
+    match m {
+        .Sonnet => "sonnet",
+        .Sonnet1m => "sonnet[1m]",
+        .Opus => "opus",
+        .Opus1m => "opus[1m]",
+        .Haiku => "haiku",
+        .Fable => "fable",
+        .Fable1m => "fable[1m]",
+    }
+}
+
+/// The inverse of `as_str`, for values read back from storage.
+pub fn ClaudeModel.parse(s: str) -> Option<ClaudeModel> {
+    if s == "sonnet" { return .Some(.Sonnet) }
+    if s == "sonnet[1m]" { return .Some(.Sonnet1m) }
+    if s == "opus" { return .Some(.Opus) }
+    if s == "opus[1m]" { return .Some(.Opus1m) }
+    if s == "haiku" { return .Some(.Haiku) }
+    if s == "fable" { return .Some(.Fable) }
+    if s == "fable[1m]" { return .Some(.Fable1m) }
+    .None
+}
+
+/// `ClaudeModelFamily` (models.ts:249).
+@derive(Copy, Eq, Show)
+pub enum ClaudeModelFamily {
+    Haiku
+    Fable
+    Opus
+    Sonnet
+}
+
+pub fn ClaudeModelFamily.as_str(f: ClaudeModelFamily) -> str {
+    match f {
+        .Haiku => "haiku",
+        .Fable => "fable",
+        .Opus => "opus",
+        .Sonnet => "sonnet",
+    }
+}
+
+pub const CANONICAL_FABLE_MODEL: str = "claude-fable-5-1"
+pub const CANONICAL_OPUS_MODEL: str = "claude-opus-5-5"
+pub const CANONICAL_SONNET_MODEL: str = "claude-sonnet-5-5"
+pub const CANONICAL_HAIKU_MODEL: str = "claude-haiku-5-5"
+
+/// The model-related environment `models.ts` reads. Each field is the raw
+/// value, with `.Some("")` for a variable set empty. Build it from the config
+/// layer's `Env`: the aliased ones are `env.alias(SUFFIX)`, which is
+/// `MERIDIAN_<SUFFIX> ?? CLAUDE_PROXY_<SUFFIX>`.
+pub struct ModelEnv {
+    /// `env("1M_CONTEXT_SUPPORT")`.
+    pub context_1m_support: Option<str> = .None
+    /// `env("FABLE_MODEL")`.
+    pub fable_model: Option<str> = .None
+    /// `env("OPUS_MODEL")`.
+    pub opus_model: Option<str> = .None
+    /// `MERIDIAN_SONNET_MODEL ?? CLAUDE_PROXY_SONNET_MODEL`.
+    pub sonnet_model: Option<str> = .None
+    /// `MERIDIAN_DEFAULT_FABLE_MODEL` (no alias).
+    pub default_fable_model: Option<str> = .None
+    /// `MERIDIAN_DEFAULT_OPUS_MODEL` (no alias).
+    pub default_opus_model: Option<str> = .None
+    /// `MERIDIAN_DEFAULT_SONNET_MODEL` (no alias).
+    pub default_sonnet_model: Option<str> = .None
+    /// `MERIDIAN_DEFAULT_HAIKU_MODEL` (no alias).
+    pub default_haiku_model: Option<str> = .None
+}
+
+/// The model environment read from a config-layer snapshot.
+pub fn ModelEnv.from_env(e: blood_meridian.config.Env) -> ModelEnv {
+    ModelEnv {
+        context_1m_support: e.alias("1M_CONTEXT_SUPPORT"),
+        fable_model: e.alias("FABLE_MODEL"),
+        opus_model: e.alias("OPUS_MODEL"),
+        sonnet_model: e.alias("SONNET_MODEL"),
+        default_fable_model: e.raw("MERIDIAN_DEFAULT_FABLE_MODEL"),
+        default_opus_model: e.raw("MERIDIAN_DEFAULT_OPUS_MODEL"),
+        default_sonnet_model: e.raw("MERIDIAN_DEFAULT_SONNET_MODEL"),
+        default_haiku_model: e.raw("MERIDIAN_DEFAULT_HAIKU_MODEL"),
+    }
+}
+
+/// `resolveSdkModelDefaults(env)` (models.ts:84), in upstream's key order.
+/// Uses `??`, so a variable set to `""` pins `""`.
+pub fn resolve_sdk_model_defaults(env: ModelEnv) -> Vec<(str, str)> {
+    [
+        ("ANTHROPIC_DEFAULT_FABLE_MODEL", env.default_fable_model.clone() ?? CANONICAL_FABLE_MODEL),
+        ("ANTHROPIC_DEFAULT_OPUS_MODEL", env.default_opus_model.clone() ?? CANONICAL_OPUS_MODEL),
+        ("ANTHROPIC_DEFAULT_SONNET_MODEL", env.default_sonnet_model.clone() ?? CANONICAL_SONNET_MODEL),
+        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", env.default_haiku_model.clone() ?? CANONICAL_HAIKU_MODEL),
+    ]
+}
+
+/// The tier word in `/^claude-(sonnet|opus|haiku|fable|mythos)-\d[\w.-]*$/`,
+/// or `.None` when `base` does not match.
+priv fn pinned_tier(base: str) -> Option<str> {
+    if !base.starts_with("claude-") {
+        return .None
+    }
+    let tiers = ["sonnet", "opus", "haiku", "fable", "mythos"]
+    for t in tiers {
+        let prefix = "claude-$t-"
+        if base.starts_with(prefix) {
+            let n = base.len()
+            let at = prefix.len()
+            if at >= n || !is_digit(base.byte(at)) {
+                return .None
+            }
+            for i in at + 1..n {
+                if !is_word_dot_dash(base.byte(i)) {
+                    return .None
+                }
+            }
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+/// `explicitModelPin(requestedModel)` (models.ts:112): the per-request env
+/// pin for a fully versioned model id, in upstream's key order, or `.None`
+/// for aliases and unversioned names.
+pub fn explicit_model_pin(requested_model: str) -> Option<Vec<(str, str)>> {
+    let base = strip_1m_suffix(js_lower(js_trim(requested_model)))
+    let .Some(t) = pinned_tier(base) else { return .None }
+    let tier = if t == "mythos" { "FABLE" } else { std.text.ascii_upper_str(t) }
+    .Some([
+        ("ANTHROPIC_DEFAULT_${tier}_MODEL", base),
+        ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1"),
+    ])
+}
+
+/// `claudeModelFamily(model)` (models.ts:257). Case-sensitive substring
+/// tests on the raw name; anything unrecognised is sonnet.
+pub fn claude_model_family(model: str) -> ClaudeModelFamily {
+    if model.contains("haiku") { return .Haiku }
+    if model.contains("fable") || model.contains("mythos") { return .Fable }
+    if model.contains("opus") { return .Opus }
+    .Sonnet
+}
+
+/// `supports1mContext(model)` (models.ts:236).
+pub fn supports_1m_context(model: str, env: ModelEnv) -> bool {
+    if env.context_1m_support is .Some(o) && (o == "0" || o == "false" || o == "no") {
+        return false
+    }
+    if model.contains("4-5") || model.contains("4.5") {
+        return false
+    }
+    true
+}
+
+/// `stripExtendedContext(model)` (models.ts:530).
+pub fn strip_extended_context(model: ClaudeModel) -> ClaudeModel {
+    match model {
+        .Opus1m => .Opus,
+        .Sonnet1m => .Sonnet,
+        .Fable1m => .Fable,
+        _ => model,
+    }
+}
+
+/// `hasExtendedContext(model)` (models.ts:540).
+pub fn has_extended_context(model: ClaudeModel) -> bool {
+    model.as_str().ends_with("[1m]")
+}
+
+/// `sonnetHasNative1mContext(sonnetModel)` (models.ts:553):
+/// `/^claude-sonnet-(\d+)(?:[-.[]|$)/` with a major version of at least 5.
+pub fn sonnet_has_native_1m_context(sonnet_model: Option<str>) -> bool {
+    let .Some(raw) = sonnet_model else { return false }
+    let s = js_lower(js_trim(raw))
+    let prefix = "claude-sonnet-"
+    if !s.starts_with(prefix) {
+        return false
+    }
+    let n = s.len()
+    let start = prefix.len()
+    let at = start
+    while at < n && is_digit(s.byte(at)) {
+        at += 1
+    }
+    if at == start {
+        return false
+    }
+    if at < n {
+        let b = s.byte(at)
+        if b != '-' && b != '.' && b != '[' {
+            return false
+        }
+    }
+    // Number(digits) >= 5, for any length of digit run.
+    let first: u64 = start
+    while first < at - 1 && s.byte(first) == '0' {
+        first += 1
+    }
+    if at - first > 1 {
+        return true
+    }
+    s.byte(first) >= '5'
+}
+
+/// `opusHasNative1mContext(opusModel)` (models.ts:563):
+/// `/^claude-opus-5-6(?:-|$)/` after trimming, lower-casing and dropping
+/// one trailing `[1m]`.
+pub fn opus_has_native_1m_context(opus_model: Option<str>) -> bool {
+    let .Some(raw) = opus_model else { return false }
+    let s = strip_1m_suffix(js_lower(js_trim(raw)))
+    let prefix = "claude-opus-5-6"
+    if !s.starts_with(prefix) {
+        return false
+    }
+    s.len() == prefix.len() || s.byte(prefix.len()) == '-'
+}
+
+/// `subscriptionIncludesExtendedContext(subscriptionType)` (models.ts:592):
+/// whether the plan includes legacy Opus 4.6's [1m] window.
+pub fn subscription_includes_extended_context(subscription_type: Option<str>) -> bool {
+    let .Some(raw) = subscription_type else { return false }
+    if raw.is_empty() {
+        return false
+    }
+    let s = js_lower(js_trim(raw))
+    if s.is_empty() {
+        return false
+    }
+    s.starts_with("max") || s.starts_with("team") || s.starts_with("enterprise")
+}
+
+/// The once-per-process warning state for the per-tier opt-outs
+/// (`warnedTierOverrides`, models.ts:206). Upstream keeps one per process.
+pub struct TierWarnings {
+    priv warned: Set<str>
+}
+
+pub fn TierWarnings.new() -> TierWarnings {
+    TierWarnings { warned: Set.new() }
+}
+
+/// `resetWarnedTierOverrides()` (models.ts:228).
+pub fn TierWarnings.reset(mut w: TierWarnings) {
+    w.warned = Set.new()
+}
+
+/// `warnUnrecognizedTierOverride` (models.ts:219): the `console.warn` line
+/// the first time `var_name` is seen, `.None` after that.
+priv fn warn_unrecognized_tier_override(mut w: TierWarnings, var_name: str, raw: str, tier_base: str) -> Option<str> {
+    if w.warned.contains(var_name) {
+        return .None
+    }
+    w.warned.insert(var_name.clone())
+    .Some("[PROXY] Unrecognized MERIDIAN_$var_name value \"$raw\"; expected \"$tier_base\" or \"$tier_base[1m]\" — ignoring, $tier_base[1m] remains the default")
+}
+
+/// Who is asking, for the extended-context bench.
+pub struct BenchScope {
+    pub profile_id: Option<str> = .None
+    pub session_key: Option<str> = .None
+    pub parent_session_key: Option<str> = .None
+}
+
+/// What `mapModelToClaudeModel` decided, and the warning it printed.
+pub struct ModelMapping {
+    pub model: ClaudeModel
+    /// A line upstream writes with `console.warn`, at most once per variable.
+    pub warning: Option<str> = .None
+}
+
+/// `mapModelToClaudeModel(model, subscriptionType, agentMode, profileId,
+/// sessionKey, parentSessionKey)` (models.ts:276). `subscriptionType` is
+/// accepted upstream and never read, so it is not a parameter here.
+///
+/// `bench` and `warnings` are upstream's module state; `now_ms` is
+/// `Date.now()`. The bench is only consulted where upstream's `&&`/`||`
+/// would evaluate it, because a read also drops expired entries.
+pub fn map_model_to_claude_model(
+    model: str,
+    agent_mode: Option<str>,
+    scope: BenchScope,
+    env: ModelEnv,
+    mut bench: ExtendedContextBench,
+    mut warnings: TierWarnings,
+    now_ms: u64,
+) -> ModelMapping {
+    let family = claude_model_family(model)
+    if family is .Haiku {
+        return ModelMapping { model: .Haiku }
+    }
+    let use_1m = supports_1m_context(model, env)
+    let is_subagent = agent_mode is .Some(m) && m == "subagent"
+
+    if family is .Fable || family is .Opus {
+        let is_fable = family is .Fable
+        let tier_base = if is_fable { "fable" } else { "opus" }
+        let var_name = if is_fable { "FABLE_MODEL" } else { "OPUS_MODEL" }
+        let override_raw = if is_fable { env.fable_model.clone() } else { env.opus_model.clone() }
+        let base: ClaudeModel = if is_fable { .Fable } else { .Opus }
+        let extended: ClaudeModel = if is_fable { .Fable1m } else { .Opus1m }
+        let warning: Option<str> = .None
+        if override_raw is .Some(raw) {
+            let normalized = js_lower(js_trim(raw))
+            if normalized == tier_base {
+                return ModelMapping { model: base }
+            }
+            // `raw &&`: an empty value is falsy and never warns.
+            if !raw.is_empty() && normalized != "$tier_base[1m]" {
+                warning = warn_unrecognized_tier_override(mut warnings, var_name, raw, tier_base)
+            }
+        }
+        if use_1m && !is_subagent && !bench.is_known_unavailable(scope, now_ms) {
+            return ModelMapping { model: extended, warning }
+        }
+        return ModelMapping { model: base, warning }
+    }
+
+    if env.sonnet_model is .Some(o) && o == "sonnet[1m]" {
+        if !use_1m || is_subagent || bench.is_known_unavailable(scope, now_ms) {
+            return ModelMapping { model: .Sonnet }
+        }
+        return ModelMapping { model: .Sonnet1m }
+    }
+    ModelMapping { model: .Sonnet }
+}

@@ -1,0 +1,108 @@
+namespace blood_meridian.config
+
+priv fn settings_of(json: str) -> Settings {
+    Settings.parse(.Some(json.clone()))
+}
+
+test "getRoutingMode: unset, empty and unknown are active (routing.test.ts:115-134)" {
+    assert routing_mode(.None) == .Active
+    assert routing_mode(.Some("")) == .Active
+    assert routing_mode(.Some("round-robin")) == .Active
+    assert routing_mode(.Some("sticky")) == .Sticky
+    assert routing_mode(.Some("STICKY")) == .Sticky
+    assert routing_mode(.Some("priority")) == .Priority
+    assert routing_mode(.Some("PRIORITY")) == .Priority
+}
+
+test "getRoutingMode: active+priority and its separator variants (routing.test.ts:509-529)" {
+    assert routing_mode(.Some("active+priority")) == .ActivePriority
+    assert routing_mode(.Some("ACTIVE+PRIORITY")) == .ActivePriority
+    for raw in ["active-priority", "active_priority", "active priority", "activepriority"] {
+        assert routing_mode(.Some(raw.clone())) == .ActivePriority
+    }
+    for raw in ["nonsense", "stick-y", "priorit", "activepriorityx"] {
+        assert routing_mode(.Some(raw.clone())) == .Active
+    }
+}
+
+test "getRoutingMode does not trim (src/proxy/routing.ts:68)" {
+    assert routing_mode(.Some(" sticky")) == .Active
+    assert routing_mode(.Some(" active+priority ")) == .ActivePriority
+}
+
+test "MERIDIAN_ROUTING wins over settings, and an empty value still wins (src/proxy/server.ts:3802)" {
+    let s = settings_of("{\"routing\":\"sticky\"}")
+    assert resolve_routing_mode(Env.empty(), s) == .Ok(.Sticky)
+    assert resolve_routing_mode(Env.from_pairs([("MERIDIAN_ROUTING", "priority")]), s) == .Ok(.Priority)
+    assert resolve_routing_mode(Env.from_pairs([("MERIDIAN_ROUTING", "")]), s) == .Ok(.Active)
+    assert resolve_routing_mode(Env.from_pairs([("CLAUDE_PROXY_ROUTING", "priority")]), s) == .Ok(.Sticky)
+}
+
+test "a null routing setting falls through ?? and a number throws (src/proxy/routing.ts:68)" {
+    assert resolve_routing_mode(Env.empty(), settings_of("{\"routing\":null}")) == .Ok(.Active)
+    assert resolve_routing_mode(Env.empty(), settings_of("{\"routing\":5}")) == .Err(TypeErrorThrown { setting: "routing" })
+}
+
+test "priority failback (routing.test.ts:169-179, settings-unit.test.ts)" {
+    assert priority_failback(.None) == .NewConversation
+    assert priority_failback(.Some("eventually")) == .NewConversation
+    assert priority_failback(.Some("next-user-turn")) == .NextUserTurn
+    assert priority_failback(.Some("Next-User-Turn")) == .NextUserTurn
+    assert priority_failback(.Some(" next-user-turn")) == .NewConversation
+    let s = settings_of("{\"priorityFailback\":\"next-user-turn\"}")
+    assert resolve_priority_failback(Env.empty(), s) == .Ok(.NextUserTurn)
+    assert resolve_priority_failback(Env.from_pairs([("MERIDIAN_PRIORITY_FAILBACK", "x")]), s) == .Ok(.NewConversation)
+}
+
+test "extra usage policy is trimmed, lowercased, and defaults to reserve (extra-usage-routing.test.ts:23-30)" {
+    assert extra_usage_policy(.Some("never")) == .Never
+    assert extra_usage_policy(.Some(" Immediately ")) == .Immediately
+    assert extra_usage_policy(.Some("reserve")) == .Reserve
+    assert extra_usage_policy(.None) == .Reserve
+    assert extra_usage_policy(.Some("always")) == .Reserve
+    let s = settings_of("{\"claudeExtraUsage\":\"never\"}")
+    assert resolve_extra_usage(Env.empty(), s) == .Ok(.Never)
+    assert resolve_extra_usage(Env.from_pairs([("MERIDIAN_CLAUDE_EXTRA_USAGE", "")]), s) == .Ok(.Reserve)
+}
+
+test "profile order: the variable is split and trimmed; blank defers to settings (src/proxy/server.ts:1947)" {
+    let s = settings_of("{\"profileOrder\":[\"b\",\"a\"]}")
+    assert resolve_profile_order(Env.from_pairs([("MERIDIAN_PROFILE_ORDER", " work, ,personal ,")]), s) == .Some([.Str("work"), .Str("personal")])
+    assert resolve_profile_order(Env.from_pairs([("MERIDIAN_PROFILE_ORDER", "  ")]), s) == .Some([.Str("b"), .Str("a")])
+    assert resolve_profile_order(Env.empty(), settings_of("{\"profileOrder\":[]}")) == .None
+    assert resolve_profile_order(Env.empty(), settings_of("{\"profileOrder\":\"a,b\"}")) == .None
+    assert resolve_profile_order(Env.from_pairs([("MERIDIAN_PROFILE_ORDER", ",")]), s) == .Some([])
+}
+
+test "weekly reserves from the variable (weekly-reserve.test.ts:24-44)" {
+    let r = resolve_weekly_reserves(Env.from_pairs([("MERIDIAN_WEEKLY_RESERVE", "personal=20, work=12.5")]), Settings.empty())
+    assert r.reserves == [("personal", 20.0), ("work", 12.5)]
+    assert r.invalid.is_empty()
+    let bad = resolve_weekly_reserves(Env.from_pairs([("MERIDIAN_WEEKLY_RESERVE", "a=0,b=100,c=-5,d=abc,e,=20,f=")]), Settings.empty())
+    assert bad.reserves.is_empty()
+    assert bad.invalid == ["a=0", "b=100", "c=-5", "d=abc", "e", "=20", "f="]
+}
+
+test "the variable replaces the setting; a blank one defers to it (weekly-reserve.test.ts:30-38)" {
+    let s = settings_of("{\"personal\":1,\"weeklyReserve\":{\"personal\":20}}")
+    assert resolve_weekly_reserves(Env.from_pairs([("MERIDIAN_WEEKLY_RESERVE", "work=10")]), s).reserves == [("work", 10.0)]
+    assert resolve_weekly_reserves(Env.from_pairs([("MERIDIAN_WEEKLY_RESERVE", "  ")]), s).reserves == [("personal", 20.0)]
+}
+
+test "setting values may be numbers or numeric strings (weekly-reserve.test.ts:46-50)" {
+    let r = resolve_weekly_reserves(Env.empty(), settings_of("{\"weeklyReserve\":{\"personal\":\"lots\",\"work\":15}}"))
+    assert r.reserves == [("work", 15.0)]
+    assert r.invalid == ["personal=lots"]
+}
+
+test "weekly reserve quirks: Number() parsing, Map.set order, Object.entries order (src/proxy/routing.ts:912)" {
+    let r = resolve_weekly_reserves(Env.from_pairs([("MERIDIAN_WEEKLY_RESERVE", "a=1e1,b=0x10,a=30")]), Settings.empty())
+    assert r.reserves == [("a", 30.0), ("b", 16.0)]
+    let o = resolve_weekly_reserves(Env.empty(), settings_of("{\"weeklyReserve\":{\"b\":1,\"2\":2,\"1\":3,\"b\":4}}"))
+    assert o.reserves == [("1", 3.0), ("2", 2.0), ("b", 4.0)]
+    let arr = resolve_weekly_reserves(Env.empty(), settings_of("{\"weeklyReserve\":[5,\"x\"]}"))
+    assert arr.reserves == [("0", 5.0)]
+    assert arr.invalid == ["1=x"]
+    let typed = resolve_weekly_reserves(Env.empty(), settings_of("{\"weeklyReserve\":{\"a\":true,\"b\":null,\"c\":[1,2]}}"))
+    assert typed.invalid == ["a=true", "b=null", "c=1,2"]
+}
