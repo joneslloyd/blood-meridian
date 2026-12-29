@@ -32,6 +32,7 @@ Each item is done when the harness shows no differences for it:
 | T1 | Client adapters and transforms (`adapters/`, `transforms/`, `adapter.ts`, `transform.ts`, `messages.ts`), as pure logic. | None. | running |
 | T2 | OpenAI translation (`openai.ts`, `openaiResponses.ts`), as pure logic. | None. | done |
 | T3 | Model catalogue and mapping (`models.ts`), as pure logic. | None. | done |
+| J1 | Merge the four copies of the JavaScript JSON helpers (`config_js`, `messages_js`, `openai_js`, `session_json`) into one module. | P1, T1. | todo |
 | P4 | `/v1/messages` (Anthropic), streaming and non-streaming. | P1, P2, P3, H1. | todo |
 | P5 | OpenAI-compatible endpoints (`/v1/chat/completions`, Responses). | P4. | todo |
 | P6a | Profiles, routing, and rate-limit state as pure logic and file formats; login, token refresh, and usage calls excluded. | C1. | running |
