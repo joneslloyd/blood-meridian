@@ -1,0 +1,872 @@
+namespace blood_meridian.session
+
+// Lineage verification: `verifyLineage` and its helpers in
+// `src/proxy/session/lineage.ts` (ARCHITECTURE.md, "Lineage Verification";
+// session SPEC, "Regrouped user messages"). Pure: it classifies an incoming
+// history against a stored session and never changes the session.
+//
+// Input messages are T1's parsed `std.json.Value`s (after the adapter's
+// `canonicalize_messages_for_lineage`); they are converted to this module's
+// JavaScript-ordered `Json` for hashing, and the originals feed
+// `normalize_content` for mismatch diagnostics.
+
+/// `SessionState` (lineage.ts), the fields lineage reads and returns.
+pub struct SessionState {
+    pub claude_session_id: str
+    pub message_count: u64
+    pub lineage_hash: str
+    pub client_lineage_hash: Option<str> = .None
+    pub resume_context_hash: Option<str> = .None
+    pub message_hashes: Option<Vec<str>> = .None
+    pub message_block_hashes: Option<Vec<Vec<str>>> = .None
+    pub sdk_message_uuids: Option<Vec<Option<str>>> = .None
+    pub passthrough_tool_call_assistant_uuid: Option<str> = .None
+    pub passthrough_tool_call_ids: Option<Vec<str>> = .None
+}
+
+priv fn strs_of(v: Option<view Json>) -> Option<Vec<str>> {
+    let .Some(Json.Arr(items)) = v else {
+        return .None
+    }
+    let out: Vec<str> = []
+    for x in items {
+        out.push(x.as_str() ?? "")
+    }
+    .Some(out)
+}
+
+/// `stateFromSharedSession(shared)` (cache.ts) over a stored entry.
+pub fn SessionState.from_entry(e: JsMap<Json>) -> SessionState {
+    let rows: Option<Vec<Vec<str>>> = if e.get_view("messageBlockHashes") is .Some(Json.Arr(items)) {
+        let out: Vec<Vec<str>> = []
+        for r in items {
+            out.push(strs_of(.Some(r)) ?? [])
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+    let uuids: Option<Vec<Option<str>>> = if e.get_view("sdkMessageUuids") is .Some(Json.Arr(items)) {
+        let out: Vec<Option<str>> = []
+        for u in items {
+            out.push(u.as_str())
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+    let count = obj_num(e, "messageCount") ?? 0.0
+    SessionState {
+        claude_session_id: obj_str(e, "claudeSessionId") ?? ""
+        message_count: if count > 0.0 { count.to_u64() } else { 0 }
+        lineage_hash: obj_str(e, "lineageHash") ?? ""
+        client_lineage_hash: obj_str(e, "clientLineageHash")
+        resume_context_hash: obj_str(e, "resumeContextHash")
+        message_hashes: strs_of(e.get_view("messageHashes"))
+        message_block_hashes: rows
+        sdk_message_uuids: uuids
+        passthrough_tool_call_assistant_uuid: obj_str(e, "passthroughToolCallAssistantUuid")
+        passthrough_tool_call_ids: strs_of(e.get_view("passthroughToolCallIds"))
+    }
+}
+
+/// The session as JSON, in `SessionState` field order, absent fields left out.
+pub fn SessionState.to_json(s: SessionState) -> Json {
+    let o: JsMap<Json> = JsMap.new()
+    o.set("claudeSessionId", .Str(s.claude_session_id.clone()))
+    o.set("messageCount", .Num(s.message_count.to_f64()))
+    o.set("lineageHash", .Str(s.lineage_hash.clone()))
+    if s.client_lineage_hash is .Some(h) {
+        o.set("clientLineageHash", .Str(h.clone()))
+    }
+    if s.resume_context_hash is .Some(h) {
+        o.set("resumeContextHash", .Str(h.clone()))
+    }
+    if s.message_hashes is .Some(h) {
+        o.set("messageHashes", json_strs(h))
+    }
+    if s.message_block_hashes is .Some(h) {
+        o.set("messageBlockHashes", json_str_rows(h))
+    }
+    if s.sdk_message_uuids is .Some(u) {
+        o.set("sdkMessageUuids", json_opt_strs(u))
+    }
+    if s.passthrough_tool_call_assistant_uuid is .Some(u) {
+        o.set("passthroughToolCallAssistantUuid", .Str(u.clone()))
+    }
+    if s.passthrough_tool_call_ids is .Some(ids) {
+        o.set("passthroughToolCallIds", json_strs(ids))
+    }
+    .Obj(o)
+}
+
+/// `LineageDivergenceReason`.
+@derive(Copy, Eq, Show)
+pub enum DivergenceReason {
+    Unverifiable
+    ReplayedRequest
+    ModifiedHistory
+    UndoGap
+    UnrelatedHistory
+    NotFound
+    IndependentRequest
+    PriorityFailback
+    MovedOnElsewhere
+    MissingSessionHeader
+    ConcurrentRace
+    Compaction
+    InterruptedTurnKept
+}
+
+/// The reason as Meridian logs it.
+pub fn DivergenceReason.name(r: DivergenceReason) -> str {
+    match r {
+        .Unverifiable => "unverifiable"
+        .ReplayedRequest => "replayed-request"
+        .ModifiedHistory => "modified-history"
+        .UndoGap => "undo-gap"
+        .UnrelatedHistory => "unrelated-history"
+        .NotFound => "not-found"
+        .IndependentRequest => "independent-request"
+        .PriorityFailback => "priority-failback"
+        .MovedOnElsewhere => "moved-on-elsewhere"
+        .MissingSessionHeader => "missing-session-header"
+        .ConcurrentRace => "concurrent-race"
+        .Compaction => "compaction"
+        .InterruptedTurnKept => "interrupted-turn-kept"
+    }
+}
+
+/// `MessageShape`.
+pub struct MessageShape {
+    pub role: str
+    pub blocks: str
+    pub bytes: u64
+}
+
+/// `LineageMismatch`.
+pub struct LineageMismatch {
+    pub index: i64
+    pub stored_digest: Option<str> = .None
+    pub incoming_digest: Option<str> = .None
+    pub incoming_shape: Option<MessageShape> = .None
+    pub previous_digest: Option<str> = .None
+    pub stored_count: u64
+    pub incoming_count: u64
+    pub stored_block_count: Option<u64> = .None
+    pub incoming_block_count: Option<u64> = .None
+    /// "appended", "dropped", "rewritten", "reordered" or "unknown".
+    pub block_change: Option<str> = .None
+}
+
+/// `RegroupedUserRuns`.
+@derive(Copy, Eq, Show)
+pub struct RegroupedUserRuns {
+    pub runs: u64
+    pub stored_messages: u64
+    pub incoming_messages: u64
+}
+
+/// The classification `verifyLineage` returns.
+pub enum LineageVerdict {
+    Continuation { session: SessionState, resume_from: u64, resume_content_from: Option<u64> }
+    Compaction { session: SessionState, resume_from: u64, suffix_overlap: u64 }
+    Undo { session: SessionState, prefix_overlap: u64, rollback_uuid: Option<str> }
+    Diverged { reason: DivergenceReason, prefix_overlap: Option<u64>, mismatch: Option<LineageMismatch>, detail: Option<str> }
+}
+
+/// `LineageResult`.
+pub struct LineageResult {
+    pub verdict: LineageVerdict
+    pub regrouped: Option<RegroupedUserRuns> = .None
+}
+
+priv fn diverged(reason: DivergenceReason) -> LineageResult {
+    LineageResult { verdict: .Diverged { reason, prefix_overlap: .None, mismatch: .None, detail: .None } }
+}
+
+// --- Messages ---
+
+/// A parsed `std.json.Value` as this module's `Json`, with JavaScript's
+/// property order and duplicate-key handling (`JSON.parse`).
+pub fn json_from_std(v: std.json.Value) -> Json {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool(value)
+        .Number { value } => parse_json(value.text) ?? Json.Null
+        .Str { value } => .Str(value.clone())
+        .List { items } => {
+            let out: Vec<Json> = []
+            for k in 0..items.len() {
+                out.push(json_from_std(items[k]))
+            }
+            .Arr(out)
+        }
+        .Object { keys, values } => {
+            let o: JsMap<Json> = JsMap.new()
+            for i in 0..keys.len() {
+                o.set(keys[i], json_from_std(values[i]))
+            }
+            .Obj(o)
+        }
+    }
+}
+
+/// Messages for lineage: the role and the content (`.None` when absent).
+pub fn lineage_messages(messages: Vec<std.json.Value>) -> Vec<LineageMessage> {
+    let out: Vec<LineageMessage> = []
+    for m in messages {
+        let j = json_from_std(m)
+        out.push(LineageMessage { role: j.str_field("role") ?? "", content: j.field("content") })
+    }
+    out
+}
+
+priv fn content_items(m: LineageMessage) -> Option<Vec<Json>> {
+    if m.content is .Some(Json.Arr(items)) {
+        return .Some(items.clone())
+    }
+    .None
+}
+
+priv fn hashable_blocks(items: Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = []
+    for b in items {
+        if !is_hash_ignored_block(b) {
+            out.push(b.clone())
+        }
+    }
+    out
+}
+
+priv fn block_hashes_of(m: LineageMessage) -> Vec<str> {
+    let rows = compute_message_block_hashes([LineageMessage { role: m.role.clone(), content: m.content.clone() }])
+    if rows.get_view(0) is .Some(r) {
+        return r.to_owned()
+    }
+    []
+}
+
+/// `REMINDER_ONLY_USER_BLOCK`.
+pub fn reminder_only_user_block() -> str {
+    lineage_digest("block", .Arr([.Str("user"), .Arr([.Str("text"), .Str("")])]))
+}
+
+priv fn is_reminder_only(blocks: Vec<str>, reminder: str) -> bool {
+    if blocks.is_empty() {
+        return false
+    }
+    for h in blocks {
+        if h != reminder {
+            return false
+        }
+    }
+    true
+}
+
+// --- Mismatch diagnostics ---
+
+/// `String(value)` for a block's `type`.
+priv fn js_string_of(v: Json) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Num(n) => {
+            let s: str = ""
+            push_js_number(mut s, n)
+            s
+        }
+        .Str(s) => s.clone()
+        .Arr(items) => {
+            let parts: Vec<str> = []
+            for x in items {
+                parts.push(if x is .Null { "" } else { js_string_of(x) })
+            }
+            std.text.join(parts, ",")
+        }
+        .Obj(_) => "[object Object]"
+    }
+}
+
+priv fn describe_shape(m: LineageMessage, original: Option<std.json.Value>) -> MessageShape {
+    let blocks = match m.content {
+        .Some(Json.Arr(items)) => {
+            let parts: Vec<str> = []
+            for b in items {
+                let t = b.field("type") ?? Json.Null
+                parts.push(if t is .Null { "unknown" } else { js_string_of(t) })
+            }
+            std.text.join(parts, ",")
+        }
+        .Some(Json.Str(_)) => "string"
+        _ => "unknown"
+    }
+    let content: Option<std.json.Value> = if original is .Some(o) { blood_meridian.adapters.prop(o, "content") } else { .None }
+    let normalized = blood_meridian.adapters.normalize_content(content)
+    MessageShape { role: m.role.clone(), blocks, bytes: normalized.len() }
+}
+
+/// `classifyBlockChange(stored, incoming)`.
+pub fn classify_block_change(stored: Option<Vec<str>>, incoming: Option<Vec<str>>) -> str {
+    let .Some(s) = stored else {
+        return "unknown"
+    }
+    let .Some(i) = incoming else {
+        return "unknown"
+    }
+    if i.len() > s.len() {
+        return if is_prefix_of(s, i) { "appended" } else { "rewritten" }
+    }
+    if i.len() < s.len() {
+        return if is_prefix_of(i, s) { "dropped" } else { "rewritten" }
+    }
+    let a = s.clone()
+    let b = i.clone()
+    a.sort()
+    b.sort()
+    if a == b { "reordered" } else { "rewritten" }
+}
+
+priv fn is_prefix_of(short: Vec<str>, long: Vec<str>) -> bool {
+    for k in 0..short.len() {
+        if short[k] != long[k] {
+            return false
+        }
+    }
+    true
+}
+
+/// `describeLineageMismatch(cached, messages, incomingHashes)`.
+pub fn describe_lineage_mismatch(cached: SessionState, messages: Vec<LineageMessage>, originals: Vec<std.json.Value>, incoming_hashes: Vec<str>) -> LineageMismatch {
+    let stored_hashes: Vec<str> = cached.message_hashes.clone() ?? []
+    let limit = std.num.min(stored_hashes.len(), incoming_hashes.len())
+    let index: i64 = -1
+    for k in 0..limit {
+        if stored_hashes[k] != incoming_hashes[k] {
+            index = k.to_i64()
+            break
+        }
+    }
+    let base = LineageMismatch { index, stored_count: cached.message_count, incoming_count: messages.len() }
+    if index < 0 {
+        return base
+    }
+    let i = index.to_u64()
+    let stored_blocks: Option<Vec<str>> = if cached.message_block_hashes is .Some(rows) && rows.get_view(i) is .Some(r) { .Some(r.to_owned()) } else { .None }
+    let incoming_blocks: Option<Vec<str>> = if messages.get_view(i) is .Some(m) { .Some(block_hashes_of(m)) } else { .None }
+    let shape: Option<MessageShape> = if messages.get_view(i) is .Some(m) { .Some(describe_shape(m, originals.get_cloned(i))) } else { .None }
+    LineageMismatch {
+        index
+        stored_digest: .Some(stored_hashes[i].clone())
+        incoming_digest: .Some(incoming_hashes[i].clone())
+        incoming_shape: shape
+        previous_digest: if i > 0 { .Some(stored_hashes[i - 1].clone()) } else { .None }
+        stored_count: cached.message_count
+        incoming_count: messages.len()
+        stored_block_count: if stored_blocks is .Some(b) { .Some(b.len()) } else { .None }
+        incoming_block_count: if incoming_blocks is .Some(b) { .Some(b.len()) } else { .None }
+        block_change: .Some(classify_block_change(stored_blocks, incoming_blocks))
+    }
+}
+
+priv fn short_digest(d: Option<str>) -> str {
+    match d {
+        .Some(x) => {
+            if x.len() > 12 {
+                let head: view str = x[0..12]
+                return head.to_owned()
+            }
+            x.clone()
+        }
+        .None => "—"
+    }
+}
+
+/// `formatLineageMismatch(mismatch)`.
+pub fn format_lineage_mismatch(m: LineageMismatch) -> Option<str> {
+    if m.index < 0 {
+        return .None
+    }
+    let trailing = if m.index == m.stored_count.to_i64() - 1 { " (trailing message only — the rest of the history matched)" } else { "" }
+    let shape = match m.incoming_shape {
+        .Some(sh) => "${sh.role}[${sh.blocks}] ${sh.bytes}B"
+        .None => "unknown"
+    }
+    let blocks = if m.stored_block_count is .Some(sb) && m.incoming_block_count is .Some(ib) {
+        let change = m.block_change ?? "unknown"
+        let suffix = if change != "unknown" { " ($change)" } else { "" }
+        ", stored $sb blocks -> incoming $ib blocks$suffix"
+    } else {
+        ", stored block hashes unavailable (session cached before 1.61.0)"
+    }
+    .Some("first mismatch at index ${m.index}$trailing: stored=${short_digest(m.stored_digest)} incoming=${short_digest(m.incoming_digest)}, incoming now $shape$blocks")
+}
+
+// --- Classification ---
+
+/// `MIN_STORED_FOR_COMPACTION`.
+pub const MIN_STORED_FOR_COMPACTION: u64 = 6
+/// `MIN_SUFFIX_FOR_COMPACTION`.
+pub const MIN_SUFFIX_FOR_COMPACTION: u64 = 2
+
+/// `verifyLineage(cached, messages, { compactionSurvival })` over the
+/// canonicalised client history.
+pub fn verify_lineage(cached: SessionState, messages: Vec<std.json.Value>, compaction_survival: bool) -> LineageResult {
+    let lm = lineage_messages(messages)
+    classify_history(cached, lm, messages, compaction_survival, true)
+}
+
+priv fn find_suffix_anchor_start(stored: Vec<str>, incoming: Vec<str>, suffix: u64) -> i64 {
+    if suffix == 0 || stored.is_empty() {
+        return -1
+    }
+    let last = stored[stored.len() - 1]
+    let i = incoming.len()
+    while i > 0 {
+        i -= 1
+        if incoming[i] == last {
+            return i.to_i64() - suffix.to_i64() + 1
+        }
+    }
+    -1
+}
+
+priv fn classify_history(cached: SessionState, messages: Vec<LineageMessage>, originals: Vec<std.json.Value>, compaction_survival: bool, may_regroup: bool) -> LineageResult {
+    let proof: str = if !cached.lineage_hash.is_empty() { cached.lineage_hash.clone() } else { cached.client_lineage_hash.clone() ?? "" }
+    if proof.is_empty() || cached.message_count == 0 {
+        return diverged(.Unverifiable)
+    }
+    let count = cached.message_count
+    let prefix_len = std.num.min(count, messages.len())
+    if compute_lineage_hash(messages.slice(0, prefix_len)) == proof {
+        if messages.len() <= count {
+            return diverged(.ReplayedRequest)
+        }
+        return LineageResult { verdict: .Continuation { session: cached.clone(), resume_from: count, resume_content_from: .None } }
+    }
+    let stored_hashes: Vec<str> = cached.message_hashes.clone() ?? []
+    if stored_hashes.is_empty() {
+        return diverged(.Unverifiable)
+    }
+    let incoming_hashes = compute_message_hashes(messages)
+    let prefix_overlap = measure_prefix_overlap(stored_hashes, incoming_hashes)
+
+    if may_regroup {
+        if align_regrouped_user_runs(cached, messages, incoming_hashes, prefix_overlap) is .Some(r) {
+            let inner = classify_history(r.0, messages, originals, compaction_survival, false)
+            return LineageResult { verdict: inner.verdict, regrouped: .Some(r.1) }
+        }
+    }
+
+    let suffix_overlap = measure_suffix_overlap(stored_hashes, incoming_hashes)
+    let suffix_start: i64 = if incoming_hashes.len() >= suffix_overlap { find_suffix_anchor_start(stored_hashes, incoming_hashes, suffix_overlap) } else { -1 }
+    let compaction_resume_from: i64 = suffix_start + suffix_overlap.to_i64()
+    if suffix_overlap >= MIN_SUFFIX_FOR_COMPACTION
+        && stored_hashes.len() >= MIN_STORED_FOR_COMPACTION
+        && suffix_start > 0
+        && compaction_resume_from < messages.len().to_i64() {
+        let stored_head = stored_hashes.len() - suffix_overlap
+        if suffix_start.to_u64() < stored_head && !compaction_survival {
+            return diverged(.Compaction)
+        }
+        return LineageResult { verdict: .Compaction { session: cached.clone(), resume_from: compaction_resume_from.to_u64(), suffix_overlap } }
+    }
+
+    // Append-only parallel tool results on the trailing stored slot.
+    let blocks_ok = cached.message_block_hashes is .Some(rows) && rows.len() == count
+    if count >= 1 && prefix_overlap == count - 1 && messages.len() >= count && blocks_ok {
+        let boundary = count - 1
+        if append_only_continuation(cached, messages[boundary], boundary) is .Some(from) {
+            return LineageResult { verdict: .Continuation { session: cached.clone(), resume_from: boundary, resume_content_from: .Some(from) } }
+        }
+    }
+
+    if prefix_overlap > 0 && suffix_overlap == 0 && messages.len() <= count {
+        let replacement = messages.len() - std.num.min(prefix_overlap, messages.len())
+        let all_user = true
+        for k in prefix_overlap..messages.len() {
+            if messages[k].role != "user" {
+                all_user = false
+            }
+        }
+        if replacement == 0 || (!may_regroup && replacement > 1) || !all_user {
+            return LineageResult { verdict: .Diverged {
+                reason: .UndoGap
+                prefix_overlap: .Some(prefix_overlap)
+                mismatch: .Some(describe_lineage_mismatch(cached, messages, originals, incoming_hashes))
+                detail: .None
+            } }
+        }
+        let rollback: Option<str> = if cached.sdk_message_uuids is .Some(u) && u.get_view(prefix_overlap - 1) is .Some(slot) && slot is .Some(id) && !id.is_empty() { .Some(id.clone()) } else { .None }
+        return LineageResult { verdict: .Undo { session: cached.clone(), prefix_overlap, rollback_uuid: rollback } }
+    }
+
+    if prefix_overlap > 0 && messages.len() > count {
+        return LineageResult { verdict: .Diverged {
+            reason: .ModifiedHistory
+            prefix_overlap: .Some(prefix_overlap)
+            mismatch: .Some(describe_lineage_mismatch(cached, messages, originals, incoming_hashes))
+            detail: .None
+        } }
+    }
+    LineageResult { verdict: .Diverged { reason: .UnrelatedHistory, prefix_overlap: .Some(prefix_overlap), mismatch: .None, detail: .None } }
+}
+
+/// The append-only tool-result check: the block index to resume from when
+/// the trailing stored user slot only gained new blocks.
+priv fn append_only_continuation(cached: SessionState, incoming: LineageMessage, boundary: u64) -> Option<u64> {
+    if incoming.role != "user" {
+        return .None
+    }
+    let .Some(items) = content_items(incoming) else {
+        return .None
+    }
+    let .Some(rows) = cached.message_block_hashes else {
+        return .None
+    }
+    let .Some(stored_view) = rows.get_view(boundary) else {
+        return .None
+    }
+    let stored = stored_view.to_owned()
+    let blocks = hashable_blocks(items)
+    let hashes = block_hashes_of(incoming)
+    let preserves = blocks.len() == items.len() && hashes.len() > stored.len() && is_prefix_of(stored, hashes)
+    if !preserves {
+        return .None
+    }
+    let seen: Set<str> = Set.new()
+    let stored_has_result = false
+    for k in 0..stored.len() {
+        let b = blocks[k]
+        if b.str_field("type") == .Some("tool_result") {
+            stored_has_result = true
+            if b.str_field("tool_use_id") is .Some(id) {
+                let _ = seen.insert(id)
+            }
+        }
+    }
+    for k in stored.len()..blocks.len() {
+        let b = blocks[k]
+        if b.str_field("type") != .Some("tool_result") {
+            if !stored_has_result {
+                return .None
+            }
+            continue
+        }
+        let .Some(id) = b.str_field("tool_use_id") else {
+            return .None
+        }
+        if !seen.insert(id) {
+            return .None
+        }
+    }
+    .Some(stored.len())
+}
+
+// --- Regrouped user messages ---
+
+/// `alignRegroupedUserRuns`: the stored session in incoming positions.
+priv fn align_regrouped_user_runs(cached: SessionState, messages: Vec<LineageMessage>, incoming_hashes: Vec<str>, from: u64) -> Option<(SessionState, RegroupedUserRuns)> {
+    let count = cached.message_count
+    let .Some(stored_hashes) = cached.message_hashes else {
+        return .None
+    }
+    let .Some(stored_blocks) = cached.message_block_hashes else {
+        return .None
+    }
+    if stored_hashes.len() != count || stored_blocks.len() != count {
+        return .None
+    }
+    let reminder = reminder_only_user_block()
+    let source: Vec<i64> = []
+    let blocks: Vec<Vec<str>> = []
+    for k in 0..from {
+        source.push(k.to_i64())
+        blocks.push(stored_blocks[k].clone())
+    }
+    let si = from
+    let ii = from
+    let runs: u64 = 0
+    while si < count && ii < messages.len() {
+        if stored_hashes[si] == incoming_hashes[ii] {
+            source.push(si.to_i64())
+            blocks.push(stored_blocks[si].clone())
+            si += 1
+            ii += 1
+            continue
+        }
+        let run: Option<(u64, u64, Vec<Vec<str>>)> = if messages[ii].role == "user" {
+            align_user_run(stored_blocks, si, messages, ii, reminder)
+        } else if is_reminder_only(stored_blocks[si], reminder) {
+            .Some((si + 1, ii, []))
+        } else {
+            .None
+        }
+        let .Some(r) = run else {
+            break
+        }
+        for h in r.2 {
+            source.push(-1)
+            blocks.push(h.clone())
+        }
+        si = r.0
+        ii = r.1
+        runs += 1
+    }
+    if runs == 0 || ii >= messages.len() {
+        return .None
+    }
+    let stored_uuids: Vec<Option<str>> = cached.sdk_message_uuids.clone() ?? []
+    let uuids: Vec<Option<str>> = []
+    for idx in source {
+        if idx < 0 {
+            uuids.push(.None)
+        } else {
+            uuids.push(stored_uuids.get_cloned(idx.to_u64()) ?? .None)
+        }
+    }
+    for k in si..stored_uuids.len() {
+        uuids.push(stored_uuids[k].clone())
+    }
+    let hashes: Vec<str> = incoming_hashes.slice(0, ii)
+    for k in si..count {
+        hashes.push(stored_hashes[k].clone())
+    }
+    for k in si..count {
+        blocks.push(stored_blocks[k].clone())
+    }
+    let session = cached.clone()
+    session.message_count = ii + count - si
+    session.message_hashes = .Some(hashes)
+    session.message_block_hashes = .Some(blocks)
+    session.sdk_message_uuids = .Some(uuids)
+    if si == count {
+        let proof = compute_lineage_hash(messages.slice(0, ii))
+        // An interrupted mapping withholds its SDK proof; keep that encoding.
+        if !cached.lineage_hash.is_empty() {
+            session.lineage_hash = proof
+        } else {
+            session.client_lineage_hash = .Some(proof)
+        }
+    }
+    .Some((session, RegroupedUserRuns { runs, stored_messages: si, incoming_messages: ii }))
+}
+
+/// `alignUserRun`: (storedEnd, incomingEnd, incoming block hashes).
+priv fn align_user_run(stored_blocks: Vec<Vec<str>>, stored_start: u64, messages: Vec<LineageMessage>, incoming_start: u64, reminder: str) -> Option<(u64, u64, Vec<Vec<str>>)> {
+    let run_end = incoming_start
+    while run_end < messages.len() && messages[run_end].role == "user" {
+        run_end += 1
+    }
+    if run_end == messages.len() {
+        return .None
+    }
+    let incoming_blocks: Vec<Vec<str>> = []
+    let content: Vec<str> = []
+    let boundaries: Vec<u64> = []
+    for k in incoming_start..run_end {
+        let m = messages[k]
+        if content_items(m) is .Some(items) && hashable_blocks(items).len() != items.len() {
+            return .None
+        }
+        let hashes = block_hashes_of(m)
+        if hashes.is_empty() {
+            return .None
+        }
+        for h in hashes {
+            if h != reminder {
+                content.push(h.clone())
+            }
+        }
+        incoming_blocks.push(hashes)
+        boundaries.push(content.len())
+    }
+    let matched: u64 = 0
+    let stored_end = stored_start
+    while stored_end < stored_blocks.len() {
+        let stored = stored_blocks[stored_end]
+        if matched == content.len() {
+            if is_reminder_only(stored, reminder) {
+                stored_end += 1
+                continue
+            }
+            break
+        }
+        if stored.is_empty() {
+            return .None
+        }
+        for h in stored {
+            if h == reminder {
+                continue
+            }
+            if matched >= content.len() || content[matched] != h {
+                return .None
+            }
+            matched += 1
+        }
+        stored_end += 1
+    }
+    if matched == content.len() {
+        return .Some((stored_end, run_end, incoming_blocks))
+    }
+    for at in 0..boundaries.len() {
+        if boundaries[at] == matched {
+            return .Some((stored_end, incoming_start + at + 1, incoming_blocks.slice(0, at + 1)))
+        }
+    }
+    .None
+}
+
+// --- SDK UUID bookkeeping ---
+
+/// `withClientAssistantUuid(existing, clientMessageCount, uuid)`.
+pub fn with_client_assistant_uuid(existing: Vec<Option<str>>, client_message_count: u64, uuid: Option<str>) -> Vec<Option<str>> {
+    let next = existing.slice(0, std.num.min(existing.len(), client_message_count + 1))
+    next.reserve(client_message_count + 1)
+    while next.len() < client_message_count {
+        next.push(.None)
+    }
+    let value: Option<str> = if uuid is .Some(u) && !u.is_empty() { .Some(u.clone()) } else { .None }
+    if next.len() > client_message_count {
+        next.truncate(client_message_count)
+    }
+    next.push(value)
+    next
+}
+
+/// `reconcileReturnedSessionUuids(...)`.
+pub fn reconcile_returned_session_uuids(existing: Vec<Option<str>>, client_message_count: u64, current_assistant_uuid: Option<str>, resume_session_id: Option<str>, returned_session_id: Option<str>) -> Vec<Option<str>> {
+    let resumed = resume_session_id ?? ""
+    let returned = returned_session_id ?? ""
+    if resumed.is_empty() || returned.is_empty() || returned == resumed {
+        return existing.clone()
+    }
+    let next = existing.slice(0, std.num.min(existing.len(), client_message_count))
+    next.reserve(client_message_count + 1)
+    while next.len() < client_message_count {
+        next.push(.None)
+    }
+    next.push(current_assistant_uuid.clone())
+    next
+}
+
+/// `inheritSdkUuids(cached, lineage, incoming)`.
+pub fn inherit_sdk_uuids(cached: SessionState, verdict: LineageVerdict, incoming: Vec<LineageMessage>) -> Vec<Option<str>> {
+    let stored: Vec<Option<str>> = cached.sdk_message_uuids.clone() ?? []
+    match verdict {
+        .Diverged { .. } => []
+        .Undo { prefix_overlap, .. } => stored.slice(0, std.num.min(prefix_overlap, stored.len()))
+        .Continuation { resume_content_from, .. } => {
+            if resume_content_from.is_some() {
+                stored.slice(0, std.num.min(incoming.len(), stored.len()))
+            } else {
+                stored
+            }
+        }
+        .Compaction { resume_from, suffix_overlap, .. } => {
+            let next: Vec<Option<str>> = []
+            for _ in 0..incoming.len() {
+                next.push(.None)
+            }
+            let stored_hashes: Vec<str> = cached.message_hashes.clone() ?? []
+            let suffix_start_stored = if stored_hashes.len() > suffix_overlap { stored_hashes.len() - suffix_overlap } else { 0 }
+            let suffix_start_incoming = resume_from - suffix_overlap
+            let prefix = std.num.min(measure_prefix_overlap(stored_hashes, compute_message_hashes(incoming)), std.num.min(suffix_start_incoming, suffix_start_stored))
+            for k in 0..prefix {
+                next[k] = stored.get_cloned(k) ?? .None
+            }
+            for j in 0..suffix_overlap {
+                next[suffix_start_incoming + j] = stored.get_cloned(suffix_start_stored + j) ?? .None
+            }
+            if incoming.get_view(resume_from) is .Some(m) && m.role == "assistant" {
+                next[resume_from] = stored.get_cloned(cached.message_count) ?? .None
+            }
+            next
+        }
+    }
+}
+
+// --- JSON view of a result (for logs and comparison with Meridian) ---
+
+/// The result as the object `verifyLineage` returns.
+pub fn LineageResult.to_json(r: LineageResult) -> Json {
+    let o: JsMap<Json> = JsMap.new()
+    match r.verdict {
+        .Continuation { session, resume_from, resume_content_from } => {
+            o.set("type", .Str("continuation"))
+            o.set("session", session.to_json())
+            o.set("resumeFrom", .Num(resume_from.to_f64()))
+            if resume_content_from is .Some(c) {
+                o.set("resumeContentFrom", .Num(c.to_f64()))
+            }
+        }
+        .Compaction { session, resume_from, suffix_overlap } => {
+            o.set("type", .Str("compaction"))
+            o.set("session", session.to_json())
+            o.set("resumeFrom", .Num(resume_from.to_f64()))
+            o.set("suffixOverlap", .Num(suffix_overlap.to_f64()))
+        }
+        .Undo { session, prefix_overlap, rollback_uuid } => {
+            o.set("type", .Str("undo"))
+            o.set("session", session.to_json())
+            o.set("prefixOverlap", .Num(prefix_overlap.to_f64()))
+            if rollback_uuid is .Some(u) {
+                o.set("rollbackUuid", .Str(u.clone()))
+            }
+        }
+        .Diverged { reason, prefix_overlap, mismatch, detail } => {
+            o.set("type", .Str("diverged"))
+            o.set("reason", .Str(reason.name()))
+            if prefix_overlap is .Some(p) {
+                o.set("prefixOverlap", .Num(p.to_f64()))
+            }
+            if mismatch is .Some(m) {
+                o.set("mismatch", mismatch_json(m))
+            }
+            if detail is .Some(d) {
+                o.set("detail", .Str(d.clone()))
+            }
+        }
+    }
+    if r.regrouped is .Some(g) {
+        let rg: JsMap<Json> = JsMap.new()
+        rg.set("runs", .Num(g.runs.to_f64()))
+        rg.set("storedMessages", .Num(g.stored_messages.to_f64()))
+        rg.set("incomingMessages", .Num(g.incoming_messages.to_f64()))
+        o.set("regrouped", .Obj(rg))
+    }
+    .Obj(o)
+}
+
+priv fn mismatch_json(m: LineageMismatch) -> Json {
+    let o: JsMap<Json> = JsMap.new()
+    o.set("index", .Num(m.index.to_f64()))
+    o.set("storedCount", .Num(m.stored_count.to_f64()))
+    o.set("incomingCount", .Num(m.incoming_count.to_f64()))
+    if m.stored_digest is .Some(d) {
+        o.set("storedDigest", .Str(d.clone()))
+    }
+    if m.incoming_digest is .Some(d) {
+        o.set("incomingDigest", .Str(d.clone()))
+    }
+    if m.incoming_shape is .Some(sh) {
+        let s: JsMap<Json> = JsMap.new()
+        s.set("role", .Str(sh.role.clone()))
+        s.set("blocks", .Str(sh.blocks.clone()))
+        s.set("bytes", .Num(sh.bytes.to_f64()))
+        o.set("incomingShape", .Obj(s))
+    }
+    if m.previous_digest is .Some(d) {
+        o.set("previousDigest", .Str(d.clone()))
+    }
+    if m.stored_block_count is .Some(n) {
+        o.set("storedBlockCount", .Num(n.to_f64()))
+    }
+    if m.incoming_block_count is .Some(n) {
+        o.set("incomingBlockCount", .Num(n.to_f64()))
+    }
+    if m.block_change is .Some(c) {
+        o.set("blockChange", .Str(c.clone()))
+    }
+    .Obj(o)
+}

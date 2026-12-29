@@ -250,3 +250,43 @@ pub fn process_incarnation_is_dead(host: HostIdentity, owner: ProcessIncarnation
 pub fn process_incarnation_predates_boot(host: HostIdentity, owner: ProcessIncarnation) -> bool {
     host.local_boot is .Some(b) && owner.host_id == b.host_id && owner.boot_id != b.boot_id
 }
+
+/// The seconds field of `sysctl -n kern.boottime`
+/// (`{ sec = 1767000000, usec = 12345 } ...`).
+pub fn parse_kern_boottime_sec(out: str) -> Option<u64> {
+    let .Some(at) = (try out.find("sec = ")).ok() else {
+        return .None
+    }
+    let i = at + 6
+    let v: u64 = 0
+    let digits: u64 = 0
+    while i < out.len() && out.byte(i) >= '0' && out.byte(i) <= '9' {
+        v = v * 10 + (out.byte(i) - '0').to_u64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 { .None } else { .Some(v) }
+}
+
+/// `currentBootTimeMs()`: `Date.now() - os.uptime() * 1000`. On macOS libuv
+/// reports uptime as whole seconds since `kern.boottime`; on Linux it reads
+/// `/proc/uptime`. `.None` when neither is available.
+pub fn current_boot_time_ms(now_ms: f64) -> Option<f64> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    match std.os.target() {
+        .MacOs => {
+            let out = run_probe("/usr/sbin/sysctl", ["-n", "kern.boottime"]) ?? ""
+            let .Some(boot_sec) = parse_kern_boottime_sec(out) else {
+                return .None
+            }
+            let now_sec = (now_ms / 1000.0).trunc()
+            .Some(now_ms - (now_sec - boot_sec.to_f64()) * 1000.0)
+        }
+        .Linux => {
+            let text = std.sys.Fs.read_text("/proc/uptime") ?? ""
+            let first = text.split(" ").get_cloned(0) ?? ""
+            let up = std.num.parse_f64(first.trim()) ?? -1.0
+            if up < 0.0 { .None } else { .Some(now_ms - up * 1000.0) }
+        }
+        _ => .None
+    }
+}

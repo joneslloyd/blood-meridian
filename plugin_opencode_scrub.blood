@@ -1,0 +1,280 @@
+namespace blood_meridian.plugins
+
+// Native port of `@rynfar/meridian-plugin-opencode-scrub` 0.2.0
+// (`dist/index.js` and `dist/scrub.js`), by Trevor Walker, MIT licence:
+// https://github.com/rynfar/meridian-plugin-opencode-scrub. The licence
+// notice is reproduced in docs/plugins.md.
+//
+// Each regular expression of `scrubOpencodeFingerprints` is matched by hand
+// with JavaScript semantics: leftmost match, `String.prototype.replace` with
+// a non-global pattern replaces only the first match, greedy `[^\n]*` stops
+// at the first newline, and lazy `[\s\S]*?` takes the earliest closing
+// literal. Every anchor is ASCII, so byte offsets in UTF-8 agree with
+// JavaScript's UTF-16 offsets on where each match starts and ends.
+
+/// The package name the native registry selects this port by.
+pub const OPENCODE_SCRUB_PACKAGE: str = "@rynfar/meridian-plugin-opencode-scrub"
+
+/// The `name` the plugin's default export declares.
+pub const OPENCODE_SCRUB_NAME: str = "opencode-scrub"
+
+/// The `version` the default export declares. Package 0.2.0 still reports
+/// "0.1.0" here (fixed upstream in 0.2.3); the /plugins page shows this.
+pub const OPENCODE_SCRUB_VERSION: str = "0.1.0"
+
+/// The `description` the default export declares.
+pub const OPENCODE_SCRUB_DESCRIPTION: str = "Strip opencode-identifying fingerprints from the system prompt before it reaches Claude"
+
+priv const OPENCODE_IDENTITY: str = "You are OpenCode, the best coding agent on the planet."
+priv const FEEDBACK_START: str = "If the user asks for help or wants to give feedback"
+priv const FEEDBACK_END: str = "github.com/anomalyco/opencode"
+priv const DOCS_START: str = "When the user directly asks about OpenCode"
+priv const DOCS_END: str = "opencode.ai/docs"
+priv const OBJECTIVITY_BRAND: str = "It is best for the user if OpenCode honestly applies"
+priv const OMO_IDENTITY: str = "You are \"Sisyphus\""
+priv const OMO_FROM: str = "from OhMyOpenCode."
+priv const OMO_ENV_OPEN: str = "<omo-env>"
+priv const OMO_ENV_CLOSE: str = "</omo-env>"
+priv const POWERED_BY: str = "You are powered by the model named "
+priv const ENV_PREAMBLE: str = "\nHere is some useful information about the environment you are running in:\n<env>"
+priv const ENV_CLOSE: str = "</env>\n"
+priv const BRAND: str = "OpenCode"
+priv const GENERIC_IDENTITY: str = "You are an expert coding assistant. You help users with software engineering tasks by reading files, executing commands, editing code, and writing new files.\n"
+priv const GENERIC_OBJECTIVITY: str = "It is best for the user if the assistant honestly applies"
+
+/// `scrubOpencodeFingerprints(systemPrompt)` (scrub.js).
+pub fn scrub_opencode_fingerprints(prompt: str) -> str {
+    if prompt.is_empty() {
+        return ""
+    }
+    let s = replace_span(prompt, identity_line(prompt), GENERIC_IDENTITY)
+    s = replace_span(s, lazy_block_to_line_end(s, FEEDBACK_START, FEEDBACK_END), "")
+    s = replace_span(s, lazy_block_to_line_end(s, DOCS_START, DOCS_END), "")
+    s = replace_span(s, literal_span(s, OBJECTIVITY_BRAND), GENERIC_OBJECTIVITY)
+    s = replace_span(s, omo_identity_line(s), "")
+    s = replace_span(s, omo_env_block(s), "")
+    s = replace_span(s, powered_by_line(s), "")
+    s = replace_span(s, env_block(s), "\n")
+    s = replace_brand_tokens(s)
+    s = collapse_blank_runs(s)
+    trim_end_js(s)
+}
+
+/// The plugin's default export, as a Blood transform.
+pub fn opencode_scrub_transform() -> blood_meridian.adapters.Transform {
+    blood_meridian.adapters.Transform {
+        name: OPENCODE_SCRUB_NAME,
+        description: .Some(OPENCODE_SCRUB_DESCRIPTION),
+        version: .Some(OPENCODE_SCRUB_VERSION),
+        adapters: .Some(["opencode"]),
+        on_request: .Some(opencode_scrub_on_request),
+    }
+}
+
+/// `onRequest(ctx)` (index.js): an absent or empty system context, or one
+/// the scrub leaves unchanged, passes through as the same context.
+priv fn opencode_scrub_on_request(ctx: blood_meridian.adapters.RequestContext) -> Result<blood_meridian.adapters.RequestContext, str> {
+    let .Some(system) = ctx.system_context else { return .Ok(ctx.clone()) }
+    if system.is_empty() {
+        return .Ok(ctx.clone())
+    }
+    let scrubbed = scrub_opencode_fingerprints(system)
+    if scrubbed == system {
+        return .Ok(ctx.clone())
+    }
+    let next = ctx.clone()
+    next.system_context = .Some(scrubbed)
+    .Ok(next)
+}
+
+/// A matched byte range `[start, end)`.
+@derive(Copy, Eq, Show)
+priv struct Span {
+    start: u64
+    end: u64
+}
+
+priv fn replace_span(s: str, span: Option<Span>, with: str) -> str {
+    let .Some(m) = span else { return s.clone() }
+    let out: str = ""
+    out.push(s[0..m.start])
+    out.push(with)
+    out.push(s[m.end..])
+    out
+}
+
+/// Byte offset of `want` in `s` at or after `from`.
+priv fn find_at(s: str, want: str, from: u64) -> Option<u64> {
+    if from > s.len() {
+        return .None
+    }
+    let at = s.find_from(want, from) catch {
+        NotFound { .. } => return .None,
+    }
+    .Some(at)
+}
+
+/// The end of `\n+` starting at `at`, or `.None` when `s[at]` is not `\n`.
+priv fn newline_run_end(s: str, at: u64) -> Option<u64> {
+    if at >= s.len() || s.byte(at) != '\n' {
+        return .None
+    }
+    let i = at
+    while i < s.len() && s.byte(i) == '\n' {
+        i += 1
+    }
+    .Some(i)
+}
+
+/// `[^\n]*\n+` from `at`: the greedy run reaches the first newline, which
+/// must exist.
+priv fn rest_of_line_and_newlines(s: str, at: u64) -> Option<u64> {
+    let .Some(nl) = find_at(s, "\n", at) else { return .None }
+    newline_run_end(s, nl)
+}
+
+/// `/You are OpenCode, the best coding agent on the planet\.[^\n]*\n+/`.
+priv fn identity_line(s: str) -> Option<Span> {
+    loop (from: u64 = 0) {
+        let .Some(at) = find_at(s, OPENCODE_IDENTITY, from) else { break .None }
+        if rest_of_line_and_newlines(s, at + OPENCODE_IDENTITY.len()) is .Some(end) {
+            break .Some(Span { start: at, end })
+        }
+        continue(at + 1)
+    }
+}
+
+/// `/<start>[\s\S]*?<end>[^\n]*\n+/`: the lazy gap tries each later
+/// `<end>`, but every later one fails too once the first finds no newline
+/// after it, so each start needs only its first `<end>`.
+priv fn lazy_block_to_line_end(s: str, start: str, end: str) -> Option<Span> {
+    loop (from: u64 = 0) {
+        let .Some(at) = find_at(s, start, from) else { break .None }
+        if find_at(s, end, at + start.len()) is .Some(e) {
+            if rest_of_line_and_newlines(s, e + end.len()) is .Some(stop) {
+                break .Some(Span { start: at, end: stop })
+            }
+        }
+        continue(at + 1)
+    }
+}
+
+priv fn literal_span(s: str, lit: str) -> Option<Span> {
+    let .Some(at) = find_at(s, lit, 0) else { return .None }
+    .Some(Span { start: at, end: at + lit.len() })
+}
+
+/// `/You are "Sisyphus"[^\n]*from OhMyOpenCode\.[^\n]*\n+/`: the marker
+/// must sit on the same line, and that line must end in a newline.
+priv fn omo_identity_line(s: str) -> Option<Span> {
+    loop (from: u64 = 0) {
+        let .Some(at) = find_at(s, OMO_IDENTITY, from) else { break .None }
+        let body = at + OMO_IDENTITY.len()
+        if find_at(s, "\n", body) is .Some(nl) {
+            if find_at(s, OMO_FROM, body) is .Some(f) && f + OMO_FROM.len() <= nl {
+                break .Some(Span { start: at, end: newline_run_end(s, nl) ?? nl + 1 })
+            }
+        }
+        continue(at + 1)
+    }
+}
+
+/// `/<omo-env>[\s\S]*?<\/omo-env>\n*/`.
+priv fn omo_env_block(s: str) -> Option<Span> {
+    let .Some(at) = find_at(s, OMO_ENV_OPEN, 0) else { return .None }
+    let .Some(close) = find_at(s, OMO_ENV_CLOSE, at + OMO_ENV_OPEN.len()) else { return .None }
+    let after = close + OMO_ENV_CLOSE.len()
+    .Some(Span { start: at, end: newline_run_end(s, after) ?? after })
+}
+
+/// `/You are powered by the model named [^\n]+\n/`: at least one character,
+/// then exactly one newline.
+priv fn powered_by_line(s: str) -> Option<Span> {
+    loop (from: u64 = 0) {
+        let .Some(at) = find_at(s, POWERED_BY, from) else { break .None }
+        let body = at + POWERED_BY.len()
+        if find_at(s, "\n", body) is .Some(nl) && nl > body {
+            break .Some(Span { start: at, end: nl + 1 })
+        }
+        continue(at + 1)
+    }
+}
+
+/// `/\nHere is some useful information about the environment you are
+/// running in:\n<env>[\s\S]*?<\/env>\n/`: the lazy gap ends at the first
+/// `</env>` that a newline follows.
+priv fn env_block(s: str) -> Option<Span> {
+    let .Some(at) = find_at(s, ENV_PREAMBLE, 0) else { return .None }
+    let .Some(close) = find_at(s, ENV_CLOSE, at + ENV_PREAMBLE.len()) else { return .None }
+    .Some(Span { start: at, end: close + ENV_CLOSE.len() })
+}
+
+/// A JavaScript `\w` character (ASCII only without the `u` flag). Bytes of
+/// a multi-byte UTF-8 character are never word characters, as the UTF-16
+/// units they encode are not.
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// `.replace(/\bOpenCode\b/g, "the assistant")`.
+priv fn replace_brand_tokens(s: str) -> str {
+    let out: str = ""
+    let copied: u64 = 0
+    let from: u64 = 0
+    while find_at(s, BRAND, from) is .Some(at) {
+        let end = at + BRAND.len()
+        let left = at == 0 || !is_word_byte(s.byte(at - 1))
+        let right = end == s.len() || !is_word_byte(s.byte(end))
+        if left && right {
+            out.push(s[copied..at])
+            out.push("the assistant")
+            copied = end
+            from = end
+        } else {
+            from = at + 1
+        }
+    }
+    out.push(s[copied..])
+    out
+}
+
+/// `.replace(/\n{3,}/g, "\n\n")`.
+priv fn collapse_blank_runs(s: str) -> str {
+    let out: str = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '\n' {
+            i += 1
+            continue
+        }
+        let end = newline_run_end(s, i) ?? i + 1
+        if end - i >= 3 {
+            out.push(s[copied..i])
+            out.push("\n\n")
+            copied = end
+        }
+        i = end
+    }
+    out.push(s[copied..])
+    out
+}
+
+/// `.replace(/\s+$/, "")`: drops trailing JavaScript whitespace.
+priv fn trim_end_js(s: str) -> str {
+    let i: u64 = 0
+    let run_start = s.len()
+    while i < s.len() {
+        let n = blood_meridian.adapters.js_space_len_at(s, i)
+        if n == 0 {
+            i += std.text.decode_char(s, i).len
+            run_start = s.len()
+            continue
+        }
+        if run_start == s.len() {
+            run_start = i
+        }
+        i += n
+    }
+    s[0..run_start].clone()
+}

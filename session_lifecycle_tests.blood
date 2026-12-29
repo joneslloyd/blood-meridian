@@ -1,0 +1,273 @@
+namespace blood_meridian.session
+
+// Ports of upstream/src/__tests__/session-lifecycle.test.ts against real
+// temporary directories. `SessionEnv.Test` is the injected `now`
+// (`options.now`); graces are 0 as in upstream's `beforeEach`.
+
+priv fn lifecycle_in(dir: str, options: LifecycleOptions) -> Lifecycle needs { SessionEnv, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    Lifecycle.open(LifecycleSettings { dir: dir.clone(), options: options.clone(), lock_retry_ms: 1 }, LockContext.capture(.None))
+}
+
+priv fn zero_grace() -> LifecycleOptions {
+    LifecycleOptions { prepared_grace_ms: 0.0, retired_grace_ms: 0.0 }
+}
+
+/// A valid SDK session ID derived from a readable name.
+priv fn uuid_for(name: str) -> str {
+    let h = sha256_hex(name)
+    "${h[0..8]}-${h[8..12]}-4${h[13..16]}-8${h[17..20]}-${h[20..32]}"
+}
+
+priv fn loc(dir: str, id: str) -> TranscriptLocator {
+    TranscriptLocator { session_id: uuid_for(id), config_dir: std.path.join(dir, "config"), project_dir: .Some(std.path.join(dir, "project")) }
+}
+
+priv fn state_in(dir: str, key: str) -> str needs { std.sys.Fs } {
+    let s = read_sidecar(std.path.join(dir, SIDECAR_NAME)) ?? Sidecar.empty()
+    if s.resources.get_view(key) is .Some(r) {
+        return obj_str(r, "state") ?? ""
+    }
+    "<absent>"
+}
+
+priv fn field_in(dir: str, key: str, f: str) -> str needs { std.sys.Fs } {
+    let s = read_sidecar(std.path.join(dir, SIDECAR_NAME)) ?? Sidecar.empty()
+    if s.resources.get_view(key) is .Some(r) && r.get_view(f) is .Some(v) {
+        return stringify(v)
+    }
+    "<undefined>"
+}
+
+priv fn error_text(r: Result<(), LifecycleError>) -> str {
+    match r {
+        .Ok(_) => "ok"
+        .Err(e) => e.why.clone()
+    }
+}
+
+priv fn backlog_error(r: Result<(), LifecycleError>) -> bool {
+    r is .Err(LifecycleError { kind: .Backlog, .. })
+}
+
+test "session-lifecycle.test.ts: registers a legacy live transcript and safely revives only pre-delete states" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-life")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(std.path.join(dir, "config"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "project"))?
+        SessionEnv.TestControl.set_now(10000.0)
+        let l = lifecycle_in(dir, zero_grace())
+        // Meridian updates the caller's locator in place (`Object.assign`);
+        // here the exact locator is returned and passed on.
+        let source = l.register_live_transcript(loc(dir, "legacy-source"))?
+        let key = transcript_resource_key(source)
+        assert state_in(dir, key) == "live"
+        let slow = lifecycle_in(dir, LifecycleOptions { prepared_grace_ms: 0.0, retired_grace_ms: 100.0 })
+        slow.abandon_fork(source)?
+        assert field_in(dir, key, "nextAttemptAt") == "10100"
+        let _ = l.register_live_transcript(source)?
+        assert state_in(dir, key) == "live"
+        assert field_in(dir, key, "nextAttemptAt") == "<undefined>"
+        l.abandon_fork(source)?
+        let gc = l.run_gc([], .InProcess)?
+        // Nothing on disk: the in-process deleter reports the transcript absent.
+        assert gc.not_found == 1
+        assert state_in(dir, key) == "deleted"
+        assert error_text(unit_of(move try l.register_live_transcript(source))).contains("from state deleted")
+        let prepared = loc(dir, "prepared-registration")
+        let pkey = transcript_resource_key(l.prepare_fork(prepared, false)?)
+        assert state_in(dir, pkey) == "prepared"
+        let _ = l.register_live_transcript(prepared)?
+        assert state_in(dir, pkey) == "live"
+    }
+}
+
+priv fn unit_of(move r: Result<TranscriptLocator, LifecycleError>) -> Result<(), LifecycleError> {
+    match move r {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+test "session-lifecycle.test.ts: requires preallocation and separately bounds backlog and total ownership" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-life")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let l = lifecycle_in(dir, zero_grace())
+        assert error_text(try l.commit_fork(loc(dir, "unknown"))).contains("was not prepared")
+        let bounded = lifecycle_in(dir, LifecycleOptions { prepared_grace_ms: 0.0, retired_grace_ms: 0.0, max_pending: 1 })
+        let _ = bounded.prepare_fork(loc(dir, "prepared-backlog"), false)?
+        assert backlog_error(unit_of(move try bounded.prepare_fork(loc(dir, "second-prepared"), false)))
+        let _ = bounded.register_live_transcript(loc(dir, "healthy-live"))?
+        let owned = lifecycle_in(dir, LifecycleOptions { prepared_grace_ms: 0.0, retired_grace_ms: 0.0, max_pending: 2, max_owned: .Some(3) })
+        let first = loc(dir, "first-owned")
+        let exact = owned.prepare_fork(first, false)?
+        owned.commit_fork(exact)?
+        assert backlog_error(unit_of(move try owned.register_live_transcript(loc(dir, "second-owned"))))
+    }
+}
+
+test "session-lifecycle.test.ts: commits a prepared fork only with its exact generation" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-life")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let l = lifecycle_in(dir, zero_grace())
+        let fork = loc(dir, "fork")
+        let exact = l.prepare_fork(fork, false)?
+        assert exact.lifecycle_generation is .Some(g) && g.starts_with("r:")
+        assert error_text(try l.commit_fork(fork)).contains("stale or missing lifecycle generation")
+        l.commit_fork(exact)?
+        assert state_in(dir, transcript_resource_key(exact)) == "live"
+    }
+}
+
+test "session-lifecycle.test.ts: makes durable SDK writer leases exclusive across requests and proxies" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-life")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let l = lifecycle_in(dir, zero_grace())
+        let other = lifecycle_in(dir, zero_grace())
+        let exact = l.register_live_transcript(loc(dir, "writer"))?
+        let lease = l.acquire_active_transcript_lease([exact.clone()])?
+        let second = try other.acquire_active_transcript_lease([exact.clone()])
+        assert match second {
+            .Ok(_) => false
+            .Err(e) => e.why.contains("already has an active SDK writer")
+        }
+        let inc = l.ctx.host.current ?? ProcessIncarnation { pid: 1, host_id: "", boot_id: "", start_id: "", start_id_kind: "" }
+        l.attach_active_transcript_executor(lease, inc.clone(), true)?
+        let key = transcript_resource_key(exact)
+        assert field_in(dir, key, "activeLeases").contains("\"executorRecoverable\":true")
+        l.release_joined_transcript_lease(lease)?
+        assert field_in(dir, key, "activeLeases") == "<undefined>"
+        let again = other.acquire_active_transcript_lease([exact])?
+        other.release_active_transcript_lease(again)?
+    }
+}
+
+test "session-lifecycle.test.ts: blocks cross-process deletion while a durable writer lease is active" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-life")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let l = lifecycle_in(dir, zero_grace())
+        let exact = l.register_live_transcript(loc(dir, "leased"))?
+        let lease = l.acquire_active_transcript_lease([exact.clone()])?
+        l.abandon_fork(exact)?
+        let gc = l.run_gc([], .InProcess)?
+        assert gc.deleted == 0 && gc.not_found == 0
+        assert gc.deferred == 1
+        assert state_in(dir, transcript_resource_key(exact)) == "retired"
+        l.release_active_transcript_lease(lease)?
+        let after = l.run_gc([], .InProcess)?
+        assert after.not_found == 1
+    }
+}
+
+test "session-lifecycle.test.ts: keeps current and previous pins and deletes only retired forks" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-life")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let config = std.path.join(dir, "config")
+        let project = std.path.join(dir, "project")
+        std.sys.Fs.make_dir_all(project)?
+        let l = lifecycle_in(dir, zero_grace())
+        let current = l.register_live_transcript(loc(dir, "11111111-1111-4111-8111-111111111111"))?
+        let previous = l.register_live_transcript(loc(dir, "22222222-2222-4222-8222-222222222222"))?
+        let fork = l.prepare_fork(loc(dir, "33333333-3333-4333-8333-333333333333"), false)?
+        // The fork's transcript exists on disk where the SDK keeps it.
+        let pdir = std.path.join(std.path.join(config, "projects"), sdk_project_dir_name(std.sys.Fs.resolve(project)?))
+        std.sys.Fs.make_dir_all(pdir)?
+        std.sys.write_text(std.path.join(pdir, "${fork.session_id}.jsonl"), "{}\n")?
+        l.abandon_fork(fork)?
+        let gc = l.run_gc([current.clone(), previous.clone()], .InProcess)?
+        assert gc.deleted == 1
+        assert state_in(dir, transcript_resource_key(current)) == "live"
+        assert state_in(dir, transcript_resource_key(previous)) == "live"
+        assert state_in(dir, transcript_resource_key(fork)) == "deleted"
+        assert !(std.sys.Fs.exists(std.path.join(pdir, "${fork.session_id}.jsonl"))?)
+    }
+}
+
+test "session-lifecycle.test.ts: never lets a delayed publisher recreate a deleted locator after tombstone pruning" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-life")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let l = lifecycle_in(dir, zero_grace())
+        let fork = l.prepare_fork(loc(dir, "late-publisher"), false)?
+        l.abandon_fork(fork)?
+        let _ = l.run_gc([], .InProcess)?
+        let published = try l.publish_pinned_transcript(fork, false) { => Option<str>.Some("p:gen") }
+        assert match published {
+            .Ok(_) => false
+            .Err(e) => e.why.contains("from state deleted")
+        }
+    }
+}
+
+test "session-lifecycle.test.ts: a refused mapping CAS restores the publication lease" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-life")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let l = lifecycle_in(dir, zero_grace())
+        let target = l.prepare_fork(loc(dir, "publication"), true)?
+        let key = transcript_resource_key(target)
+        let before = std.sys.Fs.read_text(std.path.join(dir, SIDECAR_NAME))?
+        assert before.contains("\"purpose\":\"publication\"")
+        let refused = l.publish_pinned_transcript(target, false) { => Option<str>.None }?
+        assert refused.0.is_none()
+        assert std.sys.Fs.read_text(std.path.join(dir, SIDECAR_NAME))? == before
+        let accepted = l.publish_pinned_transcript(target, false) { => Option<str>.Some("p:gen") }?
+        assert accepted.0 == .Some("p:gen")
+        assert accepted.1 == (target.lifecycle_generation ?? "")
+        assert state_in(dir, key) == "live"
+        assert field_in(dir, key, "activeLeases") == "<undefined>"
+    }
+}
+
+test "session-lifecycle.test.ts: backs off failures and retries deterministically (on disk)" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-life")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        SessionEnv.TestControl.set_now(10000.0)
+        let l = lifecycle_in(dir, LifecycleOptions { prepared_grace_ms: 0.0, retired_grace_ms: 0.0, retry_base_ms: 100.0, retry_max_ms: 1000.0 })
+        let fork = l.prepare_fork(TranscriptLocator { session_id: "not-a-uuid", config_dir: std.path.join(dir, "config") }, false)?
+        l.abandon_fork(fork)?
+        let gc = l.run_gc([], .InProcess)?
+        assert gc.failed == 1
+        let key = transcript_resource_key(fork)
+        assert state_in(dir, key) == "retired"
+        assert field_in(dir, key, "attempts") == "1"
+        assert field_in(dir, key, "nextAttemptAt") == "10100"
+        assert field_in(dir, key, "lastError").contains("Invalid sessionId")
+    }
+}
+
+test "sessionLifecycle.ts: the lifecycle lock times out behind a live holder and leaves no residue" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Test } {
+        let t = std.r#test.TempDir.with_prefix("bm-life")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let holder = lifecycle_in(dir, zero_grace())
+        let lock = holder.acquire_lock()?
+        let text = std.sys.Fs.read_text(lock.path)?
+        assert text.starts_with("{\"pid\":") && text.ends_with("\n")
+        let waiter = Lifecycle.open(LifecycleSettings { dir: dir.clone(), lock_wait_ms: 60, lock_retry_ms: 5 }, LockContext.capture(.None))
+        let r = try waiter.commit_fork(loc(dir, "x"))
+        assert r is .Err(LifecycleError { kind: .Lock, .. })
+        holder.release_lock(lock)
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(dir)? {
+            names.push(e.name.clone())
+        }
+        assert names.is_empty()
+    }
+}

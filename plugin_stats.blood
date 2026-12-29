@@ -1,0 +1,151 @@
+namespace blood_meridian.plugins
+
+// Port of src/proxy/plugins/stats.ts. Upstream keeps one process-wide map;
+// here the table is a value the server owns and passes to the metered
+// runners (plugin_runtime.blood). Only plugins the loader registered are
+// tracked: adapter built-ins flow through the same pipeline unmetered.
+
+/// `HookStats`.
+@derive(Copy, Show)
+pub struct HookStats {
+    pub invocations: u64 = 0
+    pub errors: u64 = 0
+    /// Accumulated milliseconds of successful calls.
+    pub total_ms: f64 = 0.0
+}
+
+/// `PluginStats.lastError`.
+@derive(Eq, Show)
+pub struct LastError {
+    pub hook: str
+    pub message: str
+    /// `Date.now()` of the failure.
+    pub at: u64
+}
+
+/// `PluginStats`: per-hook counters in first-use order.
+@derive(Show)
+pub struct PluginStats {
+    pub hooks: Vec<(str, HookStats)> = []
+    pub last_invoked_at: Option<u64> = .None
+    pub last_error: Option<LastError> = .None
+}
+
+/// The stats of every registered plugin.
+@derive(Show)
+pub struct PluginStatsTable {
+    priv names: Vec<str> = []
+    priv stats: Vec<PluginStats> = []
+}
+
+/// An empty table (`resetAllPluginStats()`).
+pub fn PluginStatsTable.new() -> PluginStatsTable {
+    PluginStatsTable {}
+}
+
+/// `registerPluginStats(name)`: starts `name` from a clean slate.
+pub fn PluginStatsTable.register(mut t: PluginStatsTable, name: str) {
+    if index_of_name(t.names, name) is .Some(i) {
+        let _ = std.mem.replace(mut t.stats[i], PluginStats {})
+        return
+    }
+    t.names.push(name.clone())
+    t.stats.push(PluginStats {})
+}
+
+/// `isTrackedPlugin(name)`.
+pub fn PluginStatsTable.is_tracked(t: PluginStatsTable, name: str) -> bool {
+    t.names.contains(name)
+}
+
+/// `recordInvocation(name, hook, durationMs)` at wall time `now_ms`.
+pub fn PluginStatsTable.record_invocation(mut t: PluginStatsTable, name: str, hook: str, duration_ms: f64, now_ms: u64) {
+    let .Some(i) = index_of_name(t.names, name) else { return }
+    let s = t.stats[i].clone()
+    let h = hook_of(s, hook)
+    h.invocations += 1
+    h.total_ms = h.total_ms + duration_ms
+    set_hook(mut s, hook, h)
+    s.last_invoked_at = .Some(now_ms)
+    store(mut t, i, s)
+}
+
+/// `recordError(name, hook, err)` at wall time `now_ms`; `message` is
+/// `err.message` (or `String(err)`).
+pub fn PluginStatsTable.record_error(mut t: PluginStatsTable, name: str, hook: str, message: str, now_ms: u64) {
+    let .Some(i) = index_of_name(t.names, name) else { return }
+    let s = t.stats[i].clone()
+    let h = hook_of(s, hook)
+    h.errors += 1
+    set_hook(mut s, hook, h)
+    s.last_invoked_at = .Some(now_ms)
+    s.last_error = .Some(LastError { hook: hook.clone(), message: message.clone(), at: now_ms })
+    store(mut t, i, s)
+}
+
+/// `getPluginStats(name)`: a copy.
+pub fn PluginStatsTable.get(t: PluginStatsTable, name: str) -> Option<PluginStats> {
+    let .Some(i) = index_of_name(t.names, name) else { return .None }
+    .Some(t.stats[i].clone())
+}
+
+/// `JSON.stringify(getPluginStats(name))`, as the `stats` member of
+/// `/plugins/list`.
+pub fn PluginStats.to_json(s: PluginStats) -> str {
+    let out: str = "{\"hooks\":{"
+    for i in 0..s.hooks.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let h = s.hooks[i]
+        out.push(blood_meridian.adapters.js_quote(h.0))
+        out.push(":{\"invocations\":${h.1.invocations},\"errors\":${h.1.errors},\"totalMs\":")
+        out.push(blood_meridian.adapters.js_format_number(h.1.total_ms))
+        out.push("}")
+    }
+    out.push("}")
+    if s.last_invoked_at is .Some(at) {
+        out.push(",\"lastInvokedAt\":$at")
+    }
+    if s.last_error is .Some(e) {
+        out.push(",\"lastError\":{\"hook\":")
+        out.push(blood_meridian.adapters.js_quote(e.hook))
+        out.push(",\"message\":")
+        out.push(blood_meridian.adapters.js_quote(e.message))
+        out.push(",\"at\":${e.at}}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn index_of_name(names: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn hook_of(s: PluginStats, hook: str) -> HookStats {
+    for h in s.hooks {
+        if h.0 == hook {
+            return h.1
+        }
+    }
+    HookStats {}
+}
+
+priv fn set_hook(mut s: PluginStats, hook: str, move h: HookStats) {
+    for i in 0..s.hooks.len() {
+        if s.hooks[i].0 == hook {
+            let _ = std.mem.replace(mut s.hooks[i], (hook.clone(), h))
+            return
+        }
+    }
+    s.hooks.push((hook.clone(), h))
+}
+
+priv fn store(mut t: PluginStatsTable, i: u64, move s: PluginStats) {
+    let _ = std.mem.replace(mut t.stats[i], s)
+}

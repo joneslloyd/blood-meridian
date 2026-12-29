@@ -31,6 +31,7 @@ pub layer SessionEnv.Live: SessionEnv needs { std.sys.Clock, std.sys.Random } {
     }
 }
 
+@derive(Copy)
 priv struct EnvTestState {
     now: f64
     next: u64

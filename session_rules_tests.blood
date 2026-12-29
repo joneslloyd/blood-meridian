@@ -11,7 +11,8 @@ priv fn put(mut doc: StoreDocument, key: str, id: str) -> Option<str> needs { Se
 priv fn put_with(mut doc: StoreDocument, move a: StoreSessionArgs, limits: StoreLimits) -> Option<str> needs { SessionEnv } {
     let g: Option<str> = .None
     let ok = store_shared_session(mut doc, move a, limits, mut g) catch {
-        _ => false
+        StoreInputError { .. } => false
+        SlotExhausted { .. } => false
     }
     if ok { g } else { .None }
 }
@@ -52,7 +53,7 @@ priv fn absence_of(doc: StoreDocument, key: str) -> str {
 priv fn evict(mut doc: StoreDocument, key: str, expected: Option<str>) -> bool {
     let evicted = false
     let _ = evict_shared_session(mut doc, key, expected, mut evicted) catch {
-        _ => false
+        SlotExhausted { .. } => false
     }
     evicted
 }

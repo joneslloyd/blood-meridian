@@ -1,0 +1,278 @@
+namespace blood_meridian.session
+
+// Ports of upstream/src/__tests__/cross-process-turn-coordinator.test.ts and
+// the turn-lock cases of lock-release-leak.test.ts. Upstream runs its
+// contenders as separate worker processes; here they run in this process
+// with distinct registries, and docs/session-reference/interop.ts covers the
+// cross-process cases against Meridian itself.
+
+priv fn coordinator_in(dir: str, timeout_ms: u64, stale_ms: u64) -> TurnCoordinator {
+    TurnCoordinator { root: dir.clone(), acquire_timeout_ms: timeout_ms, stale_after_ms: stale_ms, retry_delay_ms: 5 }
+}
+
+priv fn never_cancelled() -> bool {
+    false
+}
+
+priv fn set_old_mtime(path: str) -> bool needs { std.os.Libc } {
+    let t = std.os.Timespec { sec: 1, nsec: 0 }
+    std.os.utimens(path, std.os.FileTimes { access: t, modified: t }, 0) catch {
+        std.os.Errno { .. } => return false
+    }
+    true
+}
+
+/// Writes a lock directory for `key` by hand, as another process left it.
+priv fn plant_lock(c: TurnCoordinator, key: str, owner_text: str, token: str, old: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let lock = c.lock_path(key)
+    std.sys.Fs.make_dir_all(lock) ?? ()
+    std.sys.write_text(std.path.join(lock, TURN_OWNER_FILE), owner_text) ?? ()
+    let hb = std.path.join(lock, "heartbeat-$token")
+    std.sys.write_text(hb, "") ?? ()
+    if old {
+        return set_old_mtime(hb) && set_old_mtime(std.path.join(lock, TURN_OWNER_FILE)) && set_old_mtime(lock)
+    }
+    true
+}
+
+priv fn owner_with_boot(ctx: LockContext, token: str, boot_id: str, registry: str) -> str {
+    let inc = current_incarnation(ctx)
+    let other = ProcessIncarnation { boot_id: boot_id.clone(), ..inc }
+    TurnOwner { token: token.clone(), lock_registry_id: .Some(registry.clone()), pid: other.pid.to_f64(), hostname: "elsewhere", created_at: 1.0, incarnation: other }.to_text()
+}
+
+priv fn current_incarnation(ctx: LockContext) -> ProcessIncarnation {
+    if ctx.host.current is .Some(c) {
+        return c.clone()
+    }
+    ProcessIncarnation { pid: 1, host_id: "", boot_id: "", start_id: "", start_id_kind: "" }
+}
+
+priv fn acquire_was_cancelled(c: TurnCoordinator, mut ctx: LockContext, key: str) -> bool needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc } {
+    let _ = c.acquire(mut ctx, key, .None) { => true } catch {
+        TurnLockError { cancelled, .. } => return cancelled
+        TurnAcquireTimeout { .. } => return false
+        TurnOwnershipError { .. } => return false
+    }
+    false
+}
+
+priv fn release_refused(mut ctx: LockContext, move lease: TurnLease) -> bool needs { std.sys.Fs } {
+    release_turn_lease(mut ctx, move lease) catch {
+        TurnOwnershipError { .. } => return true
+        TurnLockError { .. } => return false
+    }
+    false
+}
+
+priv fn timed_out(c: TurnCoordinator, mut ctx: LockContext, key: str, boot: Option<f64>) -> bool needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc } {
+    let _ = c.acquire(mut ctx, key, boot, never_cancelled) catch {
+        TurnAcquireTimeout { .. } => return true
+        TurnLockError { .. } => return false
+        TurnOwnershipError { .. } => return false
+    }
+    false
+}
+
+priv fn names_of(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        out.push(e.name.clone())
+    }
+    out
+}
+
+test "cross-process-turn-coordinator.test.ts: serializes the same logical key (in one process, two registries)" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-turn")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = coordinator_in(dir, 80, 30000)
+        let a = LockContext.capture(.None)
+        let b = LockContext.capture(.None)
+        let lease = c.acquire(mut a, "logical-session", .None, never_cancelled)?
+        assert c.is_held("logical-session")
+        assert timed_out(c, mut b, "logical-session", .None)
+        // Another key is independent.
+        let other = c.acquire(mut b, "other-session", .None, never_cancelled)?
+        release_turn_lease(mut b, move other)?
+        release_turn_lease(mut a, move lease)?
+        assert !c.is_held("logical-session")
+        let again = c.acquire(mut b, "logical-session", .None, never_cancelled)?
+        release_turn_lease(mut b, move again)?
+        assert names_of(dir).is_empty()
+        let st = std.sys.Fs.stat(dir)?
+        assert (st.mode & 0o777) == 0o700
+    }
+}
+
+test "cross-process-turn-coordinator.test.ts: aborts a bounded cross-process acquire without entering the turn" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-turn")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = coordinator_in(dir, 5000, 30000)
+        let ctx = LockContext.capture(.None)
+        assert acquire_was_cancelled(c, mut ctx, "k")
+        assert !c.is_held("k")
+    }
+}
+
+test "cross-process-turn-coordinator.test.ts: atomically recovers locks left by dead and stale owners" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-turn")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = coordinator_in(dir, 2000, 100)
+        let ctx = LockContext.capture(.None)
+        c.initialize_root()?
+        assert plant_lock(c, "k", owner_with_boot(ctx, "dead-token", "00000000-0000-4000-8000-000000000000", "gone"), "dead-token", true)
+        let lease = c.acquire(mut ctx, "k", .None, never_cancelled)?
+        release_turn_lease(mut ctx, move lease)?
+        assert names_of(dir).is_empty()
+    }
+}
+
+test "cross-process-turn-coordinator.test.ts: never reclaims a stale lock whose owner is alive" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-turn")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = coordinator_in(dir, 80, 20)
+        let ctx = LockContext.capture(.None)
+        c.initialize_root()?
+        let boot = current_incarnation(ctx).boot_id
+        assert plant_lock(c, "k", owner_with_boot(ctx, "live-token", boot, "another-registry"), "live-token", true)
+        assert timed_out(c, mut ctx, "k", .None)
+        assert std.sys.Fs.exists(std.path.join(c.lock_path("k"), "heartbeat-live-token"))?
+    }
+}
+
+test "cross-process-turn-coordinator.test.ts: fails closed for live and remote recovery claim owners" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-turn")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = coordinator_in(dir, 120, 20)
+        let ctx = LockContext.capture(.None)
+        c.initialize_root()?
+        let generation = "blocked-remote"
+        // A dead owner whose lock is held by someone else's live recovery claim.
+        assert plant_lock(c, "k", owner_with_boot(ctx, generation, "00000000-0000-4000-8000-000000000000", "gone"), generation, true)
+        let claim_path = recovery_claim_path(c.lock_path("k"), generation)
+        std.sys.Fs.make_dir_all(claim_path)?
+        let inc = current_incarnation(ctx)
+        let remote = ProcessIncarnation { host_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", pid: 999999, ..inc }
+        let claim = RecoveryClaimOwner { generation, token: "claim-remote", lock_registry_id: .None, pid: 999999.0, hostname: "remote.example", created_at: 1.0, incarnation: remote }
+        std.sys.write_text(std.path.join(claim_path, "owner.json"), claim.to_text())?
+        assert timed_out(c, mut ctx, "k", .None)
+        assert std.sys.Fs.read_text(std.path.join(claim_path, "owner.json"))?.contains("claim-remote")
+    }
+}
+
+test "cross-process-turn-coordinator.test.ts: a lease cannot release a directory whose owner token changed" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-turn")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = coordinator_in(dir, 2000, 2000)
+        let ctx = LockContext.capture(.None)
+        let lease = c.acquire(mut ctx, "logical-session", .None, never_cancelled)?
+        let owner_path = std.path.join(c.lock_path("logical-session"), TURN_OWNER_FILE)
+        let tampered = std.sys.Fs.read_text(owner_path)?.replace(lease.token, "someone-else")
+        std.sys.write_text(owner_path, tampered)?
+        assert release_refused(mut ctx, move lease)
+        assert std.sys.Fs.exists(owner_path)?
+    }
+}
+
+test "lock-release-leak.test.ts: reclaims a lock its own failed release left behind" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-turn")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        // Far beyond the test: reclaimed because this registry let it go.
+        let c = coordinator_in(dir, 2000, 60000)
+        let ctx = LockContext.capture(.None)
+        c.initialize_root()?
+        let boot = current_incarnation(ctx).boot_id
+        assert plant_lock(c, "k", owner_with_boot(ctx, "released-token", boot, ctx.registry.id), "released-token", false)
+        let lease = c.acquire(mut ctx, "k", .None, never_cancelled)?
+        release_turn_lease(mut ctx, move lease)?
+    }
+}
+
+test "cross-process-turn-coordinator.test.ts: reclaims a torn lock whose last activity predates the current boot" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-turn")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = coordinator_in(dir, 2000, 100)
+        let ctx = LockContext.capture(.None)
+        c.initialize_root()?
+        // owner.json with its size but not its data: 338 NUL bytes.
+        let nul: str = ""
+        for _ in 0..338 {
+            nul.push("\u{0}")
+        }
+        assert plant_lock(c, "k", nul, "unknown", true)
+        // Booted long after the torn lock's last activity (epoch + 1 s).
+        let lease = c.acquire(mut ctx, "k", .Some(1.0e12), never_cancelled)?
+        release_turn_lease(mut ctx, move lease)?
+        assert names_of(dir).is_empty()
+    }
+}
+
+test "cross-process-turn-coordinator.test.ts: never reclaims a torn lock from the current boot, however old it is" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-turn")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = coordinator_in(dir, 80, 20)
+        let ctx = LockContext.capture(.None)
+        c.initialize_root()?
+        assert plant_lock(c, "k", "\u{0}\u{0}\u{0}", "unknown", true)
+        // The host booted before the lock's activity (at the epoch).
+        assert timed_out(c, mut ctx, "k", .Some(0.0))
+        assert c.is_held("k")
+    }
+}
+
+test "crossProcessTurnCoordinator.ts: canRecover rules" {
+    let owner = TurnOwner { token: "t", lock_registry_id: .None, pid: 1.0, hostname: "h", created_at: 0.0, incarnation: ProcessIncarnation { pid: 1, host_id: "", boot_id: "", start_id: "", start_id_kind: "" } }
+    let fresh = TurnLockSnapshot { dev: 1, ino: 1, mtime_ms: 0.0, owner: .Some(owner), heartbeat_mtime_ms: .Some(1000.0) }
+    let policy = TurnRecoveryPolicy { stale_after_ms: 500.0, boot_time_ms: .Some(10000.0) }
+    assert !can_recover_turn_lock(fresh, policy, 1400.0, false, true)
+    assert can_recover_turn_lock(fresh, policy, 1600.0, false, true)
+    assert !can_recover_turn_lock(fresh, policy, 1600.0, false, false)
+    assert can_recover_turn_lock(fresh, policy, 1000.0, true, false)
+    let ownerless = TurnLockSnapshot { dev: 1, ino: 1, mtime_ms: 100.0, owner: .None, heartbeat_mtime_ms: .Some(200.0) }
+    assert can_recover_turn_lock(ownerless, policy, 20000.0, false, false)
+    assert !can_recover_turn_lock(ownerless, TurnRecoveryPolicy { stale_after_ms: 500.0, boot_time_ms: .Some(1000.0) }, 20000.0, false, false)
+    assert !can_recover_turn_lock(ownerless, TurnRecoveryPolicy { stale_after_ms: 500.0, boot_time_ms: .None }, 20000.0, false, false)
+}
+
+test "crossProcessTurnCoordinator.ts: the heartbeat refreshes the heartbeat file's mtime" {
+    provide { std.sys.Host, std.os.Libc, SessionEnv.Live } {
+        let t = std.r#test.TempDir.with_prefix("bm-turn")?
+        let dir = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let c = coordinator_in(dir, 2000, 300)
+        let ctx = LockContext.capture(.None)
+        let lease = c.acquire(mut ctx, "k", .None, never_cancelled)?
+        assert lease.heartbeat_interval_ms == 100
+        let hb = std.path.join(lease.lock_path, "heartbeat-${lease.token}")
+        assert set_old_mtime(hb)
+        assert lease.heartbeat_due(SessionEnv.now_ms() + 200.0)
+        lease.heartbeat(SessionEnv.now_ms())
+        let st = std.sys.Fs.stat(hb)?
+        assert st.modified.ns > 1000000000000000000
+        release_turn_lease(mut ctx, move lease)?
+    }
+}
+
+test "crossProcessTurnCoordinator.ts: owner records parse as readOwner does" {
+    assert parse_turn_owner("\u{0}\u{0}").is_none()
+    assert parse_turn_owner("{\"token\":\"t\",\"pid\":1,\"hostname\":\"h\",\"createdAt\":1}").is_none()
+    assert turn_lock_name("logical-session") == "${sha256_hex("logical-session")}.lock"
+}

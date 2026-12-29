@@ -1,0 +1,378 @@
+namespace blood_meridian.plugins
+
+// Port of src/proxy/plugins/loader.ts and types.ts, plus the plugin log
+// lines and route bodies of src/proxy/server.ts. Loading runs in two pure
+// steps around a thin I/O layer (plugin_io.blood): `plan_plugins` orders the
+// files, the I/O layer probes each enabled one, and `load_planned` turns the
+// probes into `LoadedPlugin`s. Where upstream imports a JavaScript module,
+// Blood Meridian looks the file up in the native registry; a file without a
+// port is skipped with a warning until the JavaScript plugin host (task L3)
+// exists.
+
+/// `PluginStatus`.
+@derive(Copy, Eq, Show)
+pub enum PluginStatus {
+    Active
+    Disabled
+    Error
+}
+
+/// The status as upstream spells it.
+pub fn PluginStatus.as_str(s: PluginStatus) -> str {
+    match s {
+        .Active => "active",
+        .Disabled => "disabled",
+        .Error => "error",
+    }
+}
+
+/// `LoadedPlugin`.
+pub struct LoadedPlugin {
+    pub name: str
+    pub description: Option<str> = .None
+    pub version: Option<str> = .None
+    pub adapters: Option<Vec<str>> = .None
+    pub hooks: Vec<str> = []
+    pub status: PluginStatus
+    pub error: Option<str> = .None
+    pub path: str
+    pub transform: blood_meridian.adapters.Transform
+    /// Set when the file needs the JavaScript plugin host. Not upstream's.
+    pub needs_host: bool = false
+}
+
+/// A throw out of `loadPlugins`: `message` is `err.message` and `text` is
+/// `String(err)`. Upstream keeps the previous plugins when this happens, but
+/// its stats are already reset.
+@derive(Eq, Show)
+pub struct LoadError {
+    pub message: str
+    pub text: str
+}
+
+
+/// One file to load, in load order.
+@derive(Eq, Show)
+pub struct PlanItem {
+    /// The `plugins.json` path as written, or the discovered file name.
+    pub filename: str
+    /// The file `import` would load.
+    pub file_path: str
+    /// `entry.enabled` truthiness; `.None` for a discovered file.
+    pub enabled: Option<bool> = .None
+}
+
+/// `PlanItem` disabled by its `plugins.json` entry.
+pub fn PlanItem.is_disabled(p: PlanItem) -> bool {
+    p.enabled == .Some(false)
+}
+
+/// What the I/O layer found for one enabled plan item.
+pub enum ModuleProbe {
+    /// No readable file at the path (`import` throws).
+    Missing
+    Found {
+        lookup: PackageLookup
+        /// The file relative to the package root, when it is under it.
+        module: Option<str>
+        hashes: Vec<(str, Option<str>)>
+    }
+}
+
+/// `parsePluginConfig(configPath)` for the file's text (`.None` when it does
+/// not exist or cannot be read): the raw `plugins` array, unvalidated.
+pub fn parse_plugin_config(text: Option<str>) -> Vec<std.json.Value> {
+    let .Some(raw) = text else { return [] }
+    let .Some(parsed) = blood_meridian.adapters.js_parse(raw) else { return [] }
+    if !blood_meridian.adapters.is_record(parsed) {
+        return []
+    }
+    blood_meridian.adapters.array_prop(parsed, "plugins") ?? []
+}
+
+/// `extname(f) === ".ts" || extname(f) === ".js"` for a directory entry.
+pub fn is_plugin_file_name(name: str) -> bool {
+    name.len() > 3 && (name.ends_with(".js") || name.ends_with(".ts"))
+}
+
+/// The ordering half of `loadPlugins`: `plugins.json` entries first, in file
+/// order (a relative entry only when the plugin directory holds it, an
+/// absolute one always, duplicates kept), then every other discovered file.
+/// An entry whose `path` is not a string throws, as `isAbsolute` does.
+pub fn plan_plugins(plugin_dir: str, listing: Option<Vec<str>>, config: Vec<std.json.Value>) -> Result<Vec<PlanItem>, LoadError> {
+    let filenames: Vec<str> = []
+    if listing is .Some(names) {
+        for n in names {
+            if is_plugin_file_name(n) {
+                filenames.push(n.clone())
+            }
+        }
+    }
+    if listing.is_none() && config.is_empty() {
+        return .Ok([])
+    }
+    let ordered: Vec<PlanItem> = []
+    let seen: Vec<str> = []
+    for entry in config {
+        let path = match entry_path(entry) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        let absolute = path.starts_with("/")
+        if filenames.contains(path) || absolute {
+            let enabled = blood_meridian.adapters.js_truthy(blood_meridian.adapters.prop(entry, "enabled"))
+            ordered.push(PlanItem { filename: path.clone(), file_path: file_path_of(plugin_dir, path), enabled: .Some(enabled) })
+            seen.push(path)
+        }
+    }
+    for f in filenames {
+        if !seen.contains(f) {
+            ordered.push(PlanItem { filename: f.clone(), file_path: file_path_of(plugin_dir, f) })
+        }
+    }
+    .Ok(ordered)
+}
+
+priv fn file_path_of(plugin_dir: str, filename: str) -> str {
+    if filename.starts_with("/") { filename.clone() } else { blood_meridian.config.node_join(plugin_dir, filename) }
+}
+
+/// `entry.path`, or the TypeError Node throws reading it.
+priv fn entry_path(entry: std.json.Value) -> Result<str, LoadError> {
+    if entry is .Null {
+        return .Err(type_error("Cannot read properties of null (reading 'path')", ""))
+    }
+    let received = match blood_meridian.adapters.prop(entry, "path") {
+        .None => "undefined",
+        .Some(.Str { value }) => return .Ok(value.clone()),
+        .Some(.Null) => "null",
+        .Some(.Bool { value }) => "type boolean (${if value { "true" } else { "false" }})",
+        .Some(.Number { value }) => "type number (${blood_meridian.adapters.js_number_text(value.text)})",
+        .Some(.List { .. }) => "an instance of Array",
+        .Some(.Object { .. }) => "an instance of Object",
+    }
+    .Err(type_error("The \"path\" argument must be of type string. Received $received", " [ERR_INVALID_ARG_TYPE]"))
+}
+
+priv fn type_error(message: str, code: str) -> LoadError {
+    LoadError { message: message.clone(), text: "TypeError$code: $message" }
+}
+
+/// The plugins loaded, the fresh stats table, and the warnings to log.
+pub struct PluginLoad {
+    pub plugins: Vec<LoadedPlugin>
+    pub stats: PluginStatsTable
+    pub warnings: Vec<str>
+}
+
+/// The loading half of `loadPlugins`: `probes[i]` belongs to `plan[i]` and
+/// is ignored for a disabled item.
+pub fn load_planned(plan: Vec<PlanItem>, probes: Vec<ModuleProbe>) -> PluginLoad {
+    let out = PluginLoad { plugins: [], stats: PluginStatsTable.new(), warnings: [] }
+    let seen_names: Vec<str> = []
+    for i in 0..plan.len() {
+        let item = plan[i]
+        if item.is_disabled() {
+            out.plugins.push(placeholder(item, .Disabled, .None))
+            continue
+        }
+        let identity = match probes.get_view(i) {
+            .None => Identity.NeedsHost("the file was not probed"),
+            .Some(.Missing) => {
+                out.plugins.push(placeholder(item, .Error, .Some("Failed to load: Cannot find module '${item.file_path}'")))
+                continue
+            },
+            .Some(.Found { lookup, module, hashes }) => identify(lookup, module, hashes),
+        }
+        let transforms = match identity {
+            .NeedsHost(reason) => {
+                out.warnings.push(needs_host_warning(item.file_path, reason))
+                let p = placeholder(item, .Error, .Some("${NEEDS_HOST}: $reason"))
+                p.needs_host = true
+                out.plugins.push(p)
+                continue
+            },
+            .Native(ts) => ts.clone(),
+        }
+        for t in transforms {
+            let v = validate_transform(t)
+            if !v.valid {
+                out.plugins.push(placeholder(item, .Error, v.error))
+                continue
+            }
+            if seen_names.contains(t.name) {
+                out.plugins.push(LoadedPlugin {
+                    name: t.name.clone(),
+                    status: .Error,
+                    error: .Some("Skipped: duplicate plugin name \"${t.name}\""),
+                    hooks: v.hooks.clone(),
+                    path: item.file_path.clone(),
+                    transform: t.clone(),
+                })
+                continue
+            }
+            seen_names.push(t.name.clone())
+            out.stats.register(t.name)
+            out.plugins.push(LoadedPlugin {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                version: t.version.clone(),
+                adapters: t.adapters.clone(),
+                hooks: v.hooks.clone(),
+                status: .Active,
+                path: item.file_path.clone(),
+                transform: t.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// The prefix of a skipped plugin's `error`.
+pub const NEEDS_HOST: str = "Needs the JavaScript plugin host"
+
+/// The warning a skipped plugin logs (stderr, at load and reload).
+pub fn needs_host_warning(file_path: str, reason: str) -> str {
+    "[PLUGIN] Skipped \"$file_path\": it needs the JavaScript plugin host, which Blood Meridian does not have yet ($reason)"
+}
+
+priv fn placeholder(item: PlanItem, status: PluginStatus, error: Option<str>) -> LoadedPlugin {
+    LoadedPlugin {
+        name: item.filename.clone(),
+        status,
+        error: error.clone(),
+        path: item.file_path.clone(),
+        transform: blood_meridian.adapters.Transform { name: item.filename.clone() },
+    }
+}
+
+/// `getActiveTransforms(plugins)`.
+pub fn active_transforms(plugins: Vec<LoadedPlugin>) -> Vec<blood_meridian.adapters.Transform> {
+    let out: Vec<blood_meridian.adapters.Transform> = []
+    for p in plugins {
+        if p.status == .Active {
+            out.push(p.transform.clone())
+        }
+    }
+    out
+}
+
+/// `loadedPlugins.some(p => p.name === name && p.status === "active")`.
+pub fn has_active_plugin(plugins: Vec<LoadedPlugin>, name: str) -> bool {
+    for p in plugins {
+        if p.name == name && p.status == .Active {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_status(plugins: Vec<LoadedPlugin>, s: PluginStatus) -> u64 {
+    let n: u64 = 0
+    for p in plugins {
+        if p.status == s {
+            n += 1
+        }
+    }
+    n
+}
+
+/// `initPluginsAsync`'s summary line; `.None` when nothing was found.
+pub fn plugins_loaded_line(plugins: Vec<LoadedPlugin>) -> Option<str> {
+    if plugins.is_empty() {
+        return .None
+    }
+    let a = count_status(plugins, .Active)
+    let d = count_status(plugins, .Disabled)
+    let e = count_status(plugins, .Error)
+    .Some("[PROXY] Plugins loaded: $a active, $d disabled, $e errors")
+}
+
+/// `initPluginsAsync`'s line when `loadPlugins` throws.
+pub fn plugin_loading_failed_line(e: LoadError) -> str {
+    "[PROXY] Plugin loading failed: ${e.message}"
+}
+
+/// `POST /plugins/reload`'s log line.
+pub fn plugins_reloaded_line(plugins: Vec<LoadedPlugin>) -> str {
+    "[PROXY] Plugins reloaded: ${count_status(plugins, .Active)} active"
+}
+
+/// `POST /plugins/reload`'s 200 body.
+pub fn plugins_reload_json(plugins: Vec<LoadedPlugin>) -> str {
+    let out: str = "{\"success\":true,\"plugins\":["
+    for i in 0..plugins.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let p = plugins[i]
+        out.push("{\"name\":")
+        out.push(blood_meridian.adapters.js_quote(p.name))
+        out.push(",\"status\":\"${p.status.as_str()}\",\"hooks\":")
+        out.push(str_array(p.hooks))
+        if p.error is .Some(e) {
+            out.push(",\"error\":")
+            out.push(blood_meridian.adapters.js_quote(e))
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+/// `POST /plugins/reload`'s 500 body: `{ success: false, error: String(err) }`.
+pub fn plugins_reload_error_json(e: LoadError) -> str {
+    "{\"success\":false,\"error\":${blood_meridian.adapters.js_quote(e.text)}}"
+}
+
+/// `GET /plugins/list`'s body.
+pub fn plugins_list_json(plugins: Vec<LoadedPlugin>, stats: PluginStatsTable) -> str {
+    let out: str = "{\"plugins\":["
+    for i in 0..plugins.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let p = plugins[i]
+        out.push("{\"name\":")
+        out.push(blood_meridian.adapters.js_quote(p.name))
+        if p.description is .Some(d) {
+            out.push(",\"description\":")
+            out.push(blood_meridian.adapters.js_quote(d))
+        }
+        if p.version is .Some(v) {
+            out.push(",\"version\":")
+            out.push(blood_meridian.adapters.js_quote(v))
+        }
+        if p.adapters is .Some(a) {
+            out.push(",\"adapters\":")
+            out.push(str_array(a))
+        }
+        out.push(",\"hooks\":")
+        out.push(str_array(p.hooks))
+        out.push(",\"status\":\"${p.status.as_str()}\",\"path\":")
+        out.push(blood_meridian.adapters.js_quote(p.path))
+        if p.error is .Some(e) {
+            out.push(",\"error\":")
+            out.push(blood_meridian.adapters.js_quote(e))
+        }
+        if p.status == .Active && stats.get(p.name) is .Some(s) {
+            out.push(",\"stats\":")
+            out.push(s.to_json())
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn str_array(xs: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..xs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(blood_meridian.adapters.js_quote(xs[i]))
+    }
+    out.push("]")
+    out
+}

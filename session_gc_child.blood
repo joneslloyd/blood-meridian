@@ -1,0 +1,482 @@
+namespace blood_meridian.session
+
+// The fenced transcript deletion of `sessionLifecycle.ts`
+// (`deleteWithSdkChild`), and the Agent SDK's `deleteSession` that its child
+// runs (`@anthropic-ai/claude-agent-sdk` 0.2.141, `_Z` and `_g` in sdk.mjs).
+//
+// The parent starts a child in its own process group, records the child's
+// exact incarnation and group in `session-gc.json` (the executor handshake),
+// and only then writes `deletion-gates/<deletionToken>.go` (`go\n`, 0600, not
+// fsynced). The child waits for that file, deletes, and exits 0 (deleted),
+// 69 (already absent), 75 (gate timeout) or 1 (failure). Meridian's child is
+// a Node script importing the SDK; Blood Meridian's is its own binary
+// re-executed with the same environment variables (`MERIDIAN_GC_*`,
+// `CLAUDE_CONFIG_DIR`), running `session_gc_child_run`.
+//
+// Known gap: the SDK NFC-normalises paths and session-directory names;
+// this port uses them as given, which differs only for decomposed Unicode.
+
+/// How one deletion ended.
+pub enum DeletionOutcome {
+    Deleted
+    /// The SDK's verdict that the session is already absent.
+    NotFound
+    /// Retryable: the message goes to the resource's `lastError`.
+    Failed(str)
+    /// The child, its pipes or its group were not joined: the resource stays
+    /// fenced in `deleting` until an operator proves the deleter gone.
+    StillRunning
+}
+
+/// `sessionAbsentPhrase(sessionId)`.
+pub fn session_absent_phrase(session_id: str) -> str {
+    "Session $session_id not found"
+}
+
+// --- The SDK's deleteSession ---
+
+/// The SDK's session ID pattern: any-case UUID.
+pub fn is_sdk_session_id(s: str) -> bool {
+    if s.len() != 36 {
+        return false
+    }
+    for i in 0..36 {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' {
+                return false
+            }
+        } else if std.enc.hex_nibble(c).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+/// `SH(value)`: Java's 32-bit string hash over UTF-16 code units.
+priv fn js_string_hash(s: str) -> i32 {
+    let h: i32 = 0
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp >= 0x10000 {
+            let v = cp - 0x10000
+            let hi = (0xD800 + (v >> 10)).to_i32()
+            let lo = (0xDC00 + (v & 0x3FF)).to_i32()
+            h = std.i32.wrapping_add(std.i32.wrapping_mul(h, 31), hi)
+            h = std.i32.wrapping_add(std.i32.wrapping_mul(h, 31), lo)
+        } else {
+            h = std.i32.wrapping_add(std.i32.wrapping_mul(h, 31), cp.to_i32())
+        }
+    }
+    h
+}
+
+priv fn base36(n: u64) -> str {
+    if n == 0 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let v = n
+    while v > 0 {
+        let d = (v % 36).to_u8()
+        digits.push(if d < 10 { '0' + d } else { 'a' + d - 10 })
+        v = v / 36
+    }
+    digits.reverse()
+    std.text.from_utf8(digits) ?? ""
+}
+
+/// `M0(path)`: the project directory name the SDK derives from a path.
+/// Every non-alphanumeric UTF-16 code unit becomes `-`; names over 200 units
+/// are cut and suffixed with a base-36 hash.
+pub fn sdk_project_dir_name(path: str) -> str {
+    let out: str = ""
+    let units: u64 = 0
+    for c in path.chars() {
+        let cp: u32 = c
+        let alnum = (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)
+        if alnum {
+            push_code_point(mut out, cp)
+            units += 1
+        } else if cp >= 0x10000 {
+            out.push("--")
+            units += 2
+        } else {
+            out.push("-")
+            units += 1
+        }
+    }
+    if units <= 200 {
+        return out
+    }
+    // Every unit of `out` is ASCII here, so 200 units are 200 bytes.
+    let head: view str = out[0..200]
+    let h = js_string_hash(path)
+    let mag: u64 = if h < 0 { (0 - h.to_i64()).to_u64() } else { h.to_u64() }
+    "$head-${base36(mag)}"
+}
+
+priv fn is_dir_like(p: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.list(p)).is_ok()
+}
+
+/// `M6(path)`: the project directories that may hold `path`'s sessions.
+priv fn project_dirs_for(projects: str, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let name = sdk_project_dir_name(path)
+    let exact = std.path.join(projects, name)
+    let out: Vec<str> = []
+    if is_dir_like(exact) {
+        out.push(exact.clone())
+    }
+    if name.len() <= 200 {
+        return out
+    }
+    let head: str = name[0..200]
+    let prefix = "$head-"
+    for e in std.sys.Fs.list(projects) ?? [] {
+        if !(e.kind is .Dir) || !e.name.starts_with(prefix) {
+            continue
+        }
+        let p = std.path.join(projects, e.name)
+        if p != exact {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// `c4(path)`: `git worktree list --porcelain` paths, or none.
+priv fn git_worktrees(cwd: str) -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "worktree")
+    std.sys.arg(mut cmd, "list")
+    std.sys.arg(mut cmd, "--porcelain")
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return []
+        std.sys.Nonzero { .. } => return []
+    }
+    let paths: Vec<str> = []
+    for line in out.stdout.split("\n") {
+        if line.starts_with("worktree ") {
+            let rest: view str = line[9..]
+            paths.push(rest.to_owned())
+        }
+    }
+    paths
+}
+
+/// `_g(options)`: candidate project directories, in the SDK's order.
+priv fn candidate_project_dirs(config_dir: str, dir: Option<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let projects = std.path.join(config_dir, "projects")
+    let .Some(d) = dir else {
+        let out: Vec<str> = []
+        for e in std.sys.Fs.list(projects) ?? [] {
+            if e.kind is .Dir | .Symlink {
+                out.push(std.path.join(projects, e.name))
+            }
+        }
+        return out
+    }
+    let real = std.sys.Fs.resolve(d) ?? d
+    let out = project_dirs_for(projects, real)
+    for w in git_worktrees(real) {
+        if w == real {
+            continue
+        }
+        for p in project_dirs_for(projects, w) {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// `deleteSession(sessionId, { dir })` against `config_dir`: removes the
+/// first non-empty `<id>.jsonl` and its `<id>/` directory, or fails with the
+/// SDK's message.
+pub fn sdk_delete_session(config_dir: str, session_id: str, dir: Option<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if !is_sdk_session_id(session_id) {
+        return .Err("Invalid sessionId: $session_id")
+    }
+    for project in candidate_project_dirs(config_dir, dir) {
+        let file = std.path.join(project, "$session_id.jsonl")
+        let st = std.sys.Fs.stat(file) catch {
+            e => {
+                if e.kind is .NotFound | .NotDir {
+                    continue
+                }
+                return .Err("${e.kind.message()}: $file")
+            }
+        }
+        if st.len == 0 {
+            continue
+        }
+        let removed = try {
+            std.sys.Fs.remove(file)?
+            std.sys.Fs.remove_tree(std.path.join(project, session_id))?
+        }
+        if removed is .Err(e) && !(e.kind is .NotFound) {
+            return .Err("${e.kind.message()}: ${e.path}")
+        }
+        return .Ok(())
+    }
+    if dir is .Some(d) {
+        return .Err("Session $session_id not found in project directory for $d")
+    }
+    .Err("Session $session_id not found in any project directory")
+}
+
+/// The deletion child's script: the dir-scoped delete, then a dir-less retry
+/// on "not found"; only the SDK's session-specific wording means absent.
+/// Returns the exit code and any error text.
+pub fn deletion_child_verdict(config_dir: str, session_id: str, project_dir: Option<str>) -> (u8, str) needs { std.sys.Fs, std.sys.Process } {
+    let absent = session_absent_phrase(session_id)
+    let first = sdk_delete_session(config_dir, session_id, project_dir)
+    let .Err(message) = first else {
+        return (0, "")
+    }
+    if !message.contains("not found") {
+        return (1, "Error: $message")
+    }
+    if project_dir.is_some() {
+        let retry = sdk_delete_session(config_dir, session_id, .None)
+        let .Err(fallback) = retry else {
+            return (0, "")
+        }
+        if !fallback.contains(absent) {
+            return (1, "Error: $fallback")
+        }
+        return (SESSION_GC_NOT_FOUND_EXIT_CODE, "")
+    }
+    if !message.contains(absent) {
+        return (1, "Error: $message")
+    }
+    (SESSION_GC_NOT_FOUND_EXIT_CODE, "")
+}
+
+/// The unfenced in-process deleter.
+pub fn delete_session_outcome(l: TranscriptLocator) -> DeletionOutcome needs { std.sys.Fs, std.sys.Process } {
+    let (code, message) = deletion_child_verdict(l.config_dir, l.session_id, l.project_dir)
+    if code == 0 {
+        return .Deleted
+    }
+    if code == SESSION_GC_NOT_FOUND_EXIT_CODE || message.contains(session_absent_phrase(l.session_id)) {
+        return .NotFound
+    }
+    .Failed(message)
+}
+
+/// The child's entry point: waits for the gate, deletes, and returns the
+/// exit status. Reads the variables the parent sets.
+pub fn session_gc_child_run() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let gate = std.sys.Env.var("MERIDIAN_GC_GATE_PATH") ?? ""
+    let timeout_ms = std.num.parse_u64(std.sys.Env.var("MERIDIAN_GC_GATE_TIMEOUT_MS") ?? "0") ?? 0
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    while !(std.sys.Fs.exists(gate) ?? false) {
+        if std.sys.Clock.now() >= deadline {
+            return 75
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+    }
+    let config_dir = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    let session_id = std.sys.Env.var("MERIDIAN_GC_SESSION_ID") ?? ""
+    let project = std.sys.Env.var("MERIDIAN_GC_PROJECT_DIR") ?? ""
+    let (code, message) = deletion_child_verdict(config_dir, session_id, if project.is_empty() { .None } else { .Some(project) })
+    if !message.is_empty() {
+        std.sys.Stdio.eprintln(message)
+    }
+    code
+}
+
+/// `clipChildOutput(output)`: both ends within a 4000-unit budget.
+pub fn clip_child_output(output: str) -> str {
+    let len = utf16_len(output)
+    if len <= 4000 {
+        return output.clone()
+    }
+    let head = js_slice_utf16(output, 2000)
+    let tail_start = output.len() - js_slice_utf16_suffix_bytes(output, 2000)
+    let tail: view str = output[tail_start..]
+    "$head\n…[${len - 4000} chars elided]…\n$tail"
+}
+
+/// The byte length of the last `n` UTF-16 units, never splitting a character.
+priv fn js_slice_utf16_suffix_bytes(s: str, n: u64) -> u64 {
+    let units: u64 = 0
+    let i = s.len()
+    while i > 0 {
+        let j = i - 1
+        while j > 0 && (s.byte(j) & 0xC0) == 0x80 {
+            j -= 1
+        }
+        let w: u64 = if s.byte(j) >= 0xF0 { 2 } else { 1 }
+        if units + w > n {
+            break
+        }
+        units += w
+        i = j
+    }
+    s.len() - i
+}
+
+priv fn deletion_env(claim: DeletionClaim, gate: str, gate_timeout_ms: u64) -> Vec<str> needs { std.sys.Env } {
+    let set: Vec<(str, str)> = [
+        ("CLAUDE_CONFIG_DIR", claim.locator.config_dir.clone()),
+        ("MERIDIAN_GC_SESSION_ID", claim.locator.session_id.clone()),
+        ("MERIDIAN_GC_ABSENT_PHRASE", session_absent_phrase(claim.locator.session_id)),
+        ("MERIDIAN_GC_PROJECT_DIR", claim.locator.project_dir.clone() ?? ""),
+        ("MERIDIAN_GC_GATE_PATH", gate.clone()),
+        ("MERIDIAN_GC_GATE_TIMEOUT_MS", "$gate_timeout_ms"),
+    ]
+    let out: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        let overridden = false
+        for s in set {
+            if s.0 == kv.0 {
+                overridden = true
+            }
+        }
+        if !overridden {
+            out.push("${kv.0}=${kv.1}")
+        }
+    }
+    for s in set {
+        out.push("${s.0}=${s.1}")
+    }
+    out
+}
+
+priv fn drain_child(mut child: std.sys.IoChild, mut output: str) {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let got = child.read_stdout_within(mut buf, 0) ?? 0
+        let more = child.read_stderr_within(mut buf, 0) ?? 0
+        if got == 0 && more == 0 {
+            break
+        }
+    }
+    if output.len() < 65536 {
+        output.push(decode_utf8_lossy(buf.view_of()))
+    }
+}
+
+/// Waits up to `timeout_ms` for the group `pgid` to empty.
+priv fn wait_group_empty(pgid: u64, timeout_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    while std.sys.Clock.now() < deadline {
+        if process_group_is_empty(pgid) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25000000 })
+    }
+    process_group_is_empty(pgid)
+}
+
+/// `deleteWithSdkChild(locator, deletionToken, ...)`.
+pub fn Lifecycle.delete_with_child(mut l: Lifecycle, claim: DeletionClaim, executable: str, args: Vec<str>) -> DeletionOutcome needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let timeout_ms = l.settings.deletion_timeout_ms
+    let handshake_ms = l.settings.deletion_handshake_timeout_ms
+    let gates = std.path.join(l.settings.dir, "deletion-gates")
+    let made = try {
+        std.sys.Fs.make_dir_all(gates)?
+        chmod_path(gates, 0o700)?
+    }
+    if made is .Err(e) {
+        return .Failed("${e.kind.message()}: ${e.path}")
+    }
+    let gate = std.path.join(gates, "${claim.deletion_token}.go")
+    std.sys.Fs.remove(gate) ?? ()
+    let argv: Vec<str> = [executable.clone()]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    // The gate deadline covers the executor probe and the handshake too.
+    cmd.env = .Some(deletion_env(claim, gate, timeout_ms + handshake_ms + 2000))
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    let spawned = try std.sys.spawn_io(cmd, opts)
+    let child = match move spawned {
+        .Ok(c) => c
+        .Err(e) => return .Failed("session deletion child could not start: ${e.kind.message()}")
+    }
+    let pgid = child.pid().to_u64()
+    let join_ms = std.num.max(100, std.num.min(2000, timeout_ms))
+    let output: str = ""
+    let verdict = l.drive_deletion_child(mut child, claim, gate, pgid, timeout_ms, handshake_ms, mut output)
+    // Join the original child before accepting any verdict.
+    let joined = match verdict {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    let exit: Option<std.sys.Exit> = if joined { child.wait_within(join_ms * 1000000) ?? .None } else { .None }
+    if exit.is_none() {
+        kill_process_group(pgid)
+    }
+    let final_exit: Option<std.sys.Exit> = if exit.is_some() { exit } else { child.wait_within(join_ms * 1000000) ?? .None }
+    drain_child(mut child, mut output)
+    child.abort()
+    let group_empty = wait_group_empty(pgid, join_ms)
+    std.sys.Fs.remove(gate) ?? ()
+    if final_exit.is_none() || !group_empty {
+        return .StillRunning
+    }
+    match verdict {
+        .Err(message) => .Failed(message)
+        .Ok(_) => {
+            match final_exit {
+                .Some(.Code { code }) => {
+                    if code == 0 {
+                        return .Deleted
+                    }
+                    if code == SESSION_GC_NOT_FOUND_EXIT_CODE {
+                        return .NotFound
+                    }
+                    let message = "session deletion child exited $code: ${clip_child_output(output)}"
+                    if message.contains(session_absent_phrase(claim.locator.session_id)) { .NotFound } else { .Failed(message) }
+                }
+                .Some(.Signal { number }) => .Failed("session deletion child exited $number: ${clip_child_output(output)}")
+                _ => .Failed("session deletion child exited unknown: ${clip_child_output(output)}")
+            }
+        }
+    }
+}
+
+/// Handshake, gate and timed wait. `.Ok(())` once the child exited within
+/// the deletion timeout; `.Err(message)` for a failure the resource retries.
+priv fn Lifecycle.drive_deletion_child(mut l: Lifecycle, mut child: std.sys.IoChild, claim: DeletionClaim, gate: str, pgid: u64, timeout_ms: u64, handshake_ms: u64, mut output: str) -> Result<(), str> needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let start = observe_process_start(l.ctx.host, pgid)
+    let boot = l.ctx.host.local_boot.clone()
+    let executor: ProcessIncarnation = match start {
+        .Found { start_id, kind } => {
+            let .Some(b) = boot else {
+                return .Err("cannot capture session deletion executor incarnation")
+            }
+            ProcessIncarnation { pid: pgid, host_id: b.host_id.clone(), boot_id: b.boot_id.clone(), start_id, start_id_kind: kind }
+        }
+        _ => return .Err("cannot capture session deletion executor incarnation")
+    }
+    let handshake_deadline = std.sys.Clock.now() + handshake_ms * 1000000
+    l.attach_deletion_executor(claim.key, claim.deletion_token, executor, pgid) catch {
+        LifecycleError { why, .. } => return .Err(why)
+    }
+    if std.sys.Clock.now() >= handshake_deadline {
+        return .Err("session deletion executor handshake timed out")
+    }
+    write_new_file(gate, std.bytes.of_str("go\n")) catch {
+        e => return .Err("${e.kind.message()}: ${e.path}")
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    loop {
+        drain_child(mut child, mut output)
+        if (child.try_wait() ?? .None).is_some() {
+            return .Ok(())
+        }
+        if std.sys.Clock.now() >= deadline {
+            kill_process_group(pgid)
+            return .Err("session deletion process group timed out and was killed")
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+    }
+}

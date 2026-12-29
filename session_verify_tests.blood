@@ -1,0 +1,129 @@
+namespace blood_meridian.session
+
+// Every scenario in REF_LINEAGE_VERDICTS is an upstream lineage test case
+// (named in its `name`) rebuilt by docs/session-reference/gen-lineage.ts,
+// with the verdict, formatted mismatch and inherited SDK UUIDs Meridian's
+// own lineage.ts returned. Each is replayed here and compared whole.
+
+priv fn scenarios() -> Vec<Json> {
+    let all = parse_json(REF_LINEAGE_VERDICTS) ?? Json.Null
+    if all is .Arr(items) {
+        return items.clone()
+    }
+    []
+}
+
+priv fn std_messages(v: Json) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .Arr(items) {
+        for m in items {
+            out.push(std.json.Value.parse(stringify(m)) ?? std.json.Value.Null)
+        }
+    }
+    out
+}
+
+priv fn session_state_of(v: Json) -> SessionState {
+    if v is .Obj(o) {
+        return SessionState.from_entry(o)
+    }
+    SessionState { claude_session_id: "", message_count: 0, lineage_hash: "" }
+}
+
+priv fn canonical_text(v: Json) -> str {
+    stringify(canonical_json(v))
+}
+
+/// The scenario's name when Blood's verdict differs from Meridian's, else "".
+priv fn check_scenario(s: Json) -> str {
+    let name = s.str_field("name") ?? "?"
+    let cached = session_state_of(s.field("session") ?? Json.Null)
+    let incoming = std_messages(s.field("incoming") ?? Json.Null)
+    let survival = s.field("compactionSurvival") is .Some(Json.Bool(true))
+    let result = verify_lineage(cached, incoming, survival)
+    let expected = s.field("result") ?? Json.Null
+    if canonical_text(result.to_json()) != canonical_text(expected) {
+        return "$name: verdict ${canonical_text(result.to_json())} != ${canonical_text(expected)}"
+    }
+    let formatted: Json = match result.verdict {
+        .Diverged { mismatch, .. } => {
+            match mismatch {
+                .Some(m) => match format_lineage_mismatch(m) {
+                    .Some(t) => .Str(t)
+                    .None => .Null
+                }
+                .None => .Null
+            }
+        }
+        _ => .Null
+    }
+    if stringify(formatted) != stringify(s.field("formatted") ?? Json.Null) {
+        return "$name: formatted ${stringify(formatted)}"
+    }
+    let inherited: Json = match result.verdict {
+        .Diverged { .. } => .Null
+        .Continuation { session, .. } => json_opt_strs(inherit_sdk_uuids(session, result.verdict, lineage_messages(incoming)))
+        .Compaction { session, .. } => json_opt_strs(inherit_sdk_uuids(session, result.verdict, lineage_messages(incoming)))
+        .Undo { session, .. } => json_opt_strs(inherit_sdk_uuids(session, result.verdict, lineage_messages(incoming)))
+    }
+    if stringify(inherited) != stringify(s.field("inherited") ?? Json.Null) {
+        return "$name: inherited ${stringify(inherited)}"
+    }
+    ""
+}
+
+priv fn check_prefix(prefix: str) -> str {
+    let failures: Vec<str> = []
+    let seen: u64 = 0
+    for s in scenarios() {
+        let name = s.str_field("name") ?? ""
+        if !name.starts_with(prefix) {
+            continue
+        }
+        seen += 1
+        let f = check_scenario(s)
+        if !f.is_empty() {
+            failures.push(f)
+        }
+    }
+    if seen == 0 {
+        return "no scenarios for $prefix"
+    }
+    std.text.join(failures, "\n")
+}
+
+test "verifyLineage matches Meridian on the lineage-unit.test.ts cases" {
+    assert check_prefix("lineage-unit.test.ts") == ""
+}
+
+test "verifyLineage matches Meridian on the lineage-regroup.test.ts cases" {
+    assert check_prefix("lineage-regroup.test.ts") == ""
+}
+
+test "verifyLineage keeps an interrupted mapping's withheld proof when it realigns" {
+    assert check_prefix("interruptedTurn") == ""
+}
+
+test "lineage-unit.test.ts: withClientAssistantUuid overwrites, clears and pads the client slot" {
+    let a = with_client_assistant_uuid([.None, .Some("u1")], 1, .Some("u2"))
+    assert stringify(json_opt_strs(a)) == "[null,\"u2\"]"
+    let b = with_client_assistant_uuid([.None, .Some("u1")], 1, .None)
+    assert stringify(json_opt_strs(b)) == "[null,null]"
+    let c = with_client_assistant_uuid([], 3, .Some("u"))
+    assert stringify(json_opt_strs(c)) == "[null,null,null,\"u\"]"
+}
+
+test "lineage-unit.test.ts: reconcileReturnedSessionUuids keeps inherited UUIDs and replaces trailing slots" {
+    let kept = reconcile_returned_session_uuids([.Some("a"), .None], 1, .Some("n"), .Some("s"), .Some("s"))
+    assert stringify(json_opt_strs(kept)) == "[\"a\",null]"
+    let fork = reconcile_returned_session_uuids([.Some("a"), .Some("old"), .Some("x")], 1, .Some("n"), .Some("s"), .Some("t"))
+    assert stringify(json_opt_strs(fork)) == "[\"a\",\"n\"]"
+}
+
+test "lineage-unit.test.ts: describeLineageMismatch classifies block changes" {
+    assert classify_block_change(.Some(["a"]), .Some(["a", "b"])) == "appended"
+    assert classify_block_change(.Some(["a", "b"]), .Some(["a"])) == "dropped"
+    assert classify_block_change(.Some(["a", "b"]), .Some(["b", "a"])) == "reordered"
+    assert classify_block_change(.Some(["a", "b"]), .Some(["a", "c"])) == "rewritten"
+    assert classify_block_change(.None, .Some(["a"])) == "unknown"
+}

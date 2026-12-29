@@ -1,0 +1,584 @@
+namespace blood_meridian.session
+
+// Cross-process turn locks: `src/proxy/session/crossProcessTurnCoordinator.ts`
+// (session SPEC, "Abandoned turn locks"). One logical turn key is serialised
+// across processes by a directory `<root>/<sha256(key)>.lock` holding
+// `owner.json` and an empty `heartbeat-<token>` whose mtime the holder keeps
+// fresh. The root is `<session dir>/turn-locks`.
+//
+// - Publication: a fully written candidate directory
+//   (`<lock>.candidate-<pid>-<token>`) is renamed into place; a competing
+//   non-empty directory makes the rename fail, so exactly one holder wins.
+// - Recovery: a lock whose heartbeat is older than `stale_after_ms` and whose
+//   owner is provably dead, or one this registry abandoned, or an ownerless
+//   lock whose last activity predates the current boot, is moved aside under
+//   a recovery claim and removed.
+// - Release: rename to `<lock>.released-<token>`, re-check identity and
+//   token, then remove.
+//
+// Meridian refreshes the heartbeat from a background timer. Here the holder
+// drives it: call `TurnLease.heartbeat` at least every
+// `heartbeat_interval_ms` (`TurnLease.heartbeat_due` says when). A failed
+// release is not retried in the background; this process's next acquire
+// reclaims the lock at once (`abandonedBySelf`), as Meridian's does.
+
+pub const TURN_OWNER_FILE: str = "owner.json"
+pub const DEFAULT_TURN_ACQUIRE_TIMEOUT_MS: u64 = 30000
+pub const DEFAULT_TURN_STALE_AFTER_MS: u64 = 30000
+pub const DEFAULT_TURN_RETRY_DELAY_MS: u64 = 25
+
+/// `CrossProcessTurnAcquireTimeoutError`.
+@derive(Copy, Show)
+pub struct TurnAcquireTimeout {
+    pub timeout_ms: u64
+}
+
+/// `CrossProcessTurnOwnershipError`.
+@derive(Show)
+pub struct TurnOwnershipError {
+    pub why: str
+}
+
+/// A turn-lock filesystem failure, or an acquire that was cancelled.
+@derive(Show)
+pub struct TurnLockError {
+    pub why: str
+    pub cancelled: bool = false
+}
+
+/// `CrossProcessTurnCoordinator`'s settings.
+pub struct TurnCoordinator {
+    pub root: str
+    pub acquire_timeout_ms: u64 = DEFAULT_TURN_ACQUIRE_TIMEOUT_MS
+    pub stale_after_ms: u64 = DEFAULT_TURN_STALE_AFTER_MS
+    /// `.None` is `max(1, floor(stale_after_ms / 3))`.
+    pub heartbeat_interval_ms: Option<u64> = .None
+    pub retry_delay_ms: u64 = DEFAULT_TURN_RETRY_DELAY_MS
+}
+
+/// Builds the coordinator from C1's session settings, as `server.ts` does:
+/// `turn_stale_ms`, `turn_acquire_timeout_ms` and `turn_retry_ms`.
+pub fn TurnCoordinator.from_config(session_dir: str, session: blood_meridian.config.SessionConfig) -> TurnCoordinator {
+    TurnCoordinator {
+        root: std.path.join(session_dir, "turn-locks")
+        acquire_timeout_ms: session.turn_acquire_timeout_ms.to_u64()
+        stale_after_ms: session.turn_stale_ms.to_u64()
+        retry_delay_ms: session.turn_retry_ms.to_u64()
+    }
+}
+
+pub fn TurnCoordinator.heartbeat_every(c: TurnCoordinator) -> u64 {
+    c.heartbeat_interval_ms ?? std.num.max(1, c.stale_after_ms / 3)
+}
+
+/// `lockName(key)`.
+pub fn turn_lock_name(key: str) -> str {
+    "${sha256_hex(key)}.lock"
+}
+
+/// The lock directory for `key`.
+pub fn TurnCoordinator.lock_path(c: TurnCoordinator, key: str) -> str {
+    std.path.join(c.root, turn_lock_name(key))
+}
+
+/// `OwnerRecord`.
+pub struct TurnOwner {
+    pub token: str
+    pub lock_registry_id: Option<str>
+    pub pid: f64
+    pub hostname: str
+    pub created_at: f64
+    pub incarnation: ProcessIncarnation
+}
+
+/// `JSON.stringify(owner)`: `{ token, lockRegistryId, pid, hostname,
+/// createdAt, incarnation }`.
+pub fn TurnOwner.to_text(o: TurnOwner) -> str {
+    let m: JsMap<Json> = JsMap.new()
+    m.set("token", .Str(o.token.clone()))
+    if o.lock_registry_id is .Some(r) {
+        m.set("lockRegistryId", .Str(r.clone()))
+    }
+    m.set("pid", .Num(o.pid))
+    m.set("hostname", .Str(o.hostname.clone()))
+    m.set("createdAt", .Num(o.created_at))
+    m.set("incarnation", o.incarnation.to_json())
+    stringify(.Obj(m))
+}
+
+/// `readOwner`'s validation: a JSON object with a non-empty string token, a
+/// positive integer pid, a string hostname, a finite createdAt and a valid
+/// incarnation. Anything else (including NUL-filled data) is no owner.
+pub fn parse_turn_owner(raw: str) -> Option<TurnOwner> {
+    let v = parse_json(raw) ?? Json.Null
+    if !(v is .Obj(_)) {
+        return .None
+    }
+    let token = v.str_field("token") ?? ""
+    let .Some(pid) = v.num_field("pid") else {
+        return .None
+    }
+    let .Some(hostname) = v.str_field("hostname") else {
+        return .None
+    }
+    let .Some(created_at) = v.num_field("createdAt") else {
+        return .None
+    }
+    let .Some(incarnation) = parse_process_incarnation(v.field("incarnation") ?? Json.Null) else {
+        return .None
+    }
+    if token.is_empty() || pid.trunc() != pid || pid <= 0.0 || !is_finite(created_at) {
+        return .None
+    }
+    .Some(TurnOwner { token, lock_registry_id: v.str_field("lockRegistryId"), pid, hostname, created_at, incarnation })
+}
+
+/// `LockSnapshot`.
+pub struct TurnLockSnapshot {
+    pub dev: u64
+    pub ino: u64
+    pub mtime_ms: f64
+    pub owner: Option<TurnOwner>
+    pub heartbeat_mtime_ms: Option<f64>
+}
+
+priv fn mtime_ms_of(st: std.sys.Stat) -> f64 {
+    st.modified.ns.to_f64() / 1000000.0
+}
+
+priv fn turn_io(e: std.sys.IoError, what: str) -> TurnLockError {
+    TurnLockError { why: "[crossProcessTurnCoordinator] $what failed: ${e.kind.message()} (${e.path})" }
+}
+
+/// `snapshotLock(lockPath)`.
+pub fn snapshot_turn_lock(lock_path: str) -> Option<TurnLockSnapshot> needs { std.sys.Fs } fails { TurnLockError } {
+    let st = std.sys.Fs.lstat(lock_path) catch {
+        e => {
+            if e.kind is .NotFound {
+                return .None
+            }
+            fail turn_io(e, "lstat")
+        }
+    }
+    if !(st.kind is .Dir) {
+        fail TurnLockError { why: "Cross-process turn lock is not a directory: $lock_path" }
+    }
+    let raw = std.sys.Fs.read(std.path.join(lock_path, TURN_OWNER_FILE)) catch {
+        e => {
+            if !(e.kind is .NotFound) {
+                fail turn_io(e, "owner read")
+            }
+            []
+        }
+    }
+    let owner = if raw.is_empty() { Option<TurnOwner>.None } else { parse_turn_owner(decode_utf8_lossy(raw.view_of())) }
+    let heartbeat: Option<f64> = match owner {
+        .Some(o) => {
+            let hb = std.sys.Fs.stat(std.path.join(lock_path, "heartbeat-${o.token}")) catch {
+                e => {
+                    if !(e.kind is .NotFound) {
+                        fail turn_io(e, "heartbeat stat")
+                    }
+                    return .Some(TurnLockSnapshot { dev: st.dev, ino: st.inode, mtime_ms: mtime_ms_of(st), owner: .Some(o.clone()), heartbeat_mtime_ms: .None })
+                }
+            }
+            .Some(mtime_ms_of(hb))
+        }
+        .None => newest_ownerless_activity(lock_path)?
+    }
+    .Some(TurnLockSnapshot { dev: st.dev, ino: st.inode, mtime_ms: mtime_ms_of(st), owner, heartbeat_mtime_ms: heartbeat })
+}
+
+/// `newestOwnerlessActivity(lockPath)`: the newest mtime of `owner.json` and
+/// every `heartbeat-*` file.
+priv fn newest_ownerless_activity(lock_path: str) -> Option<f64> needs { std.sys.Fs } fails { TurnLockError } {
+    let entries = std.sys.Fs.list(lock_path) catch {
+        e => {
+            if e.kind is .NotFound {
+                return .None
+            }
+            fail turn_io(e, "list")
+        }
+    }
+    let newest: Option<f64> = .None
+    for e in entries {
+        if e.name != TURN_OWNER_FILE && !e.name.starts_with("heartbeat-") {
+            continue
+        }
+        let st = std.sys.Fs.stat(std.path.join(lock_path, e.name)) catch {
+            err => {
+                if err.kind is .NotFound {
+                    continue
+                }
+                fail turn_io(err, "stat")
+            }
+        }
+        let m = mtime_ms_of(st)
+        newest = .Some(if newest is .Some(n) && n > m { n } else { m })
+    }
+    newest
+}
+
+/// `RecoveryPolicy`.
+@derive(Copy)
+pub struct TurnRecoveryPolicy {
+    pub stale_after_ms: f64
+    /// `.None` when the host cannot report its boot time: an ownerless lock
+    /// then never counts as from an earlier boot.
+    pub boot_time_ms: Option<f64>
+}
+
+/// `canRecover(snapshot, policy, now)`. `abandoned_by_self` and `owner_dead`
+/// are the answers for this snapshot's owner.
+priv fn can_recover_turn_lock(s: TurnLockSnapshot, policy: TurnRecoveryPolicy, now: f64, abandoned_by_self: bool, owner_dead: bool) -> bool {
+    if s.owner.is_some() && abandoned_by_self {
+        return true
+    }
+    let hb = s.heartbeat_mtime_ms ?? 0.0
+    let last = if s.owner.is_some() { s.heartbeat_mtime_ms ?? s.mtime_ms } else { if s.mtime_ms > hb { s.mtime_ms } else { hb } }
+    if now - last <= policy.stale_after_ms {
+        return false
+    }
+    if s.owner.is_some() {
+        return owner_dead
+    }
+    // `ownerlessFromEarlierBoot`.
+    let activity = if s.mtime_ms > hb { s.mtime_ms } else { hb }
+    policy.boot_time_ms is .Some(boot) && activity < boot - BOOT_CLOCK_TOLERANCE_MS
+}
+
+/// A held turn lock (`CrossProcessTurnLease`).
+pub struct TurnLease {
+    pub lock_path: str
+    pub token: str
+    pub waited_ms: u64
+    pub heartbeat_interval_ms: u64
+    priv last_beat_ms: f64
+    priv heartbeat_error: Option<str>
+    priv released: bool
+}
+
+/// Whether the holder should refresh the heartbeat now.
+pub fn TurnLease.heartbeat_due(l: TurnLease, now_ms: f64) -> bool {
+    !l.released && now_ms - l.last_beat_ms >= l.heartbeat_interval_ms.to_f64()
+}
+
+/// One heartbeat: sets the heartbeat file's times to now. A failure is kept
+/// and reported by `release`, as Meridian's timer does.
+pub fn TurnLease.heartbeat(mut l: TurnLease, now_ms: f64) needs { std.os.Libc } {
+    if l.released {
+        return
+    }
+    let path = std.path.join(l.lock_path, "heartbeat-${l.token}")
+    let r = try std.os.utimens(path, std.os.FileTimes { access: std.os.Timespec { sec: 0, nsec: std.os.UTIME_NOW }, modified: std.os.Timespec { sec: 0, nsec: std.os.UTIME_NOW } }, 0)
+    match r {
+        .Ok(_) => l.heartbeat_error = .None
+        .Err(e) => l.heartbeat_error = .Some(e.message())
+    }
+    l.last_beat_ms = now_ms
+}
+
+/// Shared state for every lock protocol in this process: its identity and
+/// its live-token registry (`liveLockTokens.ts`).
+pub struct LockContext {
+    pub host: HostIdentity
+    pub registry: LockRegistry
+}
+
+pub fn LockContext.capture(host_id_pin: Option<str>) -> LockContext needs { SessionEnv, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    LockContext { host: HostIdentity.capture(host_id_pin), registry: LockRegistry.new() }
+}
+
+priv fn turn_owner_abandoned_by_self(ctx: LockContext, o: TurnOwner) -> bool {
+    abandoned_by_self(ctx.registry, ctx.host, o.token, o.lock_registry_id, o.incarnation)
+}
+
+priv fn snapshot_recoverable(ctx: LockContext, s: TurnLockSnapshot, policy: TurnRecoveryPolicy, now: f64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let by_self = match s.owner {
+        .Some(o) => turn_owner_abandoned_by_self(ctx, o)
+        .None => false
+    }
+    // Probe only when age allows recovery: the probe can spawn a process.
+    let probe = match s.owner {
+        .Some(o) => {
+            let last = s.heartbeat_mtime_ms ?? s.mtime_ms
+            now - last > policy.stale_after_ms && process_incarnation_is_dead(ctx.host, o.incarnation)
+        }
+        .None => false
+    }
+    can_recover_turn_lock(s, policy, now, by_self, probe)
+}
+
+/// `initializeRoot()`: a private 0700 directory, never a symlink.
+pub fn TurnCoordinator.initialize_root(c: TurnCoordinator) needs { std.sys.Fs } fails { TurnLockError } {
+    std.sys.Fs.make_dir_all(c.root) catch {
+        e => fail turn_io(e, "root create")
+    }
+    let st = std.sys.Fs.lstat(c.root) catch {
+        e => fail turn_io(e, "root lstat")
+    }
+    if !(st.kind is .Dir) {
+        fail TurnLockError { why: "Cross-process turn root is not a private directory: ${c.root}" }
+    }
+    let fd = std.sys.Fs.open(c.root, .Read) catch {
+        e => fail turn_io(e, "root open")
+    }
+    let r = try std.sys.set_file_mode(fd, 0o700)
+    std.sys.Fs.close_quiet(move fd)
+    if r is .Err(e) {
+        fail turn_io(e, "root chmod")
+    }
+}
+
+/// `isHeld(key)`: whether any process holds the lock or left it behind.
+pub fn TurnCoordinator.is_held(c: TurnCoordinator, key: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(c.lock_path(key)) ?? false
+}
+
+/// `tryAcquire(lockPath, arrivedAt)`.
+priv fn try_acquire_turn(mut ctx: LockContext, c: TurnCoordinator, lock_path: str, arrived_at: f64) -> Option<TurnLease> needs { SessionEnv, std.sys.Fs } fails { TurnLockError } {
+    let .Some(inc) = ctx.host.current else {
+        fail TurnLockError { why: "cannot capture turn-lock owner process incarnation" }
+    }
+    let owner = TurnOwner {
+        token: SessionEnv.uuid()
+        lock_registry_id: .Some(ctx.registry.id.clone())
+        pid: ctx.host.pid.to_f64()
+        hostname: ctx.host.hostname.clone()
+        created_at: SessionEnv.now_ms()
+        incarnation: inc.clone()
+    }
+    ctx.registry.hold(owner.token)
+    let candidate = "$lock_path.candidate-${ctx.host.pid}-${owner.token}"
+    let published = false
+    let r = try {
+        std.sys.Fs.create_dir_mode(candidate, 0o700)?
+        write_new_file(std.path.join(candidate, TURN_OWNER_FILE), std.bytes.of_str(owner.to_text()))?
+        write_new_file(std.path.join(candidate, "heartbeat-${owner.token}"), [])?
+        let moved = try std.sys.Fs.rename(candidate, lock_path)
+        match moved {
+            .Ok(_) => {
+                published = true
+                true
+            }
+            .Err(e) => {
+                if rename_was_blocked(e) {
+                    false
+                } else {
+                    fail e
+                }
+            }
+        }
+    }
+    if !published {
+        std.sys.Fs.remove_tree(candidate) ?? ()
+    }
+    let won = match r {
+        .Ok(w) => w
+        .Err(e) => {
+            ctx.registry.drop_token(owner.token)
+            fail turn_io(e, "acquire")
+        }
+    }
+    if !won {
+        ctx.registry.drop_token(owner.token)
+        return .None
+    }
+    let now = SessionEnv.now_ms()
+    .Some(TurnLease {
+        lock_path: lock_path.clone()
+        token: owner.token.clone()
+        waited_ms: if now > arrived_at { (now - arrived_at).to_u64() } else { 0 }
+        heartbeat_interval_ms: c.heartbeat_every()
+        last_beat_ms: now
+        heartbeat_error: .None
+        released: false
+    })
+}
+
+/// Creates `path` exclusively (0600) and writes `bytes`, without fsync:
+/// Meridian's `writeFile(path, data, { flag: "wx", mode: 0o600 })`.
+priv fn write_new_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    let r = try {
+        std.sys.set_file_mode(fd, 0o600)?
+        if bytes.len() > 0 {
+            std.sys.Fs.write_all(fd, bytes)?
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+/// `tryAcquireIdle(key)`: one attempt, no waiting and no recovery.
+pub fn TurnCoordinator.try_acquire_idle(c: TurnCoordinator, mut ctx: LockContext, key: str) -> Option<TurnLease> needs { SessionEnv, std.sys.Fs } fails { TurnLockError } {
+    let arrived = SessionEnv.now_ms()
+    c.initialize_root()?
+    try_acquire_turn(mut ctx, c, c.lock_path(key), arrived)?
+}
+
+/// `acquire(key, signal)`: waits up to `acquire_timeout_ms`, recovering a
+/// recoverable lock. `cancelled` is polled between attempts (the abort
+/// signal). `boot_time_ms` is `currentBootTimeMs()`.
+pub fn TurnCoordinator.acquire(c: TurnCoordinator, mut ctx: LockContext, key: str, boot_time_ms: Option<f64>, cancelled: () -> bool) -> TurnLease needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env, std.os.Libc } fails { TurnLockError, TurnAcquireTimeout, TurnOwnershipError } {
+    if cancelled() {
+        fail TurnLockError { why: "The request was cancelled", cancelled: true }
+    }
+    let arrived = SessionEnv.now_ms()
+    let deadline = arrived + c.acquire_timeout_ms.to_f64()
+    let lock_path = c.lock_path(key)
+    let policy = TurnRecoveryPolicy { stale_after_ms: c.stale_after_ms.to_f64(), boot_time_ms }
+    c.initialize_root()?
+    loop {
+        if cancelled() {
+            fail TurnLockError { why: "The request was cancelled", cancelled: true }
+        }
+        let remaining = deadline - SessionEnv.now_ms()
+        if remaining <= 0.0 {
+            fail TurnAcquireTimeout { timeout_ms: c.acquire_timeout_ms }
+        }
+        let got = try_acquire_turn(mut ctx, c, lock_path, arrived)?
+        if move got is .Some(lease) {
+            if cancelled() {
+                release_turn_lease(mut ctx, move lease)?
+                fail TurnLockError { why: "The request was cancelled", cancelled: true }
+            }
+            if SessionEnv.now_ms() > deadline {
+                release_turn_lease(mut ctx, move lease)?
+                fail TurnAcquireTimeout { timeout_ms: c.acquire_timeout_ms }
+            }
+            return lease
+        }
+        if snapshot_turn_lock(lock_path)? is .Some(snap) {
+            if snapshot_recoverable(ctx, snap, policy, SessionEnv.now_ms()) {
+                recover_turn_lock(mut ctx, lock_path, snap, policy)?
+                continue
+            }
+        }
+        let wait = std.num.min(c.retry_delay_ms.to_f64(), remaining)
+        std.sys.Clock.sleep(std.time.Duration { ns: (wait * 1000000.0).to_i64() })
+    }
+}
+
+priv fn same_turn_identity(a: TurnLockSnapshot, b: TurnLockSnapshot) -> bool {
+    a.dev == b.dev && a.ino == b.ino
+}
+
+/// `recover(lockPath, snapshot)`.
+pub fn recover_turn_lock(mut ctx: LockContext, lock_path: str, snap: TurnLockSnapshot, policy: TurnRecoveryPolicy) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { TurnLockError, TurnOwnershipError } {
+    // An ownerless lock has no token, so its directory identity names it.
+    let generation: str = match snap.owner {
+        .Some(o) => o.token.clone()
+        .None => {
+            let m: str = ""
+            push_js_number(mut m, snap.mtime_ms)
+            "ownerless:${snap.dev}:${snap.ino}:$m"
+        }
+    }
+    let claim_path = recovery_claim_path(lock_path, generation)
+    let .Some(claim) = new_claim_owner(ctx.registry, ctx.host, generation) else {
+        fail TurnLockError { why: "cannot capture recovery owner process incarnation" }
+    }
+    let won = try {
+        if publish_claim(mut ctx.registry, ctx.host, claim_path, claim)? {
+            true
+        } else if !retire_dead_claim(ctx.registry, ctx.host, claim_path, generation)? {
+            false
+        } else {
+            publish_claim(mut ctx.registry, ctx.host, claim_path, claim)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail TurnLockError { why: "[crossProcessTurnCoordinator] recovery claim failed: ${kind.message()} ($path)" }
+        StoreError { why } => fail TurnOwnershipError { why }
+    }
+    if !won {
+        return
+    }
+    let resolved = false
+    let outcome = try {
+        let current = snapshot_turn_lock(lock_path)?
+        if current is .Some(cur) && same_turn_identity(snap, cur) {
+            if snapshot_recoverable(ctx, cur, policy, SessionEnv.now_ms()) {
+                let moved_path = "$lock_path.stale-${SessionEnv.uuid()}"
+                let renamed = try std.sys.Fs.rename(lock_path, moved_path)
+                match renamed {
+                    .Ok(_) => {
+                        resolved = true
+                        let moved = snapshot_turn_lock(moved_path)?
+                        if !(moved is .Some(m) && same_turn_identity(cur, m)) {
+                            fail TurnLockError { why: "Lock changed during claimed stale recovery" }
+                        }
+                        std.sys.Fs.remove_tree(moved_path) ?? ()
+                        if cur.owner.is_none() {
+                            std.sys.Stdio.eprintln("[crossProcessTurnCoordinator] reclaimed turn lock ${std.path.file_name(lock_path) ?? lock_path} with no readable owner from before the current boot")
+                        }
+                    }
+                    .Err(e) => {
+                        if e.kind is .NotFound {
+                            resolved = true
+                        } else {
+                            fail turn_io(e, "recovery rename")
+                        }
+                    }
+                }
+            }
+        } else {
+            resolved = true
+        }
+    }
+    release_claim(claim_path, claim)
+    ctx.registry.drop_token(claim.token)
+    if resolved {
+        cleanup_tombstones(claim_path)
+    }
+    outcome?
+}
+
+/// `release()` / `releaseOwned(lockPath, token)`. The token is dropped
+/// whatever happens: the turn is over.
+pub fn release_turn_lease(mut ctx: LockContext, move lease: TurnLease) needs { std.sys.Fs } fails { TurnLockError, TurnOwnershipError } {
+    release_owned(lease.lock_path, lease.token, lease.heartbeat_error) catch {
+        TurnLockError { why, cancelled } => {
+            ctx.registry.drop_token(lease.token)
+            fail TurnLockError { why, cancelled }
+        }
+        TurnOwnershipError { why } => {
+            ctx.registry.drop_token(lease.token)
+            fail TurnOwnershipError { why }
+        }
+    }
+    ctx.registry.drop_token(lease.token)
+}
+
+priv fn release_owned(lock_path: str, token: str, heartbeat_error: Option<str>) needs { std.sys.Fs } fails { TurnLockError, TurnOwnershipError } {
+    let before = snapshot_turn_lock(lock_path)?
+    let .Some(b) = before else {
+        fail TurnOwnershipError { why: "Cross-process turn lease no longer owns its lock" }
+    }
+    if !(b.owner is .Some(o) && o.token == token) {
+        fail TurnOwnershipError { why: "Cross-process turn lease no longer owns its lock" }
+    }
+    let moved_path = "$lock_path.released-$token"
+    std.sys.Fs.rename(lock_path, moved_path) catch {
+        e => {
+            if e.kind is .NotFound {
+                fail TurnOwnershipError { why: "Cross-process turn lease no longer owns its lock" }
+            }
+            fail turn_io(e, "release rename")
+        }
+    }
+    let moved = snapshot_turn_lock(moved_path)?
+    let ok = moved is .Some(m) && same_turn_identity(b, m) && (m.owner is .Some(mo) && mo.token == token)
+    if !ok {
+        std.sys.Fs.rename(moved_path, lock_path) catch {
+            e => fail TurnOwnershipError { why: "Lock changed during atomic recovery and could not be restored: ${e.kind.message()}" }
+        }
+        fail TurnOwnershipError { why: "Refused to release a lock owned by another token" }
+    }
+    std.sys.Fs.remove_tree(moved_path) catch {
+        e => fail turn_io(e, "release remove")
+    }
+    if heartbeat_error is .Some(h) {
+        fail TurnLockError { why: "Cross-process turn heartbeat failed: $h" }
+    }
+}

@@ -1,0 +1,117 @@
+namespace blood_meridian.plugins
+
+// Port of src/proxy/plugins/validation.ts. A native transform is a typed
+// Blood value, so most of `validateTransform` cannot fail for one; the full
+// check also runs over `ExportShape`, the description of a JavaScript export
+// that the JavaScript plugin host (task L3) will report.
+
+/// `KNOWN_HOOKS`, in upstream's order: the order `hooks` lists them in.
+pub const KNOWN_HOOKS: [str; 7] = ["onRequest", "onResponse", "onTelemetry", "onSession", "onToolUse", "onToolResult", "onError"]
+
+/// `ValidationResult`.
+@derive(Eq, Show)
+pub struct ValidationResult {
+    pub valid: bool
+    pub hooks: Vec<str>
+    pub error: Option<str> = .None
+    /// Adapter names the plugin scopes to that no adapter has. Upstream
+    /// computes these and nothing reads them, so nothing logs them.
+    pub warnings: Option<Vec<str>> = .None
+}
+
+/// A JavaScript module export as `validateTransform` sees it.
+@derive(Eq, Show)
+pub struct ExportShape {
+    /// `typeof exported`; `"object"` for `null`.
+    pub type_of: str
+    pub is_null: bool = false
+    /// `typeof name`, and the name when it is a string.
+    pub name_type: str = "undefined"
+    pub name: str = ""
+    /// `(hook, typeof value)` for each known hook whose value is not
+    /// `undefined`.
+    pub hook_types: Vec<(str, str)> = []
+    /// `adapters` when it is an array: each item, `.None` for a non-string.
+    pub adapters: Option<Vec<Option<str>>> = .None
+}
+
+/// `validateTransform(exported)` for a JavaScript export.
+pub fn validate_export(e: ExportShape) -> ValidationResult {
+    if e.is_null || e.type_of != "object" {
+        return invalid("Plugin must export an object")
+    }
+    if e.name_type != "string" || e.name.is_empty() {
+        return invalid("Plugin must have a name: string property")
+    }
+    let hooks: Vec<str> = []
+    for hook in KNOWN_HOOKS {
+        for h in e.hook_types {
+            if h.0 != hook {
+                continue
+            }
+            if h.1 != "function" {
+                return invalid("${hook} must be a function, got ${h.1}")
+            }
+            hooks.push(hook.clone())
+            break
+        }
+    }
+    let unknown: Vec<str> = []
+    if e.adapters is .Some(list) {
+        let known = blood_meridian.adapters.list_adapter_names()
+        for a in list {
+            if a is .Some(name) && !known.contains(name) {
+                unknown.push(name.clone())
+            }
+        }
+    }
+    ValidationResult { valid: true, hooks, warnings: if unknown.is_empty() { .None } else { .Some(unknown) } }
+}
+
+/// `validateTransform(transform)` for a native transform.
+pub fn validate_transform(t: blood_meridian.adapters.Transform) -> ValidationResult {
+    if t.name.is_empty() {
+        return invalid("Plugin must have a name: string property")
+    }
+    let unknown: Vec<str> = []
+    if t.adapters is .Some(list) {
+        let known = blood_meridian.adapters.list_adapter_names()
+        for a in list {
+            if !known.contains(a) {
+                unknown.push(a.clone())
+            }
+        }
+    }
+    ValidationResult { valid: true, hooks: hooks_of(t), warnings: if unknown.is_empty() { .None } else { .Some(unknown) } }
+}
+
+/// The hooks a native transform defines, in `KNOWN_HOOKS` order.
+pub fn hooks_of(t: blood_meridian.adapters.Transform) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.on_request.is_some() {
+        out.push("onRequest")
+    }
+    if t.on_response.is_some() {
+        out.push("onResponse")
+    }
+    if t.on_telemetry.is_some() {
+        out.push("onTelemetry")
+    }
+    if t.on_session.is_some() {
+        out.push("onSession")
+    }
+    if t.on_tool_use.is_some() {
+        out.push("onToolUse")
+    }
+    if t.on_tool_result.is_some() {
+        out.push("onToolResult")
+    }
+    if t.on_error.is_some() {
+        out.push("onError")
+    }
+    out
+}
+
+priv fn invalid(message: str) -> ValidationResult {
+    ValidationResult { valid: false, hooks: [], error: .Some(message.clone()) }
+}

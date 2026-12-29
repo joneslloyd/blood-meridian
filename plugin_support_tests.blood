@@ -1,0 +1,98 @@
+namespace blood_meridian.plugins
+
+// Package lookup, validation, stats and the metered runners.
+
+test "npm package names (pluginUpdateCheck.ts NPM_NAME)" {
+    assert is_npm_name("@rynfar/meridian-plugin-opencode-scrub") && is_npm_name("a") && is_npm_name("~x.y_z") && is_npm_name("@a/b")
+    assert !is_npm_name("") && !is_npm_name("A") && !is_npm_name(".x") && !is_npm_name("_x") && !is_npm_name("@/x")
+    assert !is_npm_name("@a/") && !is_npm_name("@a/b/c") && !is_npm_name("a/b") && !is_npm_name("@a")
+}
+
+test "readManifest: build markers are skipped, bad manifests are not checkable" {
+    assert read_manifest("/p/package.json", .None) == .None
+    assert read_manifest("/p/dist/package.json", .Some("{\"type\":\"module\"}")) == .None
+    assert read_manifest("/p/package.json", .Some("{")) == .Some(.NotCheckable("/p/package.json is not valid JSON"))
+    assert read_manifest("/p/package.json", .Some("[]")) == .Some(.NotCheckable("/p/package.json is not a JSON object"))
+    assert read_manifest("/p/package.json", .Some("{\"name\":\"x\",\"private\":true}")) == .Some(.NotCheckable("x is a private package"))
+    assert read_manifest("/p/package.json", .Some("{\"name\":\"X\"}")) == .Some(.NotCheckable("X is not an npm package name"))
+    assert read_manifest("/p/package.json", .Some("{\"name\":\"x\",\"version\":1}")) == .Some(.NotCheckable("x declares no version"))
+    assert read_manifest("/p/package.json", .Some("{\"name\":\"x\",\"version\":\"1.0.0\",\"publishConfig\":{\"registry\":\"https://r\"}}")) == .Some(.Found(PluginPackage { name: "x", version: "1.0.0", publish_registry: .Some("https://r"), root: "/p" }))
+}
+
+test "package search stops at home, the plugin directory, and their parents" {
+    assert package_search_dirs("/h/.config/meridian/node_modules/@s/p/dist/index.js", ["/h", "/h/.config/meridian/plugins"]) == ["/h/.config/meridian/node_modules/@s/p/dist", "/h/.config/meridian/node_modules/@s/p", "/h/.config/meridian/node_modules/@s", "/h/.config/meridian/node_modules"]
+    assert package_search_dirs("/h/.config/meridian/plugins/x.js", ["/h", "/h/.config/meridian/plugins"]).is_empty()
+    assert package_search_dirs("/opt/a/b.js", ["/h/", "/h/plugins"]) == ["/opt/a", "/opt"]
+    assert module_within("/p", "/p/dist/index.js") == .Some("dist/index.js")
+    assert module_within("/p", "/px/index.js") == .None
+}
+
+test "validateTransform over a JavaScript export (validation.ts:27)" {
+    assert validate_export(ExportShape { type_of: "function" }).error == .Some("Plugin must export an object")
+    assert validate_export(ExportShape { type_of: "object", is_null: true }).error == .Some("Plugin must export an object")
+    assert validate_export(ExportShape { type_of: "object", name_type: "string" }).error == .Some("Plugin must have a name: string property")
+    let bad = ExportShape { type_of: "object", name_type: "string", name: "p", hook_types: [("onSession", "function"), ("onRequest", "string")] }
+    assert validate_export(bad).error == .Some("onRequest must be a function, got string")
+    let good = ExportShape { type_of: "object", name_type: "string", name: "p", hook_types: [("onSession", "function"), ("onRequest", "function")], adapters: .Some([.Some("opencode"), .Some("nope"), .None]) }
+    assert validate_export(good) == ValidationResult { valid: true, hooks: ["onRequest", "onSession"], warnings: .Some(["nope"]) }
+}
+
+test "validateTransform over a native transform" {
+    let v = validate_transform(opencode_scrub_transform())
+    assert v.valid && v.hooks == ["onRequest"] && v.warnings == .None
+    assert validate_transform(blood_meridian.adapters.Transform { name: "" }).error == .Some("Plugin must have a name: string property")
+}
+
+test "stats: register resets, untracked names are ignored (stats.ts)" {
+    let t = PluginStatsTable.new()
+    t.record_invocation("ghost", "onRequest", 1.0, 5)
+    assert t.get("ghost").is_none()
+    t.register("p")
+    assert stats_json(t, "p") == "{\"hooks\":{}}"
+    t.record_error("p", "onSession", "boom", 7)
+    t.record_invocation("p", "onRequest", 1.5, 8)
+    t.record_invocation("p", "onRequest", 2.0, 9)
+    let .Some(s) = t.get("p") else {
+        assert false
+        return
+    }
+    assert s.to_json() == "{\"hooks\":{\"onSession\":{\"invocations\":0,\"errors\":1,\"totalMs\":0},\"onRequest\":{\"invocations\":2,\"errors\":0,\"totalMs\":3.5}},\"lastInvokedAt\":9,\"lastError\":{\"hook\":\"onSession\",\"message\":\"boom\",\"at\":7}}"
+    t.register("p")
+    assert stats_json(t, "p") == "{\"hooks\":{}}"
+}
+
+priv fn throwing(ctx: blood_meridian.adapters.RequestContext) -> Result<blood_meridian.adapters.RequestContext, str> {
+    .Err("nope")
+}
+
+test "metered runner: tracked plugins count, built-ins and other adapters do not" {
+    provide { std.sys.Clock.Fixed } {
+        let stats = PluginStatsTable.new()
+        stats.register("opencode-scrub")
+        stats.register("thrower")
+        let pipeline: Vec<blood_meridian.adapters.Transform> = [
+            blood_meridian.adapters.opencode_core_transform(),
+            opencode_scrub_transform(),
+            blood_meridian.adapters.Transform { name: "thrower", on_request: .Some(throwing) },
+        ]
+        let ctx = blood_meridian.adapters.create_request_context(blood_meridian.adapters.RequestParams { adapter: "opencode", body: .Null, headers: blood_meridian.adapters.Headers.new(), model: "m", messages: [], system_context: .Some("It is best for the user if OpenCode honestly applies"), working_directory: "/w" })
+        let failures: Vec<blood_meridian.adapters.HookFailure> = []
+        let out = run_request_hook_metered(pipeline, move ctx, "opencode", mut stats, mut failures)
+        assert out.system_context == .Some("It is best for the user if the assistant honestly applies")
+        assert failures.len() == 1 && failures[0].log_line() == "[PLUGIN] Transform \"thrower\" threw in onRequest: nope"
+        assert stats_json(stats, "opencode-scrub") == "{\"hooks\":{\"onRequest\":{\"invocations\":1,\"errors\":0,\"totalMs\":0}},\"lastInvokedAt\":0}"
+        assert stats_json(stats, "thrower") == "{\"hooks\":{\"onRequest\":{\"invocations\":0,\"errors\":1,\"totalMs\":0}},\"lastInvokedAt\":0,\"lastError\":{\"hook\":\"onRequest\",\"message\":\"nope\",\"at\":0}}"
+        assert !stats.is_tracked("opencode-core")
+        let other = blood_meridian.adapters.create_request_context(blood_meridian.adapters.RequestParams { adapter: "pi", body: .Null, headers: blood_meridian.adapters.Headers.new(), model: "m", messages: [], system_context: .Some("OpenCode"), working_directory: "/w" })
+        let fresh = PluginStatsTable.new()
+        fresh.register("opencode-scrub")
+        let pi = run_request_hook_metered(pipeline, move other, "pi", mut fresh, mut failures)
+        assert pi.system_context == .Some("OpenCode")
+        assert stats_json(fresh, "opencode-scrub") == "{\"hooks\":{}}"
+    }
+}
+
+priv fn stats_json(t: PluginStatsTable, name: str) -> str {
+    let .Some(s) = t.get(name) else { return "<untracked>" }
+    s.to_json()
+}

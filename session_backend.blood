@@ -31,7 +31,7 @@ pub service SessionStoreBackend {
     /// `finalizeSharedSessionAndPriorityAssignment(options)`.
     fn finalize_shared_session_and_priority_assignment(a: PriorityFinalizeArgs) -> bool fails { StoreError, StoreLockTimeout, SlotExhausted };
     /// `rollbackSharedSessionAndPriorityAssignment` / `recoverPriorityPublicationRollback`.
-    fn rollback_shared_session_and_priority_assignment(a: PriorityRollbackArgs, recovery: bool, block_pending_attempt: bool) -> Option<PriorityRollbackResult> fails { StoreError, StoreLockTimeout, SlotExhausted };
+    fn rollback_shared_session_and_priority_assignment(a: PriorityRollbackArgs, mode: RollbackMode) -> Option<PriorityRollbackResult> fails { StoreError, StoreLockTimeout, SlotExhausted };
     /// `attachSharedTranscriptLocator(...)`.
     fn attach_shared_transcript_locator(key: str, expected_claude_session_id: str, l: TranscriptLocator, expected_generation: Option<str>) -> Option<str> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted };
     /// `evictSharedSession(key, generation)`.
@@ -94,8 +94,8 @@ pub layer SessionStoreBackend.Json(move config: StoreConfig): SessionStoreBacken
     fn finalize_shared_session_and_priority_assignment(a: PriorityFinalizeArgs) -> bool fails { StoreError, StoreLockTimeout, SlotExhausted } {
         std.sync.Shared.with_mutex(state) { s => s.finalize_shared_session_and_priority_assignment(a)? }
     }
-    fn rollback_shared_session_and_priority_assignment(a: PriorityRollbackArgs, recovery: bool, block_pending_attempt: bool) -> Option<PriorityRollbackResult> fails { StoreError, StoreLockTimeout, SlotExhausted } {
-        std.sync.Shared.with_mutex(state) { s => s.rollback_shared_session_and_priority_assignment(a, recovery, block_pending_attempt)? }
+    fn rollback_shared_session_and_priority_assignment(a: PriorityRollbackArgs, mode: RollbackMode) -> Option<PriorityRollbackResult> fails { StoreError, StoreLockTimeout, SlotExhausted } {
+        std.sync.Shared.with_mutex(state) { s => s.rollback_shared_session_and_priority_assignment(a, mode)? }
     }
     fn attach_shared_transcript_locator(key: str, expected_claude_session_id: str, l: TranscriptLocator, expected_generation: Option<str>) -> Option<str> fails { StoreError, StoreLockTimeout, StoreInputError, SlotExhausted } {
         std.sync.Shared.with_mutex(state) { s => s.attach_shared_transcript_locator(key, expected_claude_session_id, l, expected_generation.clone())? }

@@ -16,11 +16,24 @@ pub struct SidecarCorrupt {
     pub why: str
 }
 
-/// `SessionLifecycleError` / `SessionLifecycleBacklogError`.
+/// Which `SessionLifecycleError` subclass Meridian throws.
+@derive(Copy, Eq, Show)
+pub enum LifecycleErrorKind {
+    /// `SessionLifecycleError`.
+    General
+    /// `SessionLifecycleLockError`: lock admission or acquisition failed.
+    Lock
+    /// `SessionLifecycleCorruptError`.
+    Corrupt
+    /// `SessionLifecycleBacklogError`: ownership capacity is full.
+    Backlog
+}
+
+/// `SessionLifecycleError` and its subclasses.
 @derive(Show)
 pub struct LifecycleError {
     pub why: str
-    pub backlog: bool
+    pub kind: LifecycleErrorKind = .General
 }
 
 /// A parsed sidecar. `head` is the top-level object with its `resources`
@@ -419,7 +432,6 @@ pub fn parse_sidecar(raw: str, source: str) -> Sidecar fails { SidecarCorrupt } 
 // --- Selection rules ---
 
 /// The lifecycle's numeric options (`SessionLifecycleOptions`).
-@derive(Copy)
 pub struct LifecycleOptions {
     pub max_pending: u64 = 256
     pub max_tombstones: u64 = 256
@@ -614,7 +626,7 @@ pub fn reconcile_sidecar(mut s: Sidecar, pins: PinIndex, o: LifecycleOptions, no
         result.resources_pinned += 1
         let st = state_of(s.resources.value_at(i))
         if st == "deleted" {
-            fail LifecycleError { why: "pinned transcript $key was already deleted", backlog: false }
+            fail LifecycleError { why: "pinned transcript $key was already deleted", kind: .General }
         }
         if st == "prepared" || st == "retired" {
             s.resources.update_at(i) { x =>
@@ -716,11 +728,11 @@ pub fn claim_deletion(mut s: Sidecar, key: str, now: f64, deletion_token: str, o
 /// message of a failed attempt.
 pub fn finish_deletion(mut s: Sidecar, key: str, deletion_token: str, failure: Option<str>, o: LifecycleOptions, now: f64) fails { LifecycleError } {
     let .Some(i) = s.resources.position(key) else {
-        fail LifecycleError { why: "deletion lease for $key was lost", backlog: false }
+        fail LifecycleError { why: "deletion lease for $key was lost", kind: .General }
     }
     let r = s.resources.value_at(i)
     if state_of(r) != "deleting" || obj_str(r, "deletionToken") != .Some(deletion_token.clone()) {
-        fail LifecycleError { why: "deletion lease for $key was lost", backlog: false }
+        fail LifecycleError { why: "deletion lease for $key was lost", kind: .General }
     }
     s.resources.update_at(i) { x =>
         x.set("updatedAt", .Num(now))
@@ -824,10 +836,10 @@ pub fn assert_resource_capacity(s: Sidecar, o: LifecycleOptions, max_stored_sess
     }
     let max_owned = o.max_owned ?? std.num.min(9007199254740991, max_stored_sessions * 2 + o.max_pending)
     if owned >= max_owned {
-        fail LifecycleError { why: "session transcript ownership capacity is full", backlog: true }
+        fail LifecycleError { why: "session transcript ownership capacity is full", kind: .Backlog }
     }
     if next_is_prepared && pending_resource_count(s) >= o.max_pending {
-        fail LifecycleError { why: "session transcript ownership backlog is full", backlog: true }
+        fail LifecycleError { why: "session transcript ownership backlog is full", kind: .Backlog }
     }
 }
 

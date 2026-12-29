@@ -1,0 +1,1044 @@
+namespace blood_meridian.session
+
+// The JSON transcript lifecycle: `src/proxy/sessionLifecycle.ts` (session
+// SPEC, "Abandoned lifecycle and store locks", "Process-lifetime files";
+// ARCHITECTURE.md, "Transcript publication lifetime").
+//
+// Every transaction holds `session-gc.json.lock`, reads `session-gc.json`,
+// changes it, and writes it back durably (temp file, fsync, rename, chmod
+// 0600, directory fsync). The lock is a file linked from a candidate
+// `session-gc.json.lock.candidate-<pid>-<uuid>` holding
+// `<owner JSON>\n<Date.now()>\n`; it is not fsynced, so an unreadable owner
+// is recoverable once its mtime predates the current boot.
+//
+// Meridian queues callers of one lock path in-process (lifecycleLockQueue.ts)
+// before they touch the file. Here a `Lifecycle` value is used by one caller
+// at a time; a server sharing it across requests wraps it in a mutex, which
+// gives the same FIFO admission without the queue's capacity and stall
+// errors.
+
+pub const DEFAULT_LIFECYCLE_LOCK_WAIT_MS: u64 = 2000
+pub const DEFAULT_LIFECYCLE_LOCK_RETRY_MS: u64 = 25
+pub const DEFAULT_LIFECYCLE_LOCK_STALE_MS: u64 = 60000
+pub const DEFAULT_DELETE_TIMEOUT_MS: u64 = 30000
+/// `SESSION_GC_NOT_FOUND_EXIT_CODE`.
+pub const SESSION_GC_NOT_FOUND_EXIT_CODE: u8 = 69
+
+/// Where the lifecycle lives and how it behaves (`SessionLifecycleOptions`).
+pub struct LifecycleSettings {
+    pub dir: str
+    pub options: LifecycleOptions = LifecycleOptions {}
+    pub lock_wait_ms: u64 = DEFAULT_LIFECYCLE_LOCK_WAIT_MS
+    pub lock_retry_ms: u64 = DEFAULT_LIFECYCLE_LOCK_RETRY_MS
+    pub lock_stale_ms: u64 = DEFAULT_LIFECYCLE_LOCK_STALE_MS
+    /// `getMaxStoredSessionsLimit()`, for the ownership ceiling.
+    pub max_stored_sessions: u64 = DEFAULT_MAX_STORED_SESSIONS
+    pub deletion_timeout_ms: u64 = DEFAULT_DELETE_TIMEOUT_MS
+    pub deletion_handshake_timeout_ms: u64 = DEFAULT_DELETE_TIMEOUT_MS
+    pub run_timeout_ms: u64 = DEFAULT_DELETE_TIMEOUT_MS
+}
+
+/// The settings `server.ts` builds from C1's session configuration.
+pub fn LifecycleSettings.from_config(dir: str, s: blood_meridian.config.SessionConfig) -> LifecycleSettings {
+    LifecycleSettings {
+        dir: dir.clone()
+        options: LifecycleOptions {
+            max_pending: s.gc_max_pending.to_u64()
+            max_deletes_per_run: s.gc_max_deletes.to_u64()
+            prepared_grace_ms: s.gc_prepared_grace_ms.to_f64()
+            retired_grace_ms: s.gc_grace_ms.to_f64()
+            unarmed_lease_ttl_ms: s.turn_max_hold_ms.to_f64() + 60000.0
+        }
+        lock_wait_ms: s.gc_lock_wait_ms.to_u64()
+        max_stored_sessions: positive_or(s.max_stored_sessions, DEFAULT_MAX_STORED_SESSIONS)
+        deletion_timeout_ms: s.gc_delete_timeout_ms.to_u64()
+        deletion_handshake_timeout_ms: s.gc_handshake_timeout_ms.to_u64()
+        run_timeout_ms: s.gc_run_timeout_ms.to_u64()
+    }
+}
+
+/// `ActiveTranscriptLease`.
+pub struct ActiveTranscriptLease {
+    pub token: str
+    pub resource_keys: Vec<str>
+}
+
+/// One process's handle on a lifecycle directory.
+pub struct Lifecycle {
+    pub settings: LifecycleSettings
+    pub ctx: LockContext
+    /// `deferredLeaseReleases`: joined writers' leases whose release met a
+    /// busy lock, retried by the next GC sweep.
+    priv deferred: Vec<ActiveTranscriptLease>
+}
+
+pub fn Lifecycle.open(move settings: LifecycleSettings, move ctx: LockContext) -> Lifecycle {
+    Lifecycle { settings, ctx, deferred: [] }
+}
+
+pub fn Lifecycle.sidecar_path(l: Lifecycle) -> str {
+    std.path.join(l.settings.dir, SIDECAR_NAME)
+}
+
+pub fn Lifecycle.lock_path(l: Lifecycle) -> str {
+    std.path.join(l.settings.dir, "$SIDECAR_NAME.lock")
+}
+
+priv fn lerr(why: str) -> LifecycleError {
+    LifecycleError { why: why.clone() }
+}
+
+priv fn lock_err(why: str) -> LifecycleError {
+    LifecycleError { why: why.clone(), kind: .Lock }
+}
+
+priv fn lio(e: std.sys.IoError, what: str) -> LifecycleError {
+    LifecycleError { why: "[sessionLifecycle] $what failed: ${e.kind.message()} (${e.path})" }
+}
+
+// --- The lifecycle lock ---
+
+/// A held `session-gc.json.lock`.
+pub struct LifecycleLock {
+    pub path: str
+    /// The owner JSON, the lock's first line.
+    pub token: str
+    pub owner_token: str
+}
+
+/// `parseCanonicalLifecycleLockOwner(contents)`: the owner on the first line.
+pub fn parse_lifecycle_lock_owner(contents: str) -> Option<StoreLockOwner> {
+    let first: str = if (try contents.find("\n")).ok() is .Some(i) {
+        let head: view str = contents[0..i]
+        head.to_owned()
+    } else {
+        contents.clone()
+    }
+    parse_store_lock_owner(first)
+}
+
+/// `lifecycleLockIsAbandoned(contents, mtimeMs, staleMs)`.
+pub fn lifecycle_lock_is_abandoned(ctx: LockContext, contents: str, mtime_ms: f64, stale_ms: f64, now_ms: f64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let owner = parse_lifecycle_lock_owner(contents)
+    if owner is .Some(o) && abandoned_by_self(ctx.registry, ctx.host, o.token, o.lock_registry_id, o.incarnation) {
+        return true
+    }
+    if now_ms - mtime_ms <= stale_ms {
+        return false
+    }
+    match owner {
+        .Some(o) => process_incarnation_is_dead(ctx.host, o.incarnation)
+        .None => match current_boot_time_ms(now_ms) {
+            .Some(boot) => predates_boot(mtime_ms, boot)
+            .None => false
+        }
+    }
+}
+
+priv fn read_lock_with_stat(path: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => {
+            if e.kind is .NotFound {
+                return .None
+            }
+            fail e
+        }
+    }
+    let st = std.sys.Fs.stat(path) catch {
+        e => {
+            if e.kind is .NotFound {
+                return .None
+            }
+            fail e
+        }
+    }
+    .Some((decode_utf8_lossy(bytes.view_of()), st))
+}
+
+/// `recoverStaleLock(lockPath, staleMs)`.
+pub fn Lifecycle.recover_stale_lock(mut l: Lifecycle, lock_path: str, stale_ms: f64) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let first = read_lock_with_stat(lock_path) catch {
+        e => fail lio(e, "lock inspection")
+    }
+    let .Some(seen) = first else {
+        return
+    }
+    let contents = seen.0
+    let info = seen.1
+    if !lifecycle_lock_is_abandoned(l.ctx, contents, info.modified.ns.to_f64() / 1000000.0, stale_ms, SessionEnv.now_ms()) {
+        return
+    }
+    let claim_path = recovery_claim_path(lock_path, contents)
+    let .Some(claim) = new_claim_owner(l.ctx.registry, l.ctx.host, contents) else {
+        fail lock_err("cannot capture recovery owner process incarnation")
+    }
+    let won = try {
+        if publish_claim(mut l.ctx.registry, l.ctx.host, claim_path, claim)? {
+            true
+        } else if !retire_dead_claim(l.ctx.registry, l.ctx.host, claim_path, contents)? {
+            false
+        } else {
+            publish_claim(mut l.ctx.registry, l.ctx.host, claim_path, claim)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail lock_err("[sessionLifecycle] recovery claim failed: ${kind.message()} ($path)")
+        StoreError { why } => fail lock_err(why)
+    }
+    if !won {
+        return
+    }
+    let resolved = false
+    let outcome = try {
+        let again = read_lock_with_stat(lock_path)?
+        if again is .Some(cur) {
+            if cur.0 != contents || cur.1.dev != info.dev || cur.1.inode != info.inode {
+                resolved = true
+            } else if lifecycle_lock_is_abandoned(l.ctx, cur.0, cur.1.modified.ns.to_f64() / 1000000.0, stale_ms, SessionEnv.now_ms()) {
+                let quarantine = "$lock_path.stale-${l.ctx.host.pid}-${SessionEnv.uuid()}"
+                std.sys.Fs.rename(lock_path, quarantine)?
+                resolved = true
+                let moved = std.sys.Fs.read(quarantine)?
+                if decode_utf8_lossy(moved.view_of()) != cur.0 {
+                    std.sys.Stdio.eprintln("[sessionLifecycle] claimed lock identity changed during stale recovery")
+                } else {
+                    std.sys.Fs.remove(quarantine)?
+                }
+            }
+        } else {
+            resolved = true
+        }
+    }
+    release_claim(claim_path, claim)
+    l.ctx.registry.drop_token(claim.token)
+    let failed: Option<std.sys.IoError> = match outcome {
+        .Ok(_) => .None
+        .Err(e) => {
+            if e.kind is .NotFound {
+                resolved = true
+                .None
+            } else {
+                .Some(e)
+            }
+        }
+    }
+    if resolved {
+        cleanup_tombstones(claim_path)
+    }
+    if failed is .Some(e) {
+        fail lio(e, "stale lock recovery")
+    }
+}
+
+/// Acquires `session-gc.json.lock` as `withSidecarLock` does.
+pub fn Lifecycle.acquire_lock(mut l: Lifecycle) -> LifecycleLock needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let dir = l.settings.dir.clone()
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => fail lio(e, "store directory create")
+    }
+    chmod_path(dir, 0o700) catch {
+        e => fail lio(e, "store directory chmod")
+    }
+    let .Some(inc) = l.ctx.host.current else {
+        fail lock_err("cannot capture lock owner process incarnation")
+    }
+    let owner_token = SessionEnv.uuid()
+    let token = store_lock_contents(l.ctx.host.pid, l.ctx.host.hostname, owner_token, l.ctx.registry.id, inc)
+    let now_text: str = ""
+    push_js_number(mut now_text, SessionEnv.now_ms())
+    let lock_path = l.lock_path()
+    let deadline = std.sys.Clock.now() + l.settings.lock_wait_ms * 1000000
+    let staging = "$lock_path.candidate-${l.ctx.host.pid}-${SessionEnv.uuid()}"
+    write_new_file(staging, std.bytes.of_str("$token\n$now_text\n")) catch {
+        e => {
+            std.sys.Fs.remove(staging) ?? ()
+            fail lio(e, "lock acquire")
+        }
+    }
+    l.ctx.registry.hold(owner_token)
+    let acquired = try l.link_lifecycle_lock(staging, lock_path, deadline)
+    std.sys.Fs.remove(staging) ?? ()
+    match acquired {
+        .Ok(_) => LifecycleLock { path: lock_path, token, owner_token }
+        .Err(e) => {
+            l.ctx.registry.drop_token(owner_token)
+            fail e
+        }
+    }
+}
+
+priv fn Lifecycle.link_lifecycle_lock(mut l: Lifecycle, staging: str, lock_path: str, deadline: u64) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let stale = l.settings.lock_stale_ms.to_f64()
+    loop {
+        if try_link(staging, lock_path)? {
+            return
+        }
+        l.recover_stale_lock(lock_path, stale)?
+        if try_link(staging, lock_path)? {
+            return
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail lock_err("timed out waiting for $lock_path")
+        }
+        let wait_ms = std.num.min(l.settings.lock_retry_ms, std.num.max(1, (deadline - now) / 1000000))
+        std.sys.Clock.sleep(std.time.Duration { ns: (wait_ms * 1000000).to_i64() })
+    }
+}
+
+priv fn try_link(staging: str, lock_path: str) -> bool needs { std.os.Libc } fails { LifecycleError } {
+    std.os.link(staging, lock_path) catch {
+        e => {
+            if e.code == std.os.EEXIST {
+                return false
+            }
+            fail lock_err("[sessionLifecycle] lock acquire failed: ${e.message()}")
+        }
+    }
+    true
+}
+
+/// Releases the lock if this owner still holds it.
+pub fn Lifecycle.release_lock(mut l: Lifecycle, lock: LifecycleLock) needs { std.sys.Fs, std.sys.Stdio } {
+    let current = std.sys.Fs.read(lock.path) catch {
+        e => {
+            if !(e.kind is .NotFound) {
+                std.sys.Stdio.eprintln("[sessionLifecycle] lock release failed: ${e.kind.message()}")
+            }
+            l.ctx.registry.drop_token(lock.owner_token)
+            return
+        }
+    }
+    if decode_utf8_lossy(current.view_of()).starts_with("${lock.token}\n") {
+        std.sys.Fs.remove(lock.path) catch {
+            e => {
+                if !(e.kind is .NotFound) {
+                    std.sys.Stdio.eprintln("[sessionLifecycle] lock release failed: ${e.kind.message()}")
+                }
+            }
+        }
+    }
+    l.ctx.registry.drop_token(lock.owner_token)
+}
+
+/// Runs `f` with the sidecar path while holding the lifecycle lock.
+pub fn Lifecycle.with_lock<R>(mut l: Lifecycle, f: str -> R fails E) -> R needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError, E } {
+    let lock = l.acquire_lock()?
+    defer {
+        l.release_lock(lock)
+    }
+    f(l.sidecar_path())?
+}
+
+// --- The sidecar file ---
+
+/// `readSidecar(path)`: the empty sidecar when the file is missing.
+pub fn read_sidecar(path: str) -> Sidecar needs { std.sys.Fs } fails { LifecycleError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => {
+            if e.kind is .NotFound {
+                return Sidecar.empty()
+            }
+            fail lio(e, "read")
+        }
+    }
+    parse_sidecar(decode_utf8_lossy(bytes.view_of()), path) catch {
+        SidecarCorrupt { why } => fail LifecycleError { why, kind: .Corrupt }
+    }
+}
+
+/// `writeSidecar(path, sidecar)`.
+pub fn write_sidecar(path: str, s: Sidecar, pid: u64) needs { SessionEnv, std.sys.Fs } fails { LifecycleError } {
+    let tmp = "$path.tmp-$pid-${SessionEnv.uuid()}"
+    let r = try {
+        write_new_file_durably(tmp, std.bytes.of_str(serialize_sidecar(s)))?
+        std.sys.Fs.rename(tmp, path)?
+        chmod_path(path, 0o600)?
+        sync_directory(std.path.parent(path) ?? ".")?
+    }
+    if r is .Err(e) {
+        std.sys.Fs.remove(tmp) ?? ()
+        fail lio(e, "write")
+    }
+}
+
+// --- Locators ---
+
+priv fn canonical_path(p: str) -> str needs { std.sys.Fs } {
+    let lexical = std.path.normalize(p)
+    if !(std.sys.Fs.exists(lexical) ?? false) {
+        return lexical
+    }
+    std.sys.Fs.resolve(lexical) ?? lexical
+}
+
+/// `canonicalizeTranscriptLocator(locator)`: real paths for the directories
+/// (the lexical path when it does not exist).
+pub fn canonicalize_transcript_locator(l: TranscriptLocator) -> TranscriptLocator needs { std.sys.Fs } fails { LifecycleError } {
+    if l.session_id.is_empty() {
+        fail lerr("sessionId must be a non-empty string")
+    }
+    if !is_absolute_path(l.config_dir) {
+        fail lerr("configDir must be an absolute path")
+    }
+    if l.project_dir is .Some(p) && !is_absolute_path(p) {
+        fail lerr("projectDir must be an absolute path when provided")
+    }
+    let project: Option<str> = match l.project_dir {
+        .Some(p) => if p.is_empty() { .None } else { .Some(canonical_path(p)) }
+        .None => .None
+    }
+    let generation: Option<str> = match l.lifecycle_generation {
+        .Some(g) => if g.is_empty() { .None } else { .Some(g.clone()) }
+        .None => .None
+    }
+    TranscriptLocator { session_id: l.session_id.clone(), config_dir: canonical_path(l.config_dir), project_dir: project, lifecycle_generation: generation }
+}
+
+/// `physicalLocator(locator)` as stored in a resource.
+priv fn physical_locator_json(l: TranscriptLocator) -> Json {
+    TranscriptLocator { session_id: l.session_id.clone(), config_dir: l.config_dir.clone(), project_dir: l.project_dir.clone() }.to_json()
+}
+
+/// `exactLocator(resource)`.
+pub fn exact_locator(r: JsMap<Json>) -> TranscriptLocator {
+    let loc = r.get_view("locator") ?? Json.Null
+    let base = TranscriptLocator.from_json(loc) ?? TranscriptLocator { session_id: "", config_dir: "" }
+    TranscriptLocator { lifecycle_generation: obj_str(r, "generation"), ..base }
+}
+
+priv fn assert_same_locator(r: JsMap<Json>, l: TranscriptLocator) fails { LifecycleError } {
+    let stored = exact_locator(r)
+    if stored.session_id != l.session_id || stored.config_dir != l.config_dir || stored.project_dir != l.project_dir {
+        fail LifecycleError { why: "resource key collision or locator mismatch", kind: .Corrupt }
+    }
+}
+
+priv fn assert_exact_generation(r: JsMap<Json>, l: TranscriptLocator) fails { LifecycleError } {
+    if l.lifecycle_generation != obj_str(r, "generation") {
+        fail lerr("stale or missing lifecycle generation for transcript ${obj_str(r, "key") ?? ""}")
+    }
+}
+
+priv fn new_resource(mut s: Sidecar, key: str, l: TranscriptLocator, state: str, now: f64) -> JsMap<Json> fails { LifecycleError } {
+    let generation = allocate_lifecycle_generation(mut s, key) catch {
+        SidecarCorrupt { why } => fail LifecycleError { why, kind: .Corrupt }
+    }
+    let r: JsMap<Json> = JsMap.new()
+    r.set("key", .Str(key.clone()))
+    r.set("generation", .Str(generation))
+    r.set("locator", physical_locator_json(l))
+    r.set("state", .Str(state.clone()))
+    r.set("createdAt", .Num(now))
+    r.set("updatedAt", .Num(now))
+    r.set("attempts", .Num(0.0))
+    r
+}
+
+priv fn lease_record(token: str, owner: ProcessIncarnation, publication: bool, now: f64) -> Json {
+    let o: JsMap<Json> = JsMap.new()
+    o.set("token", .Str(token.clone()))
+    o.set("owner", owner.to_json())
+    if publication {
+        o.set("purpose", .Str("publication"))
+    }
+    o.set("createdAt", .Num(now))
+    .Obj(o)
+}
+
+priv fn mark_live(mut r: JsMap<Json>, now: f64) {
+    r.set("state", .Str("live"))
+    r.set("updatedAt", .Num(now))
+    let _ = r.delete("nextAttemptAt")
+    let _ = r.delete("lastError")
+}
+
+/// `releasePublicationLease(resource)`.
+priv fn release_publication_lease(mut r: JsMap<Json>) -> bool {
+    let .Some(Json.Obj(leases)) = r.get_view("activeLeases") else {
+        return false
+    }
+    let next = leases.clone()
+    let gone: Vec<str> = []
+    for i in 0..next.len() {
+        if next.value_at(i).str_field("purpose") == .Some("publication") {
+            gone.push(next.key_at(i).to_owned())
+        }
+    }
+    let changed = !gone.is_empty()
+    let _ = next.delete_all(gone)
+    if next.len() == 0 {
+        let _ = r.delete("activeLeases")
+    } else if changed {
+        r.set("activeLeases", .Obj(next))
+    }
+    changed
+}
+
+// --- Transactions ---
+
+priv fn host_is_dead(host: HostIdentity, p: ProcessIncarnation) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    process_incarnation_is_dead(host, p)
+}
+
+/// `acquireActiveTranscriptLease(locators)`: persists an unarmed writer lease
+/// before an SDK child can touch the transcripts.
+pub fn Lifecycle.acquire_active_transcript_lease(mut l: Lifecycle, locators: Vec<TranscriptLocator>) -> ActiveTranscriptLease needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let keys: Vec<str> = []
+    let normalized: Vec<TranscriptLocator> = []
+    for loc in locators {
+        let n = canonicalize_transcript_locator(loc)?
+        let k = transcript_resource_key(n)
+        if !keys.contains(k) {
+            keys.push(k)
+            normalized.push(n)
+        }
+    }
+    if keys.is_empty() {
+        fail lerr("active transcript lease requires at least one locator")
+    }
+    let .Some(owner) = l.ctx.host.current else {
+        fail lerr("cannot capture active transcript owner incarnation")
+    }
+    let token = SessionEnv.uuid()
+    let host = l.ctx.host.clone()
+    let ttl = l.settings.options.unarmed_lease_ttl_ms
+    let pid = l.ctx.host.pid
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        let now = SessionEnv.now_ms()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let .Some(pos) = s.resources.position(k) else {
+                fail lerr("cannot lease unjournaled transcript $k")
+            }
+            let r = s.resources.value_at(pos).to_owned()
+            assert_same_locator(r, normalized[i])?
+            assert_exact_generation(r, normalized[i])?
+            let _ = prune_dead_active_leases(mut r, now, ttl, { p => host_is_dead(host, p) }, { p => process_incarnation_predates_boot(host, p) })
+            if r.get_view("activeLeases") is .Some(Json.Obj(leases)) {
+                for j in 0..leases.len() {
+                    if leases.value_at(j).str_field("purpose") != .Some("publication") {
+                        fail lerr("transcript $k already has an active SDK writer")
+                    }
+                }
+            }
+            let st = obj_str(r, "state") ?? ""
+            if st == "deleting" || st == "deleted" {
+                fail lerr("cannot lease transcript $k from state $st")
+            }
+            let leases: JsMap<Json> = if r.get_view("activeLeases") is .Some(Json.Obj(x)) { x.clone() } else { JsMap.new() }
+            leases.set(token, lease_record(token, owner, false, now))
+            r.set("activeLeases", .Obj(leases))
+            s.resources.set(k, r)
+        }
+        write_sidecar(path, s, pid)?
+    }?
+    ActiveTranscriptLease { token, resource_keys: keys }
+}
+
+/// `attachActiveTranscriptExecutor(lease, executor, recoverable)`: arms the
+/// lease with the exact gated process's incarnation.
+pub fn Lifecycle.attach_active_transcript_executor(mut l: Lifecycle, lease: ActiveTranscriptLease, executor: ProcessIncarnation, recoverable: bool) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    if parse_process_incarnation(executor.to_json()).is_none() {
+        fail lerr("invalid active transcript executor incarnation")
+    }
+    let pid = l.ctx.host.pid
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        for k in lease.resource_keys {
+            let r: JsMap<Json> = if s.resources.get_view(k) is .Some(x) { x.to_owned() } else { JsMap.new() }
+            let .Some(Json.Obj(leases)) = r.get_view("activeLeases") else {
+                fail lerr("active transcript lease ${lease.token} was lost")
+            }
+            let next = leases.clone()
+            let .Some(Json.Obj(rec)) = next.get_view(lease.token) else {
+                fail lerr("active transcript lease ${lease.token} was lost")
+            }
+            let record = rec.clone()
+            if obj_str(record, "purpose") == .Some("publication") {
+                fail lerr("cannot arm a publication lease")
+            }
+            record.set("executor", executor.to_json())
+            record.set("executorRecoverable", .Bool(recoverable))
+            next.set(lease.token, .Obj(record))
+            r.set("activeLeases", .Obj(next))
+            s.resources.set(k, r)
+        }
+        write_sidecar(path, s, pid)?
+    }?
+}
+
+/// `releaseActiveTranscriptLease(lease)`.
+pub fn Lifecycle.release_active_transcript_lease(mut l: Lifecycle, lease: ActiveTranscriptLease) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let pid = l.ctx.host.pid
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        let changed = false
+        for k in lease.resource_keys {
+            let .Some(view_r) = s.resources.get_view(k) else {
+                continue
+            }
+            let r = view_r.to_owned()
+            let .Some(Json.Obj(leases)) = r.get_view("activeLeases") else {
+                continue
+            }
+            if !leases.has(lease.token) {
+                continue
+            }
+            let next = leases.clone()
+            let _ = next.delete(lease.token)
+            if next.len() == 0 {
+                let _ = r.delete("activeLeases")
+            } else {
+                r.set("activeLeases", .Obj(next))
+            }
+            s.resources.set(k, r)
+            changed = true
+        }
+        if changed {
+            write_sidecar(path, s, pid)?
+        }
+    }?
+}
+
+/// `releaseJoinedTranscriptLease(lease)`: a busy lock defers the release to
+/// the next GC sweep instead of failing the finished turn.
+pub fn Lifecycle.release_joined_transcript_lease(mut l: Lifecycle, lease: ActiveTranscriptLease) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    l.release_active_transcript_lease(lease) catch {
+        LifecycleError { why, kind } => {
+            if kind != .Lock {
+                fail LifecycleError { why, kind }
+            }
+            l.deferred.push(ActiveTranscriptLease { token: lease.token.clone(), resource_keys: lease.resource_keys.clone() })
+        }
+    }
+}
+
+/// `retryDeferredLeaseReleases`.
+priv fn Lifecycle.retry_deferred_lease_releases(mut l: Lifecycle) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    // Oldest first; a failure keeps it and every later lease deferred.
+    let pending: Vec<ActiveTranscriptLease> = []
+    std.mem.swap(mut pending, mut l.deferred)
+    let done: u64 = 0
+    for lease in pending {
+        let r = try l.release_active_transcript_lease(lease)
+        if r is .Err(e) {
+            for k in done..pending.len() {
+                l.deferred.push(pending[k].clone())
+            }
+            fail e
+        }
+        done += 1
+    }
+}
+
+/// `prepareFork(locator)` (`publication` false) and
+/// `prepareForkForPublication(locator)` (true): persists ownership before
+/// the SDK process that can create the transcript starts. Returns the exact
+/// locator, with its lifecycle generation.
+pub fn Lifecycle.prepare_fork(mut l: Lifecycle, locator: TranscriptLocator, publication: bool) -> TranscriptLocator needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let publication_owner: Option<ProcessIncarnation> = if publication {
+        let .Some(o) = l.ctx.host.current else {
+            fail lerr("cannot capture publication owner incarnation")
+        }
+        .Some(o.clone())
+    } else {
+        .None
+    }
+    let n = canonicalize_transcript_locator(locator)?
+    let key = transcript_resource_key(n)
+    let options = l.settings.options
+    let max_stored = l.settings.max_stored_sessions
+    let pid = l.ctx.host.pid
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        if s.resources.get_view(key) is .Some(existing_view) {
+            let existing = existing_view.to_owned()
+            if publication_owner.is_some() {
+                fail lerr("publication target $key already exists")
+            }
+            assert_same_locator(existing, n)?
+            assert_exact_generation(existing, n)?
+            if obj_str(existing, "state") == .Some("deleted") {
+                fail lerr("transcript resource $key is already deleted")
+            }
+            return exact_locator(existing)
+        }
+        let now = SessionEnv.now_ms()
+        defer_retirement_for_admission(mut s, options, now)
+        assert_resource_capacity(s, options, max_stored, true)?
+        let r = new_resource(mut s, key, n, "prepared", now)?
+        if publication_owner is .Some(owner) {
+            let token = SessionEnv.uuid()
+            let leases: JsMap<Json> = JsMap.new()
+            leases.set(token, lease_record(token, owner, true, now))
+            r.set("activeLeases", .Obj(leases))
+        }
+        let exact = exact_locator(r)
+        s.resources.set(key, r)
+        prune_tombstones(mut s, options)
+        write_sidecar(path, s, pid)?
+        exact
+    }?
+}
+
+/// `ensureTranscriptJournaled(locator)` (`create_state` "live") and
+/// `registerLiveTranscript(locator)`: `revive` promotes a prepared or
+/// retired resource to live, as registration does.
+priv fn Lifecycle.journal(mut l: Lifecycle, locator: TranscriptLocator, revive: bool) -> TranscriptLocator needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let n = canonicalize_transcript_locator(locator)?
+    let key = transcript_resource_key(n)
+    let options = l.settings.options
+    let max_stored = l.settings.max_stored_sessions
+    let pid = l.ctx.host.pid
+    let verb = if revive { "register" } else { "journal" }
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        if s.resources.get_view(key) is .Some(existing_view) {
+            let r = existing_view.to_owned()
+            assert_same_locator(r, n)?
+            if n.lifecycle_generation.is_some() {
+                assert_exact_generation(r, n)?
+            }
+            let st = obj_str(r, "state") ?? ""
+            if st == "deleting" || st == "deleted" {
+                fail lerr("cannot $verb transcript $key from state $st")
+            }
+            if !revive || st == "live" {
+                return exact_locator(r)
+            }
+            mark_live(mut r, SessionEnv.now_ms())
+            let exact = exact_locator(r)
+            s.resources.set(key, r)
+            write_sidecar(path, s, pid)?
+            return exact
+        }
+        if n.lifecycle_generation.is_some() {
+            fail lerr("stale lifecycle generation for missing transcript $key")
+        }
+        assert_resource_capacity(s, options, max_stored, false)?
+        let r = new_resource(mut s, key, n, "live", SessionEnv.now_ms())?
+        let exact = exact_locator(r)
+        s.resources.set(key, r)
+        prune_tombstones(mut s, options)
+        write_sidecar(path, s, pid)?
+        exact
+    }?
+}
+
+/// `ensureTranscriptJournaled(locator)`.
+pub fn Lifecycle.ensure_transcript_journaled(mut l: Lifecycle, locator: TranscriptLocator) -> TranscriptLocator needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    l.journal(locator, false)?
+}
+
+/// `registerLiveTranscript(locator)`.
+pub fn Lifecycle.register_live_transcript(mut l: Lifecycle, locator: TranscriptLocator) -> TranscriptLocator needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    l.journal(locator, true)?
+}
+
+/// `commitFork(locator)`: a successfully spawned fork becomes live.
+pub fn Lifecycle.commit_fork(mut l: Lifecycle, locator: TranscriptLocator) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let n = canonicalize_transcript_locator(locator)?
+    let key = transcript_resource_key(n)
+    let pid = l.ctx.host.pid
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        let .Some(view_r) = s.resources.get_view(key) else {
+            fail lerr("fork $key was not prepared")
+        }
+        let r = view_r.to_owned()
+        assert_same_locator(r, n)?
+        assert_exact_generation(r, n)?
+        let st = obj_str(r, "state") ?? ""
+        if st == "live" {
+            return
+        }
+        if st != "prepared" {
+            fail lerr("cannot commit fork $key from state $st")
+        }
+        mark_live(mut r, SessionEnv.now_ms())
+        s.resources.set(key, r)
+        write_sidecar(path, s, pid)?
+    }?
+}
+
+/// `publishPinnedTranscript` (`allow_missing` false) and
+/// `attachPinnedTranscript` (true): runs `publish` (the session-store CAS)
+/// while holding the lifecycle lock, with the resource live and its
+/// publication lease released; a refused or failing CAS restores the
+/// sidecar. Returns the CAS result and the generation to record on success.
+pub fn Lifecycle.publish_pinned_transcript(mut l: Lifecycle, locator: TranscriptLocator, allow_missing: bool, publish: () -> Option<str> fails E) -> (Option<str>, str) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError, E } {
+    let n = canonicalize_transcript_locator(locator)?
+    let key = transcript_resource_key(n)
+    let options = l.settings.options
+    let max_stored = l.settings.max_stored_sessions
+    let pid = l.ctx.host.pid
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        let before = Sidecar { head: s.head.clone(), resources: s.resources.clone() }
+        let now = SessionEnv.now_ms()
+        let changed = false
+        let r: JsMap<Json> = if s.resources.get_view(key) is .Some(existing_view) {
+            let r = existing_view.to_owned()
+            assert_same_locator(r, n)?
+            if !allow_missing || n.lifecycle_generation.is_some() {
+                assert_exact_generation(r, n)?
+            }
+            let st = obj_str(r, "state") ?? ""
+            if st == "deleting" || st == "deleted" {
+                fail lerr("cannot publish transcript $key from state $st")
+            }
+            if st != "live" {
+                mark_live(mut r, now)
+                changed = true
+            }
+            r
+        } else {
+            if !allow_missing {
+                fail lerr("cannot publish unjournaled transcript $key")
+            }
+            assert_resource_capacity(s, options, max_stored, false)?
+            changed = true
+            new_resource(mut s, key, n, "live", now)?
+        }
+        if release_publication_lease(mut r) {
+            changed = true
+        }
+        let generation = obj_str(r, "generation") ?? ""
+        s.resources.set(key, r)
+        if changed {
+            prune_tombstones(mut s, options)
+            write_sidecar(path, s, pid)?
+        }
+        // A refused or failing CAS restores the complete sidecar.
+        let settled = false
+        defer {
+            if !settled && changed {
+                write_sidecar(path, before, pid) ?? ()
+            }
+        }
+        let result = publish()?
+        settled = result.is_some()
+        (result, generation)
+    }?
+}
+
+/// `abandonFork(locator)`: a fork whose spawn failed is retired and stays
+/// tracked until deletion succeeds.
+pub fn Lifecycle.abandon_fork(mut l: Lifecycle, locator: TranscriptLocator) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let n = canonicalize_transcript_locator(locator)?
+    let key = transcript_resource_key(n)
+    let options = l.settings.options
+    let pid = l.ctx.host.pid
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        let .Some(view_r) = s.resources.get_view(key) else {
+            fail lerr("fork $key was not prepared")
+        }
+        let r = view_r.to_owned()
+        assert_same_locator(r, n)?
+        assert_exact_generation(r, n)?
+        let released = release_publication_lease(mut r)
+        let st = obj_str(r, "state") ?? ""
+        if st == "prepared" || st == "live" {
+            if st == "live" && pending_resource_count(s) >= options.max_pending {
+                fail LifecycleError { why: "session transcript ownership backlog is full", kind: .Backlog }
+            }
+            let now = SessionEnv.now_ms()
+            r.set("state", .Str("retired"))
+            r.set("updatedAt", .Num(now))
+            r.set("nextAttemptAt", .Num(now + options.retired_grace_ms))
+            s.resources.set(key, r)
+            write_sidecar(path, s, pid)?
+        } else if released {
+            s.resources.set(key, r)
+            write_sidecar(path, s, pid)?
+        }
+    }?
+}
+
+/// `processGroupIsEmpty(pgid)` through `kill -0 -- -<pgid>`.
+pub fn process_group_is_empty(pgid: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/kill")
+    std.sys.arg(mut cmd, "-0")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "-$pgid")
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => return output.stderr.contains("No such process")
+        std.sys.IoError { .. } => return false
+    }
+    false
+}
+
+/// `signalProcessGroup(pgid, "SIGKILL")`.
+pub fn kill_process_group(pgid: u64) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/kill")
+    std.sys.arg(mut cmd, "-KILL")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "-$pgid")
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return
+        std.sys.IoError { .. } => return
+    }
+}
+
+/// `reconcile(pins)`: retention follows the caller's pins (current and
+/// previous locators of every durable mapping).
+pub fn Lifecycle.reconcile(mut l: Lifecycle, pins: Vec<TranscriptLocator>) -> ReconcileResult needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let canonical: Vec<TranscriptLocator> = []
+    for p in pins {
+        canonical.push(canonicalize_transcript_locator(p)?)
+    }
+    let index = index_pins(canonical)
+    let options = l.settings.options
+    let host = l.ctx.host.clone()
+    let pid = l.ctx.host.pid
+    let win32 = std.os.target() is .Windows
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        let result = ReconcileResult {}
+        let changed = reconcile_sidecar(mut s, index, options, SessionEnv.now_ms(), { p => host_is_dead(host, p) }, { p => process_incarnation_predates_boot(host, p) }, { g => process_group_is_empty(g) }, win32, mut result)?
+        if changed {
+            write_sidecar(path, s, pid)?
+        }
+        result
+    }?
+}
+
+/// The claimed deletion: what `claimDeletion` hands the deleter.
+pub struct DeletionClaim {
+    pub key: str
+    pub locator: TranscriptLocator
+    pub deletion_token: str
+}
+
+/// `claimDeletion(pins)`: the oldest due, unpinned, unleased retired
+/// resource, now `deleting` under this process.
+pub fn Lifecycle.claim_deletion(mut l: Lifecycle, pins: PinIndex) -> Option<DeletionClaim> needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let host = l.ctx.host.clone()
+    let ttl = l.settings.options.unarmed_lease_ttl_ms
+    let pid = l.ctx.host.pid
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        let now = SessionEnv.now_ms()
+        let leases_changed = false
+        for k in s.resources.keys() {
+            let r = (s.resources.get_view(k) ?? JsMap.new()).to_owned()
+            if prune_dead_active_leases(mut r, now, ttl, { p => host_is_dead(host, p) }, { p => process_incarnation_predates_boot(host, p) }) {
+                s.resources.set(k, r)
+                leases_changed = true
+            }
+        }
+        let .Some(key) = select_deletion_candidate(s, pins, now) else {
+            if leases_changed {
+                write_sidecar(path, s, pid)?
+            }
+            return Option<DeletionClaim>.None
+        }
+        let .Some(owner) = host.current else {
+            fail lerr("cannot capture deletion owner process incarnation")
+        }
+        let token = SessionEnv.uuid()
+        let _ = claim_deletion(mut s, key, now, token, owner)
+        let locator = exact_locator(s.resources.get_view(key) ?? JsMap.new())
+        write_sidecar(path, s, pid)?
+        .Some(DeletionClaim { key, locator, deletion_token: token })
+    }?
+}
+
+/// `attachDeletionExecutor(key, token, executor, processGroupId)`.
+pub fn Lifecycle.attach_deletion_executor(mut l: Lifecycle, key: str, deletion_token: str, executor: ProcessIncarnation, process_group_id: u64) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let pid = l.ctx.host.pid
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        let r: JsMap<Json> = if s.resources.get_view(key) is .Some(x) { x.to_owned() } else { JsMap.new() }
+        if obj_str(r, "state") != .Some("deleting") || obj_str(r, "deletionToken") != .Some(deletion_token.clone()) {
+            fail lerr("deletion lease for $key was lost before executor handshake")
+        }
+        r.set("deletionExecutor", executor.to_json())
+        r.set("deletionProcessGroupId", .Num(process_group_id.to_f64()))
+        r.set("updatedAt", .Num(SessionEnv.now_ms()))
+        s.resources.set(key, r)
+        write_sidecar(path, s, pid)?
+    }?
+}
+
+/// `finishDeletion(key, token, failure)`.
+pub fn Lifecycle.finish_deletion(mut l: Lifecycle, key: str, deletion_token: str, failure: Option<str>) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let options = l.settings.options
+    let pid = l.ctx.host.pid
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        finish_deletion(mut s, key, deletion_token, failure, options, SessionEnv.now_ms())?
+        write_sidecar(path, s, pid)?
+    }?
+}
+
+/// `countDeferred(pins)`.
+pub fn Lifecycle.count_deferred(mut l: Lifecycle, pins: PinIndex) -> u64 needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    l.with_lock { path =>
+        let s = read_sidecar(path)?
+        count_deferred(s, pins)
+    }?
+}
+
+/// `GcResult`.
+@derive(Copy, Eq, Show)
+pub struct GcResult {
+    pub deleted: u64 = 0
+    pub not_found: u64 = 0
+    pub failed: u64 = 0
+    pub deferred: u64 = 0
+}
+
+/// How a claimed transcript is deleted.
+pub enum GcDeleter {
+    /// Meridian's fenced deletion child: this binary re-executed with
+    /// `args` (see session_gc_child.blood), in its own process group.
+    Child { executable: str, args: Vec<str> }
+    /// The `deleter` option: delete in this process, unfenced (tests).
+    InProcess
+}
+
+/// `runGc(pins)`: reconcile, then delete up to `max_deletes_per_run`
+/// claimed transcripts within `run_timeout_ms`.
+pub fn Lifecycle.run_gc(mut l: Lifecycle, pins: Vec<TranscriptLocator>, deleter: GcDeleter) -> GcResult needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    l.retry_deferred_lease_releases()?
+    let _ = l.reconcile(pins)?
+    let canonical: Vec<TranscriptLocator> = []
+    for p in pins {
+        canonical.push(canonicalize_transcript_locator(p)?)
+    }
+    let result = GcResult {}
+    let deadline = SessionEnv.now_ms() + l.settings.run_timeout_ms.to_f64()
+    let remaining = l.settings.options.max_deletes_per_run
+    while remaining > 0 && SessionEnv.now_ms() < deadline {
+        let .Some(claim) = l.claim_deletion(index_pins(canonical))? else {
+            break
+        }
+        let outcome = match deleter {
+            .InProcess => delete_session_outcome(claim.locator)
+            .Child { executable, args } => l.delete_with_child(claim, executable, args)
+        }
+        match outcome {
+            .StillRunning => break
+            .Deleted => {
+                l.finish_deletion(claim.key, claim.deletion_token, .None)?
+                result.deleted += 1
+            }
+            .NotFound => {
+                l.finish_deletion(claim.key, claim.deletion_token, .None)?
+                result.not_found += 1
+            }
+            .Failed(message) => {
+                l.finish_deletion(claim.key, claim.deletion_token, .Some(message))?
+                result.failed += 1
+            }
+        }
+        remaining -= 1
+    }
+    result.deferred = l.count_deferred(index_pins(canonical))?
+    result
+}

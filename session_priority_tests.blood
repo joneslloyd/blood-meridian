@@ -16,7 +16,7 @@ priv fn claim(mut doc: StoreDocument, route: str, turn: Option<PriorityAttemptTu
     let claimed = false
     let expected = route_generation(doc, route)
     let _ = claim_priority_attempt(mut doc, route, expected, turn, token, limits, mut claimed) catch {
-        _ => false
+        SlotExhausted { .. } => false
     }
     if claimed { .Some(token) } else { .None }
 }
@@ -29,7 +29,7 @@ priv fn settle(mut doc: StoreDocument, route: str, token: str, block: bool) -> b
     let settled = false
     let how: AttemptSettlement = if block { .Block } else { .Release }
     let _ = settle_priority_attempt(mut doc, route, token, how, mut settled) catch {
-        _ => false
+        SlotExhausted { .. } => false
     }
     settled
 }
@@ -55,7 +55,8 @@ priv fn atomic_publish(mut doc: StoreDocument, route: str, mapping_key: str, pro
     }
     let result: Option<PriorityStoreResult> = .None
     let _ = store_shared_session_and_priority_assignment(mut doc, args, limits, mut result) catch {
-        _ => false
+        StoreInputError { .. } => false
+        SlotExhausted { .. } => false
     }
     result
 }
@@ -63,7 +64,7 @@ priv fn atomic_publish(mut doc: StoreDocument, route: str, mapping_key: str, pro
 priv fn finalize(mut doc: StoreDocument, a: PriorityFinalizeArgs) -> bool needs { SessionEnv } {
     let done = false
     let _ = finalize_shared_session_and_priority_assignment(mut doc, a, StoreLimits {}, mut done) catch {
-        _ => false
+        SlotExhausted { .. } => false
     }
     done
 }
@@ -78,8 +79,8 @@ priv fn rollback(mut doc: StoreDocument, key: str, route: str, p: PriorityStoreR
         previous_mapping: p.previous_mapping.clone()
         previous_assignment: p.previous_assignment.clone()
     }
-    let _ = rollback_shared_session_and_priority_assignment(mut doc, args, false, false, mut result) catch {
-        _ => false
+    let _ = rollback_shared_session_and_priority_assignment(mut doc, args, .Plain, mut result) catch {
+        SlotExhausted { .. } => false
     }
     result.is_some()
 }

@@ -78,7 +78,7 @@ priv fn never_empty(_g: u64) -> bool {
 priv fn reconcile_with(mut s: Sidecar, pins: Vec<TranscriptLocator>, o: LifecycleOptions, now: f64) -> ReconcileResult {
     let result = ReconcileResult {}
     let _ = reconcile_sidecar(mut s, index_pins(pins), o, now, never_dead, never_dead, never_empty, false, mut result) catch {
-        _ => false
+        LifecycleError { .. } => false
     }
     result
 }
@@ -136,7 +136,7 @@ test "session-lifecycle.test.ts: backs off failures and retries deterministicall
     let now = 5000.0
     assert select_deletion_candidate(s, pins, now) == .Some(key.clone())
     let owner = ProcessIncarnation { pid: 9, host_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", boot_id: "11111111-1111-4111-8111-111111111111", start_id: "5", start_id_kind: "linux-proc-start-ticks" }
-    assert claim_deletion(mut s, key, now, "tok-1", owner.clone())
+    assert claim_deletion(mut s, key, now, "tok-1", owner)
     finish_deletion(mut s, key, "tok-1", .Some("temporary failure"), o, now)?
     let r = s.resources.get_view(key) ?? JsMap.new()
     assert obj_str(r, "state") == .Some("retired")
@@ -168,7 +168,7 @@ test "session-lifecycle.test.ts: still enforces total ownership when passive ret
     let _ = add_resource(mut s, "o-2", "live", 1.0)
     let o = LifecycleOptions { max_pending: 5, max_owned: .Some(2) }
     let r = try assert_resource_capacity(s, o, 10000, false)
-    assert r is .Err(LifecycleError { backlog: true, .. })
+    assert r is .Err(LifecycleError { kind: .Backlog, .. })
 }
 
 test "sessionLifecycle.ts: an expired unarmed lease is pruned by age" {

@@ -1,0 +1,115 @@
+namespace blood_meridian.plugins
+
+// The native plugin registry: JavaScript plugins Blood Meridian runs as
+// Blood ports instead of loading. A `plugins.json` entry resolves to a port
+// only when the file it names is, byte for byte, the module the port was
+// made from (docs/plugins.md, "Plugin identity"). Anything else needs the
+// JavaScript plugin host (task L3).
+
+/// One ported module of one published package version.
+pub struct NativePlugin {
+    /// The `name` in the package's package.json.
+    pub package: str
+    /// The exact published version the port reproduces.
+    pub version: str
+    /// The module `plugins.json` points at, relative to the package root.
+    pub module: str
+    /// Every file the module's behaviour comes from, relative to the
+    /// package root, with the SHA-256 of the published bytes.
+    pub files: Vec<(str, str)>
+    /// The module's export: its transforms, in export order.
+    pub build: fn() -> Vec<blood_meridian.adapters.Transform>
+}
+
+/// Every native port.
+pub fn native_registry() -> Vec<NativePlugin> {
+    [
+        NativePlugin {
+            package: OPENCODE_SCRUB_PACKAGE,
+            version: "0.2.0",
+            module: "dist/index.js",
+            files: [
+                ("dist/index.js", "5572888822de96277fbcb6edd02292ff246c2cbb16bba31737738ff13d2601a8"),
+                ("dist/scrub.js", "e2abfbbd880a45361735adb414282a6ee69c1119bb9dace98bad21f510ae37d0"),
+            ],
+            build: opencode_scrub_exports,
+        },
+    ]
+}
+
+priv fn opencode_scrub_exports() -> Vec<blood_meridian.adapters.Transform> {
+    [opencode_scrub_transform()]
+}
+
+/// How one plugin file resolved.
+pub enum Identity {
+    /// A native port: its transforms.
+    Native(Vec<blood_meridian.adapters.Transform>)
+    /// No port applies; the reason, for the warning and the plugin's error.
+    NeedsHost(str)
+}
+
+/// The files (relative to the package root) whose hashes decide whether
+/// `lookup` and `module` select a port; empty when none can.
+pub fn files_to_verify(lookup: PackageLookup, module: Option<str>) -> Vec<str> {
+    let .Some(p) = port_for(lookup, module) else { return [] }
+    let out: Vec<str> = []
+    for f in p.files {
+        out.push(f.0.clone())
+    }
+    out
+}
+
+/// Resolve a plugin file. `module` is its path relative to the package
+/// root; `hashes` holds the SHA-256 the I/O layer read for each path
+/// `files_to_verify` named (`.None` when unreadable).
+pub fn identify(lookup: PackageLookup, module: Option<str>, hashes: Vec<(str, Option<str>)>) -> Identity {
+    let pkg = match lookup {
+        .NotCheckable(reason) => return .NeedsHost(reason.clone()),
+        .Found(p) => p.clone(),
+    }
+    let versions: Vec<str> = []
+    for c in native_registry() {
+        if c.package == pkg.name && !versions.contains(c.version) {
+            versions.push(c.version.clone())
+        }
+    }
+    if versions.is_empty() {
+        return .NeedsHost("no native port of ${pkg.name}")
+    }
+    if !versions.contains(pkg.version) {
+        return .NeedsHost("the native port of ${pkg.name} reproduces version ${std.text.join(versions, ", ")}, not ${pkg.version}")
+    }
+    let .Some(p) = port_for(.Found(pkg.clone()), module) else {
+        let rel = module ?? "a file outside the package"
+        return .NeedsHost("the native port of ${pkg.name}@${pkg.version} covers its exported module, not $rel")
+    }
+    for f in p.files {
+        let actual = lookup_hash(hashes, f.0)
+        if actual != .Some(f.1.clone()) {
+            return .NeedsHost("${f.0} differs from the published ${pkg.name}@${pkg.version}")
+        }
+    }
+    let build = p.build
+    .Native(build())
+}
+
+priv fn port_for(lookup: PackageLookup, module: Option<str>) -> Option<NativePlugin> {
+    let .Found(pkg) = lookup else { return .None }
+    let .Some(m) = module else { return .None }
+    for p in native_registry() {
+        if p.package == pkg.name && p.version == pkg.version && p.module == m {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn lookup_hash(hashes: Vec<(str, Option<str>)>, file: str) -> Option<str> {
+    for h in hashes {
+        if h.0 == file {
+            return h.1.clone()
+        }
+    }
+    .None
+}

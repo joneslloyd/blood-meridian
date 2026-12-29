@@ -7,7 +7,7 @@ namespace blood_meridian.session
 // These tests provide `std.os.Libc` (for `link(2)`), which needs
 // `ffi: Ffi {}` in package.blood.
 
-priv fn store_in(dir: str, wait_ms: u64) -> JsonStore needs { SessionEnv, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn store_in(dir: str, wait_ms: u64) -> JsonStore needs { SessionEnv, std.sys.Process, std.sys.Env, std.sys.Fs } {
     JsonStore.open(StoreConfig { dir: dir.clone(), lock_wait_ms: wait_ms })
 }
 
@@ -166,10 +166,13 @@ test "recovery-claim.test.ts: claim and tombstone paths match Meridian's" {
 
 priv fn through_backend() -> bool needs { SessionStoreBackend } {
     let g = SessionStoreBackend.store_shared_session(StoreSessionArgs { key: "svc", claude_session_id: "sdk-svc" }) catch {
-        _ => return false
+        StoreError { .. } => return false
+        StoreLockTimeout { .. } => return false
+        StoreInputError { .. } => return false
+        SlotExhausted { .. } => return false
     }
     let found = SessionStoreBackend.lookup_shared_session("svc") catch {
-        _ => return false
+        StoreError { .. } => return false
     }
     let listed = SessionStoreBackend.list_stored_sessions() ?? []
     g.is_some() && found is .Found { .. } && listed.len() == 1

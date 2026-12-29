@@ -77,6 +77,7 @@ pub fn claim_priority_attempt(mut doc: StoreDocument, route: str, expected_assig
 }
 
 /// How `settlePriorityAttempt` ends an attempt.
+@derive(Copy)
 pub enum AttemptSettlement {
     Release
     Block
@@ -504,11 +505,20 @@ pub struct PriorityRollbackResult {
     pub restored_assignment: Option<PriorityAssignment>
 }
 
-/// The mutator of `performSharedPriorityRollback`: plain rollback with
-/// `recovery` false, fence recovery (`recoverPriorityPublicationRollback`)
-/// with `recovery` true and `block_matching_attempt` from
-/// `settlePendingAttempt === "block"`.
-pub fn rollback_shared_session_and_priority_assignment(mut doc: StoreDocument, a: PriorityRollbackArgs, recovery: bool, block_matching_attempt: bool, mut result: Option<PriorityRollbackResult>) -> bool needs { SessionEnv } fails { SlotExhausted } {
+/// Which rollback `performSharedPriorityRollback` performs.
+@derive(Copy, Eq)
+pub enum RollbackMode {
+    /// `rollbackSharedSessionAndPriorityAssignment`: the exact attempt owner.
+    Plain
+    /// `recoverPriorityPublicationRollback`: also accepts a settled attempt.
+    Recover
+    /// Recovery with `settlePendingAttempt: "block"`: also blocks a still
+    /// pending attempt owned by the publication.
+    RecoverBlockingAttempt
+}
+
+/// The mutator of `performSharedPriorityRollback`.
+pub fn rollback_shared_session_and_priority_assignment(mut doc: StoreDocument, a: PriorityRollbackArgs, mode: RollbackMode, mut result: Option<PriorityRollbackResult>) -> bool needs { SessionEnv } fails { SlotExhausted } {
     if !doc.meta.is_priority() {
         return false
     }
@@ -522,6 +532,8 @@ pub fn rollback_shared_session_and_priority_assignment(mut doc: StoreDocument, a
     }
     let attempt: Option<PriorityAttempt> = if doc.meta.priority_attempts.get_view(route) is .Some(t) { .Some(t.to_owned()) } else { .None }
     let attempt_owner: Option<str> = if attempt is .Some(t) { t.owner_token.clone() } else { .None }
+    let recovery = mode != RollbackMode.Plain
+    let block_matching_attempt = mode == RollbackMode.RecoverBlockingAttempt
     if recovery {
         if a.attempt_owner_token is .Some(token) {
             if attempt_owner is .Some(o) && o != token {

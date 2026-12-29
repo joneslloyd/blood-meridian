@@ -124,6 +124,7 @@ priv fn validate_source_locator(l: TranscriptLocator) fails { StoreInputError } 
 
 /// A JavaScript argument that distinguishes `undefined` (keep what is
 /// stored), `null` (clear it) and a value.
+@derive(Copy)
 pub enum Patch<T> {
     Keep
     Clear

@@ -1,0 +1,156 @@
+namespace blood_meridian.plugins
+
+priv fn entries(text: str) -> Vec<std.json.Value> {
+    parse_plugin_config(.Some(text.clone()))
+}
+
+priv fn scrub_lookup(version: str) -> PackageLookup {
+    .Found(PluginPackage { name: OPENCODE_SCRUB_PACKAGE, version: version.clone(), root: "/p" })
+}
+
+priv fn published_hashes() -> Vec<(str, Option<str>)> {
+    [
+        ("dist/index.js", .Some("5572888822de96277fbcb6edd02292ff246c2cbb16bba31737738ff13d2601a8")),
+        ("dist/scrub.js", .Some("e2abfbbd880a45361735adb414282a6ee69c1119bb9dace98bad21f510ae37d0")),
+    ]
+}
+
+test "parsePluginConfig: only an object's plugins array counts (loader.ts:14)" {
+    assert parse_plugin_config(.None).is_empty()
+    assert entries("").is_empty()
+    assert entries("null").is_empty()
+    assert entries("[1]").is_empty()
+    assert entries("{\"plugins\":5}").is_empty()
+    assert entries("{\"plugins\":[1,null]}").len() == 2
+    assert entries("{\"plugins\":[],\"plugins\":[{}]}").len() == 1
+}
+
+test "plan: config entries first, then the other discovered files (loader.ts:53)" {
+    let names: Vec<str> = ["b.js", "a.ts", "notes.md", ".js", "c.js"]
+    let config = entries("{\"plugins\":[{\"path\":\"c.js\",\"enabled\":true},{\"path\":\"/abs/x.mjs\",\"enabled\":false},{\"path\":\"gone.js\",\"enabled\":true},{\"path\":\"c.js\"}]}")
+    let .Ok(plan) = plan_plugins("/cfg/plugins", .Some(names), config) else {
+        assert false
+        return
+    }
+    assert plan == [
+        PlanItem { filename: "c.js", file_path: "/cfg/plugins/c.js", enabled: .Some(true) },
+        PlanItem { filename: "/abs/x.mjs", file_path: "/abs/x.mjs", enabled: .Some(false) },
+        PlanItem { filename: "c.js", file_path: "/cfg/plugins/c.js", enabled: .Some(false) },
+        PlanItem { filename: "b.js", file_path: "/cfg/plugins/b.js" },
+        PlanItem { filename: "a.ts", file_path: "/cfg/plugins/a.ts" },
+    ]
+}
+
+test "plan: no plugin directory keeps absolute entries only" {
+    let config = entries("{\"plugins\":[{\"path\":\"rel.js\",\"enabled\":true},{\"path\":\"/a.js\",\"enabled\":true}]}")
+    assert plan_plugins("/none", .None, config) == .Ok([PlanItem { filename: "/a.js", file_path: "/a.js", enabled: .Some(true) }])
+    assert plan_plugins("/none", .None, []) == .Ok([])
+}
+
+test "plan: a path that is not a string throws Node's TypeError" {
+    let cases: Vec<(str, str)> = [
+        ("null", "Cannot read properties of null (reading 'path')"),
+        ("5", "The \"path\" argument must be of type string. Received undefined"),
+        ("{}", "The \"path\" argument must be of type string. Received undefined"),
+        ("{\"path\":42}", "The \"path\" argument must be of type string. Received type number (42)"),
+        ("{\"path\":1.50}", "The \"path\" argument must be of type string. Received type number (1.5)"),
+        ("{\"path\":true}", "The \"path\" argument must be of type string. Received type boolean (true)"),
+        ("{\"path\":null}", "The \"path\" argument must be of type string. Received null"),
+        ("{\"path\":{}}", "The \"path\" argument must be of type string. Received an instance of Object"),
+        ("{\"path\":[]}", "The \"path\" argument must be of type string. Received an instance of Array"),
+    ]
+    for c in cases {
+        let .Err(e) = plan_plugins("/d", .Some([]), entries("{\"plugins\":[${c.0}]}")) else {
+            assert false
+            return
+        }
+        assert e.message == c.1
+    }
+    let .Err(e) = plan_plugins("/d", .None, entries("{\"plugins\":[{\"path\":7}]}")) else {
+        assert false
+        return
+    }
+    assert e.text == "TypeError [ERR_INVALID_ARG_TYPE]: The \"path\" argument must be of type string. Received type number (7)"
+    assert plugin_loading_failed_line(e) == "[PROXY] Plugin loading failed: The \"path\" argument must be of type string. Received type number (7)"
+    assert plugins_reload_error_json(e) == "{\"success\":false,\"error\":\"TypeError [ERR_INVALID_ARG_TYPE]: The \\\"path\\\" argument must be of type string. Received type number (7)\"}"
+    let .Err(n) = plan_plugins("/d", .None, entries("{\"plugins\":[null]}")) else {
+        assert false
+        return
+    }
+    assert n.text == "TypeError: Cannot read properties of null (reading 'path')"
+}
+
+test "identity: the published 0.2.0 module selects the native port" {
+    let id = identify(scrub_lookup("0.2.0"), .Some("dist/index.js"), published_hashes())
+    let .Native(ts) = id else {
+        assert false
+        return
+    }
+    assert ts.len() == 1 && ts[0].name == "opencode-scrub"
+    assert files_to_verify(scrub_lookup("0.2.0"), .Some("dist/index.js")) == ["dist/index.js", "dist/scrub.js"]
+    assert files_to_verify(scrub_lookup("0.2.3"), .Some("dist/index.js")).is_empty()
+}
+
+priv fn needs_host_reason(id: Identity) -> str {
+    match id {
+        .NeedsHost(r) => r.clone(),
+        .Native(_) => "<native>",
+    }
+}
+
+test "identity: anything else needs the JavaScript plugin host" {
+    assert needs_host_reason(identify(.NotCheckable(NOT_FROM_NPM), .None, [])) == "not installed from an npm package"
+    assert needs_host_reason(identify(.Found(PluginPackage { name: "other-plugin", version: "1.0.0", root: "/p" }), .Some("index.js"), [])) == "no native port of other-plugin"
+    assert needs_host_reason(identify(scrub_lookup("0.3.0"), .Some("dist/index.js"), [])) == "the native port of @rynfar/meridian-plugin-opencode-scrub reproduces version 0.2.0, not 0.3.0"
+    assert needs_host_reason(identify(scrub_lookup("0.2.0"), .Some("dist/scrub.js"), published_hashes())) == "the native port of @rynfar/meridian-plugin-opencode-scrub@0.2.0 covers its exported module, not dist/scrub.js"
+    let edited: Vec<(str, Option<str>)> = [("dist/index.js", .Some("5572888822de96277fbcb6edd02292ff246c2cbb16bba31737738ff13d2601a8")), ("dist/scrub.js", .Some("00"))]
+    assert needs_host_reason(identify(scrub_lookup("0.2.0"), .Some("dist/index.js"), edited)) == "dist/scrub.js differs from the published @rynfar/meridian-plugin-opencode-scrub@0.2.0"
+    let unreadable: Vec<(str, Option<str>)> = [("dist/index.js", .Some("5572888822de96277fbcb6edd02292ff246c2cbb16bba31737738ff13d2601a8")), ("dist/scrub.js", .None)]
+    assert needs_host_reason(identify(scrub_lookup("0.2.0"), .Some("dist/index.js"), unreadable)) == "dist/scrub.js differs from the published @rynfar/meridian-plugin-opencode-scrub@0.2.0"
+}
+
+test "load: missing files, skipped plugins and duplicates (loader.ts:79)" {
+    let plan: Vec<PlanItem> = [
+        PlanItem { filename: "/gone.js", file_path: "/gone.js", enabled: .Some(true) },
+        PlanItem { filename: "lone.js", file_path: "/cfg/plugins/lone.js" },
+        PlanItem { filename: "/p/dist/index.js", file_path: "/p/dist/index.js", enabled: .Some(true) },
+        PlanItem { filename: "/off.js", file_path: "/off.js", enabled: .Some(false) },
+        PlanItem { filename: "dup.js", file_path: "/cfg/plugins/dup.js" },
+    ]
+    let probes: Vec<ModuleProbe> = [
+        .Missing,
+        .Found { lookup: .NotCheckable(NOT_FROM_NPM), module: .None, hashes: [] },
+        .Found { lookup: scrub_lookup("0.2.0"), module: .Some("dist/index.js"), hashes: published_hashes() },
+        .Missing,
+        .Found { lookup: scrub_lookup("0.2.0"), module: .Some("dist/index.js"), hashes: published_hashes() },
+    ]
+    let load = load_planned(plan, probes)
+    assert load.plugins.len() == 5
+    assert load.plugins[0].status == .Error && load.plugins[0].error == .Some("Failed to load: Cannot find module '/gone.js'")
+    assert load.plugins[1].name == "lone.js" && load.plugins[1].status == .Error && load.plugins[1].needs_host
+    assert load.plugins[1].error == .Some("Needs the JavaScript plugin host: not installed from an npm package")
+    assert load.plugins[2].status == .Active && load.plugins[2].name == "opencode-scrub"
+    assert load.plugins[3].status == .Disabled && load.plugins[3].name == "/off.js"
+    assert load.plugins[4].error == .Some("Skipped: duplicate plugin name \"opencode-scrub\"")
+    assert load.warnings == ["[PLUGIN] Skipped \"/cfg/plugins/lone.js\": it needs the JavaScript plugin host, which Blood Meridian does not have yet (not installed from an npm package)"]
+    assert load.stats.is_tracked("opencode-scrub") && !load.stats.is_tracked("lone.js")
+    assert active_transforms(load.plugins).len() == 1
+    assert has_active_plugin(load.plugins, "opencode-scrub") && !has_active_plugin(load.plugins, "pi-scrub")
+    assert plugins_loaded_line(load.plugins) == .Some("[PROXY] Plugins loaded: 1 active, 1 disabled, 3 errors")
+    assert plugins_reloaded_line(load.plugins) == "[PROXY] Plugins reloaded: 1 active"
+    assert plugins_loaded_line([]) == .None
+}
+
+test "list JSON carries live stats for active plugins only (server.ts:13538)" {
+    let plan: Vec<PlanItem> = [PlanItem { filename: "/p/dist/index.js", file_path: "/p/dist/index.js", enabled: .Some(true) }]
+    let probes: Vec<ModuleProbe> = [.Found { lookup: scrub_lookup("0.2.0"), module: .Some("dist/index.js"), hashes: published_hashes() }]
+    let load = load_planned(plan, probes)
+    load.stats.record_invocation("opencode-scrub", "onRequest", 0.25, 1700000000000)
+    load.stats.record_error("opencode-scrub", "onRequest", "bad \"x\"", 1700000000001)
+    assert plugins_list_json(load.plugins, load.stats) == "{\"plugins\":[{\"name\":\"opencode-scrub\",\"description\":\"Strip opencode-identifying fingerprints from the system prompt before it reaches Claude\",\"version\":\"0.1.0\",\"adapters\":[\"opencode\"],\"hooks\":[\"onRequest\"],\"status\":\"active\",\"path\":\"/p/dist/index.js\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":1,\"errors\":1,\"totalMs\":0.25}},\"lastInvokedAt\":1700000000001,\"lastError\":{\"hook\":\"onRequest\",\"message\":\"bad \\\"x\\\"\",\"at\":1700000000001}}}]}"
+}
+
+test "plugin file names: .js and .ts by extname (loader.ts:44)" {
+    assert is_plugin_file_name("a.js") && is_plugin_file_name("..js") && is_plugin_file_name("a.ts")
+    assert !is_plugin_file_name(".js") && !is_plugin_file_name("a.mjs") && !is_plugin_file_name("a.js.") && !is_plugin_file_name("js")
+}

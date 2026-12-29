@@ -1,0 +1,46 @@
+namespace blood_meridian.plugins
+
+// The I/O layer against a temporary directory, never the real config. The
+// package layout comes from `golden_layout` (the generated golden tests).
+
+test "io: an edited copy of the package needs the JavaScript plugin host" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bm-plugins")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.sys.Fs.resolve(dir)?
+        let cfg = golden_layout(root, .Some("{\"plugins\":[{\"path\":\"@PKG@/dist/index.js\",\"enabled\":true}]}"), true, [])?
+        let scrub = blood_meridian.config.node_join(cfg, "node_modules/@rynfar/meridian-plugin-opencode-scrub/dist/scrub.js")
+        let edited: str = SCRUB_SCRUB_JS.clone()
+        edited.push("// local edit\n")
+        std.sys.Fs.write(scrub, std.bytes.of_str(edited))?
+        std.sys.Fs.write(blood_meridian.config.node_join(cfg, "plugins/lone.js"), std.bytes.of_str("export default { name: \"lone\" }\n"))?
+        let .Ok(load) = load_plugins_io(blood_meridian.config.node_join(cfg, "plugins"), blood_meridian.config.node_join(cfg, "plugins.json"), root) else {
+            assert false
+            return
+        }
+        assert load.plugins.len() == 2
+        assert load.plugins[0].needs_host && load.plugins[0].error == .Some("Needs the JavaScript plugin host: dist/scrub.js differs from the published @rynfar/meridian-plugin-opencode-scrub@0.2.0")
+        assert load.plugins[1].name == "lone.js" && load.plugins[1].error == .Some("Needs the JavaScript plugin host: not installed from an npm package")
+        assert load.warnings.len() == 2
+        assert active_transforms(load.plugins).is_empty()
+    }
+}
+
+test "io: a missing absolute plugin fails to load, and a bad entry throws" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bm-plugins")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let root = std.sys.Fs.resolve(dir)?
+        let cfg = golden_layout(root, .Some("{\"plugins\":[{\"path\":\"/nonexistent/bm-plugin.js\",\"enabled\":true}]}"), false, [])?
+        let config = blood_meridian.config.node_join(cfg, "plugins.json")
+        let .Ok(load) = load_plugins_io(blood_meridian.config.node_join(cfg, "plugins"), config, root) else {
+            assert false
+            return
+        }
+        assert load.plugins.len() == 1 && load.plugins[0].error == .Some("Failed to load: Cannot find module '/nonexistent/bm-plugin.js'")
+        std.sys.Fs.write(config, std.bytes.of_str("{\"plugins\":[{\"enabled\":true}]}"))?
+        assert load_plugins_io(blood_meridian.config.node_join(cfg, "plugins"), config, root).is_err()
+    }
+}

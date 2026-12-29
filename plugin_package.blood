@@ -1,0 +1,144 @@
+namespace blood_meridian.plugins
+
+// The package a plugin file belongs to: a port of `findPluginPackage` and
+// `readManifest` (src/proxy/pluginUpdateCheck.ts). Meridian uses this lookup
+// to decide which npm package to update-check; Blood Meridian also uses it to
+// pick a native port (docs/plugins.md). The walk is pure: the I/O layer
+// reads each `package.json` the walk names and hands the text in.
+
+/// `dist/index.js` sits one or two levels under its package root; a few more
+/// covers nested builds (`MAX_PACKAGE_DEPTH`).
+pub const MAX_PACKAGE_DEPTH: u64 = 4
+
+/// The reason upstream gives a plugin with no package above it.
+pub const NOT_FROM_NPM: str = "not installed from an npm package"
+
+/// `PluginPackage`, plus the directory whose `package.json` named it.
+@derive(Eq, Show)
+pub struct PluginPackage {
+    pub name: str
+    pub version: str
+    /// `publishConfig.registry`, when the package names one.
+    pub publish_registry: Option<str> = .None
+    /// The package root. Not in upstream's type; the native registry needs it.
+    pub root: str
+}
+
+/// `PackageLookup`: a package, or why the file has none.
+@derive(Eq, Show)
+pub enum PackageLookup {
+    Found(PluginPackage)
+    NotCheckable(str)
+}
+
+/// The directories `findPluginPackage(path, stopAt)` reads a `package.json`
+/// in, nearest first. `path` and every stop must already be absolute
+/// (upstream passes them through `path.resolve`); the first stop is the home
+/// directory.
+pub fn package_search_dirs(path: str, stops: Vec<str>) -> Vec<str> {
+    let resolved: Vec<str> = []
+    for s in stops {
+        resolved.push(resolve_abs(s))
+    }
+    let out: Vec<str> = []
+    let dir = blood_meridian.pricing.node_dirname(resolve_abs(path))
+    for _ in 0..MAX_PACKAGE_DEPTH {
+        if is_stop(dir, resolved) {
+            break
+        }
+        out.push(dir.clone())
+        let parent = blood_meridian.pricing.node_dirname(dir)
+        if parent == dir {
+            break
+        }
+        dir = parent
+    }
+    out
+}
+
+/// `stops.some(stop => stop === dir || stop.startsWith(dir + sep))`: the
+/// directory is a stop or holds one.
+priv fn is_stop(dir: str, stops: Vec<str>) -> bool {
+    let prefix = if dir.ends_with("/") { dir.clone() } else { "$dir/" }
+    for s in stops {
+        if s == dir || s.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// `readManifest(file)` for the text read from `file` (`.None` when it could
+/// not be read). `.None` means "keep looking above".
+pub fn read_manifest(file: str, text: Option<str>) -> Option<PackageLookup> {
+    let .Some(raw) = text else { return .None }
+    let .Some(parsed) = blood_meridian.adapters.js_parse(raw) else {
+        return .Some(.NotCheckable("$file is not valid JSON"))
+    }
+    if !blood_meridian.adapters.is_record(parsed) {
+        return .Some(.NotCheckable("$file is not a JSON object"))
+    }
+    // A package.json without a name is a build marker such as
+    // {"type":"module"} in dist/, not the package root.
+    let .Some(name) = blood_meridian.adapters.str_prop(parsed, "name") else { return .None }
+    if blood_meridian.adapters.prop(parsed, "private") is .Some(.Bool { value }) && value {
+        return .Some(.NotCheckable("$name is a private package"))
+    }
+    if !is_npm_name(name) {
+        return .Some(.NotCheckable("$name is not an npm package name"))
+    }
+    let .Some(version) = blood_meridian.adapters.str_prop(parsed, "version") else {
+        return .Some(.NotCheckable("$name declares no version"))
+    }
+    let registry: Option<str> = .None
+    if blood_meridian.adapters.prop(parsed, "publishConfig") is .Some(pc) && blood_meridian.adapters.is_record(pc) {
+        if blood_meridian.adapters.str_prop(pc, "registry") is .Some(r) && !r.is_empty() {
+            registry = .Some(r)
+        }
+    }
+    let root = blood_meridian.pricing.node_dirname(file)
+    .Some(.Found(PluginPackage { name, version, publish_registry: registry, root }))
+}
+
+/// `/^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/` (`NPM_NAME`).
+pub fn is_npm_name(name: str) -> bool {
+    if name.starts_with("@") {
+        let .Some(slash) = (try name.find("/")).ok() else { return false }
+        return is_npm_segment(name[1..slash]) && is_npm_segment(name[slash + 1..])
+    }
+    is_npm_segment(name)
+}
+
+priv fn is_npm_segment(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '~' || (i > 0 && (c == '.' || c == '_'))
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// The file's path relative to its package root, or `.None` when the file
+/// is not under the root.
+pub fn module_within(root: str, file: str) -> Option<str> {
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if !file.starts_with(prefix) || file.len() == prefix.len() {
+        return .None
+    }
+    .Some(file[prefix.len()..].clone())
+}
+
+/// `path.resolve(p)` for an absolute POSIX path: normalised, with no
+/// trailing separator except on the root.
+pub fn resolve_abs(p: str) -> str {
+    let n = blood_meridian.config.node_normalize(p)
+    if n.len() > 1 && n.ends_with("/") {
+        return n[0..n.len() - 1].clone()
+    }
+    n
+}

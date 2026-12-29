@@ -251,11 +251,11 @@ pub fn store_lock_contents(pid: u64, hostname: str, token: str, registry_id: str
 }
 
 /// `abandonedBySelf(owner)`.
-priv fn abandoned_by_self(s: JsonStore, token: str, registry_id: Option<str>, inc: ProcessIncarnation) -> bool {
-    if registry_id != .Some(s.registry.id.clone()) || s.registry.is_held(token) {
+priv fn abandoned_by_self(reg: LockRegistry, host: HostIdentity, token: str, registry_id: Option<str>, inc: ProcessIncarnation) -> bool {
+    if registry_id != .Some(reg.id.clone()) || reg.is_held(token) {
         return false
     }
-    s.host.current is .Some(c) && same_process_incarnation(inc, c)
+    host.current is .Some(c) && same_process_incarnation(inc, c)
 }
 
 /// `storeLockIsAbandoned(contents, mtimeMs, staleMs)`.
@@ -263,7 +263,7 @@ pub fn JsonStore.lock_is_abandoned(s: JsonStore, contents: str, mtime_ms: f64, s
     let .Some(owner) = parse_store_lock_owner(contents) else {
         return false
     }
-    if abandoned_by_self(s, owner.token, owner.lock_registry_id, owner.incarnation) {
+    if abandoned_by_self(s.registry, s.host, owner.token, owner.lock_registry_id, owner.incarnation) {
         return true
     }
     now_wall_ms() - mtime_ms > stale_ms && process_incarnation_is_dead(s.host, owner.incarnation)
@@ -366,30 +366,30 @@ priv fn rename_was_blocked(e: std.sys.IoError) -> bool {
 }
 
 /// `recoveryClaimIsAbandoned(owner)`.
-priv fn claim_is_abandoned(s: JsonStore, o: RecoveryClaimOwner) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    abandoned_by_self(s, o.token, o.lock_registry_id, o.incarnation) || process_incarnation_is_dead(s.host, o.incarnation)
+priv fn claim_is_abandoned(reg: LockRegistry, host: HostIdentity, o: RecoveryClaimOwner) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    abandoned_by_self(reg, host, o.token, o.lock_registry_id, o.incarnation) || process_incarnation_is_dead(host, o.incarnation)
 }
 
-/// `createRecoveryClaimOwner(generation)`.
-priv fn new_claim_owner(s: JsonStore, generation: str) -> RecoveryClaimOwner needs { SessionEnv } fails { StoreError } {
-    let .Some(inc) = s.host.current else {
-        fail StoreError { why: "cannot capture recovery owner process incarnation" }
+/// `createRecoveryClaimOwner(generation)`; `.None` without an incarnation.
+priv fn new_claim_owner(reg: LockRegistry, host: HostIdentity, generation: str) -> Option<RecoveryClaimOwner> needs { SessionEnv } {
+    let .Some(inc) = host.current else {
+        return .None
     }
-    RecoveryClaimOwner {
+    .Some(RecoveryClaimOwner {
         generation: generation.clone()
         token: SessionEnv.uuid()
-        lock_registry_id: .Some(s.registry.id.clone())
-        pid: s.host.pid.to_f64()
-        hostname: s.host.hostname.clone()
+        lock_registry_id: .Some(reg.id.clone())
+        pid: host.pid.to_f64()
+        hostname: host.hostname.clone()
         created_at: SessionEnv.now_ms()
         incarnation: inc.clone()
-    }
+    })
 }
 
 /// `publishStoreRecoveryClaim(claimPath, owner)`.
-priv fn publish_claim(mut s: JsonStore, claim_path: str, owner: RecoveryClaimOwner) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    s.registry.hold(owner.token)
-    let candidate = "$claim_path.candidate-${s.host.pid}-${owner.token}"
+priv fn publish_claim(mut reg: LockRegistry, host: HostIdentity, claim_path: str, owner: RecoveryClaimOwner) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    reg.hold(owner.token)
+    let candidate = "$claim_path.candidate-${host.pid}-${owner.token}"
     let claimed = false
     let published = false
     let r = try {
@@ -419,7 +419,7 @@ priv fn publish_claim(mut s: JsonStore, claim_path: str, owner: RecoveryClaimOwn
         }
     }
     if !claimed {
-        s.registry.drop_token(owner.token)
+        reg.drop_token(owner.token)
     }
     if !published {
         std.sys.Fs.remove_tree(candidate) ?? ()
@@ -428,14 +428,14 @@ priv fn publish_claim(mut s: JsonStore, claim_path: str, owner: RecoveryClaimOwn
 }
 
 /// `retireDeadStoreRecoveryClaim(claimPath, generation)`.
-priv fn retire_dead_claim(s: JsonStore, claim_path: str, generation: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, StoreError } {
+priv fn retire_dead_claim(reg: LockRegistry, host: HostIdentity, claim_path: str, generation: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, StoreError } {
     let .Some(observed) = snapshot_claim(claim_path)? else {
         return true
     }
     let .Some(owner) = observed.owner else {
         return false
     }
-    if owner.generation != generation || !claim_is_abandoned(s, owner) {
+    if owner.generation != generation || !claim_is_abandoned(reg, host, owner) {
         return false
     }
     let tombstone = recovery_claim_tombstone_path(claim_path, owner.token)
@@ -446,7 +446,7 @@ priv fn retire_dead_claim(s: JsonStore, claim_path: str, generation: str) -> boo
     let .Some(cur) = current else {
         return true
     }
-    let same = cur.dev == observed.dev && cur.ino == observed.ino && (cur.owner is .Some(co) && co.token == owner.token && co.generation == generation && claim_is_abandoned(s, co))
+    let same = cur.dev == observed.dev && cur.ino == observed.ino && (cur.owner is .Some(co) && co.token == owner.token && co.generation == generation && claim_is_abandoned(reg, host, co))
     if !same {
         return false
     }
@@ -540,14 +540,16 @@ pub fn JsonStore.retire_stale_lock(mut s: JsonStore, lock_path: str, stale_ms: f
         return false
     }
     let claim_path = recovery_claim_path(lock_path, token)
-    let owner = new_claim_owner(s, token)?
+    let .Some(owner) = new_claim_owner(s.registry, s.host, token) else {
+        fail StoreError { why: "cannot capture recovery owner process incarnation" }
+    }
     let won = try {
-        if publish_claim(mut s, claim_path, owner)? {
+        if publish_claim(mut s.registry, s.host, claim_path, owner)? {
             true
-        } else if !retire_dead_claim(s, claim_path, token)? {
+        } else if !retire_dead_claim(s.registry, s.host, claim_path, token)? {
             false
         } else {
-            publish_claim(mut s, claim_path, owner)?
+            publish_claim(mut s.registry, s.host, claim_path, owner)?
         }
     } catch {
         std.sys.IoError { kind, .. } => fail StoreError { why: "[sessionStore] stale recovery claim failed: ${kind.message()}" }
@@ -791,7 +793,7 @@ priv fn JsonStore.mutate_locked(mut s: JsonStore, path: str, f: (mut StoreDocume
 // --- The public operations (sessionStore.ts exports) ---
 
 /// `lookupSharedSessionResult(key)`; `.Err` is the `error` status.
-pub fn JsonStore.lookup_shared_session(mut s: JsonStore, key: str) -> SessionLookup needs { std.sys.Fs, std.sys.Stdio } fails { StoreError } {
+pub fn JsonStore.lookup_shared_session(mut s: JsonStore, key: str) -> SessionLookup needs { std.sys.Fs } fails { StoreError } {
     let path = s.store_path()?
     s.refresh(path)?
     let .Some(doc) = s.document() else {
@@ -801,7 +803,7 @@ pub fn JsonStore.lookup_shared_session(mut s: JsonStore, key: str) -> SessionLoo
 }
 
 /// `readSessionStoreSnapshot()` (strict: failures propagate).
-pub fn JsonStore.snapshot(mut s: JsonStore) -> StoreDocument needs { std.sys.Fs, std.sys.Stdio } fails { StoreError } {
+pub fn JsonStore.snapshot(mut s: JsonStore) -> StoreDocument needs { std.sys.Fs } fails { StoreError } {
     let path = s.store_path()?
     s.refresh(path)?
     let .Some(doc) = s.document() else {
@@ -886,11 +888,11 @@ pub fn JsonStore.finalize_shared_session_and_priority_assignment(mut s: JsonStor
     done
 }
 
-/// `rollbackSharedSessionAndPriorityAssignment(options)`, or with
-/// `recovery` the fence-recovery variant `recoverPriorityPublicationRollback`.
-pub fn JsonStore.rollback_shared_session_and_priority_assignment(mut s: JsonStore, a: PriorityRollbackArgs, recovery: bool, block_pending_attempt: bool) -> Option<PriorityRollbackResult> needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, SlotExhausted } {
+/// `rollbackSharedSessionAndPriorityAssignment(options)`, or the
+/// fence-recovery variant `recoverPriorityPublicationRollback`.
+pub fn JsonStore.rollback_shared_session_and_priority_assignment(mut s: JsonStore, a: PriorityRollbackArgs, mode: RollbackMode) -> Option<PriorityRollbackResult> needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError, StoreLockTimeout, SlotExhausted } {
     let result: Option<PriorityRollbackResult> = .None
-    let _ = s.mutate { doc => rollback_shared_session_and_priority_assignment(mut doc, a, recovery, block_pending_attempt, mut result)? }?
+    let _ = s.mutate { doc => rollback_shared_session_and_priority_assignment(mut doc, a, mode, mut result)? }?
     result
 }
 

@@ -162,9 +162,14 @@ pub fn JsMap.delete<V>(mut o: JsMap<V>, k: str) -> bool {
     let .Some(i) = o.index.lookup(k) else {
         return false
     }
+    // `i` came from the index, so both removals are in bounds.
+    let _ = o.vals.remove(i) catch {
+        std.NotFound { .. } => return false
+    }
+    let _ = o.keys.remove(i) catch {
+        std.NotFound { .. } => return false
+    }
     let _ = o.index.remove(k)
-    let _ = o.keys.remove(i) ?? ""
-    let _ = try o.vals.remove(i)
     o.reindex(i)
     true
 }
@@ -185,10 +190,10 @@ pub fn JsMap.delete_all<V: std.Storable>(mut o: JsMap<V>, ks: Vec<str>) -> u64 {
     std.mem.swap(mut keys, mut o.keys)
     std.mem.swap(mut vals, mut o.vals)
     o.index = Map.new()
-    vals.reverse()
-    keys.reverse()
-    while (try vals.pop()).ok() is .Some(v) {
-        let k = keys.pop() ?? ""
+    let i: u64 = 0
+    for v in move vals {
+        let k = keys[i].clone()
+        i += 1
         if gone.contains(k) {
             continue
         }

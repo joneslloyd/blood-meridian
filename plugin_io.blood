@@ -1,0 +1,92 @@
+namespace blood_meridian.plugins
+
+// The thin I/O layer of plugin loading: list the plugin directory, read
+// plugins.json, and probe each enabled file (its real path, the package.json
+// files above it, and the hashes the registry asks for). It only reads.
+
+/// `loadPlugins(pluginDir, configPath)`. `home` is `os.homedir()`, where the
+/// package search stops. `.Err` is upstream's throw: the caller keeps its
+/// previous plugins but empties its stats table (`PluginStatsTable.new()`),
+/// because upstream's reset has already run when the throw happens.
+pub fn load_plugins_io(plugin_dir: str, config_path: str, home: str) -> Result<PluginLoad, LoadError> needs { std.sys.Fs } {
+    let config = parse_plugin_config(if config_path.is_empty() { .None } else { blood_meridian.config.io_read_text(config_path) })
+    let listing = io_list_plugin_dir(plugin_dir)
+    let plan = match plan_plugins(plugin_dir, listing, config) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let stops: Vec<str> = [io_real_or_lexical(home), io_real_or_lexical(plugin_dir)]
+    let probes: Vec<ModuleProbe> = []
+    for item in plan {
+        if item.is_disabled() {
+            probes.push(.Missing)
+        } else {
+            probes.push(io_probe(item.file_path, stops))
+        }
+    }
+    .Ok(load_planned(plan, probes))
+}
+
+/// `existsSync(dir) ? readdirSync(dir) : <missing>`.
+pub fn io_list_plugin_dir(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if dir.is_empty() || !(std.sys.Fs.exists(dir) ?? false) {
+        return .None
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .Some([]),
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    .Some(names)
+}
+
+/// Probe one plugin file: follow symbolic links to the file `import` runs,
+/// find its package, and hash the files a native port would replace.
+pub fn io_probe(file_path: str, stops: Vec<str>) -> ModuleProbe needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(file_path) catch {
+        std.sys.IoError { .. } => return .Missing,
+    }
+    let _ = std.sys.Fs.read(real) catch {
+        std.sys.IoError { .. } => return .Missing,
+    }
+    let lookup = io_find_package(real, stops)
+    let module: Option<str> = if lookup is .Found(p) { module_within(p.root, real) } else { .None }
+    let hashes: Vec<(str, Option<str>)> = []
+    if lookup is .Found(p) {
+        for rel in files_to_verify(lookup, module) {
+            hashes.push((rel.clone(), io_sha256(blood_meridian.config.node_join(p.root, rel))))
+        }
+    }
+    .Found { lookup, module, hashes }
+}
+
+/// `findPluginPackage(path, stopAt)` on the real filesystem.
+pub fn io_find_package(path: str, stops: Vec<str>) -> PackageLookup needs { std.sys.Fs } {
+    for dir in package_search_dirs(path, stops) {
+        let file = blood_meridian.config.node_join(dir, "package.json")
+        if read_manifest(file, blood_meridian.config.io_read_text(file)) is .Some(found) {
+            return found
+        }
+    }
+    .NotCheckable(NOT_FROM_NPM)
+}
+
+priv fn io_sha256(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    .Some(std.enc.hex_32(h.finish()))
+}
+
+/// A stop directory as the walk compares it: its real path when it exists,
+/// so a link above the plugin (macOS's /var -> /private/var) cannot hide it.
+priv fn io_real_or_lexical(dir: str) -> str needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return ""
+    }
+    std.sys.Fs.resolve(dir) ?? resolve_abs(dir)
+}

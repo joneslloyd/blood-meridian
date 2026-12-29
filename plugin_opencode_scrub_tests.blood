@@ -1,0 +1,52 @@
+namespace blood_meridian.plugins
+
+test "scrub: empty input and plain prompts pass through (scrub.js:58)" {
+    assert scrub_opencode_fingerprints("") == ""
+    let plain = "You are Claude Code, Anthropic's CLI.\n\n# Tone\nBe concise and direct."
+    assert scrub_opencode_fingerprints(plain) == plain
+}
+
+test "scrub: the identity line becomes the generic one" {
+    let s = "You are OpenCode, the best coding agent on the planet.\n\nYou help.\n"
+    assert scrub_opencode_fingerprints(s) == "You are an expert coding assistant. You help users with software engineering tasks by reading files, executing commands, editing code, and writing new files.\nYou help."
+}
+
+test "scrub: the identity line needs a newline after it" {
+    let s = "You are OpenCode, the best coding agent on the planet."
+    assert scrub_opencode_fingerprints(s) == "You are the assistant, the best coding agent on the planet."
+}
+
+test "scrub: brand tokens respect word boundaries" {
+    assert scrub_opencode_fingerprints("OpenCode xOpenCode OpenCode_ OpenCode, (OpenCode)") == "the assistant xOpenCode OpenCode_ the assistant, (the assistant)"
+    assert scrub_opencode_fingerprints("é OpenCodeé") == "é the assistanté"
+}
+
+test "scrub: the feedback block runs to the end of its closing line" {
+    let s = "A\nIf the user asks for help or wants to give feedback inform them:\n- report at https://github.com/anomalyco/opencode/issues\n\nB"
+    assert scrub_opencode_fingerprints(s) == "A\nB"
+}
+
+test "scrub: OhMyOpenCode identity, omo-env and powered-by lines" {
+    let s = "You are \"Sisyphus\" - Powerful AI Agent from OhMyOpenCode. Hi\n<Role>\nr\n</Role>\n<omo-env>\n  x\n</omo-env>\n\nYou are powered by the model named claude-opus-4-6. The exact model ID is anthropic/claude-opus-4-6\nTail"
+    assert scrub_opencode_fingerprints(s) == "<Role>\nr\n</Role>\nTail"
+}
+
+test "scrub: the duplicate env block becomes one newline" {
+    let s = "Rules.\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /tmp\n</env>\nTail\n"
+    assert scrub_opencode_fingerprints(s) == "Rules.\nTail"
+}
+
+test "scrub: trailing JavaScript whitespace is trimmed" {
+    assert scrub_opencode_fingerprints("a \u{a0}\u{2028}\n\t") == "a"
+    assert scrub_opencode_fingerprints("a\n\n\n\nb") == "a\n\nb"
+}
+
+test "opencode-scrub transform metadata (index.js)" {
+    let t = opencode_scrub_transform()
+    assert t.name == "opencode-scrub"
+    assert t.version == .Some("0.1.0")
+    assert t.description == .Some("Strip opencode-identifying fingerprints from the system prompt before it reaches Claude")
+    assert t.adapters == .Some(["opencode"])
+    assert t.on_request.is_some()
+    assert t.on_response.is_none() && t.on_session.is_none() && t.on_telemetry.is_none()
+}

@@ -10,6 +10,17 @@ namespace blood_meridian.session
 //   store <dir> <prefix> <n>      store n mappings <prefix>-0 .. <prefix>-(n-1)
 //   hold <dir> <ms>               take sessions.json.lock, hold it, release it
 //   lookup <dir> <key>            print the Claude session ID, or "missing"
+//   turn-hold <root> <key> <ms>   hold a turn lock (heartbeating), then release
+//   turn-try <root> <key> <timeout_ms> <stale_ms>
+//                                 print "acquired" or "timeout"
+//   life-hold <dir> <ms>          hold session-gc.json.lock, then release
+//   life-script <dir> <base>      run a fixed lifecycle transaction sequence
+//   gc <dir>                      run one GC sweep with the fenced child
+//   gc-child                      the deletion child (exit 0/69/75/1)
+//   delete-session <config> <id> [dir]
+//                                 the SDK's deleteSession: "ok" or the error
+//   gate-script <spec.json>       print the POSIX gate script for a spawn spec
+//   gate-wrapper                  print the POSIX gate wrapper script
 
 priv fn say(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(s) ?? ()
@@ -50,6 +61,16 @@ priv fn interop_dispatch(args: Vec<str>) -> u8 needs { SessionEnv, std.sys.Fs, s
         }
         std.sys.Stdio.write_out(serialize_store(doc)) ?? ()
         return 0
+    }
+    if cmd == "gc-child" {
+        return session_gc_child_run()
+    }
+    if cmd == "gate-wrapper" {
+        std.sys.Stdio.write_out(SDK_GATE_WRAPPER) ?? ()
+        return 0
+    }
+    if cmd.starts_with("turn-") || cmd.starts_with("life-") || cmd == "gc" || cmd == "delete-session" || cmd == "gate-script" {
+        return interop_session_tools(args)
     }
     let s = JsonStore.open(StoreConfig { dir: arg_at(args, 1), lock_wait_ms: 10000 })
     if cmd == "store" {
@@ -121,4 +142,145 @@ priv fn interop_dispatch(args: Vec<str>) -> u8 needs { SessionEnv, std.sys.Fs, s
     }
     say("unknown command")
     2
+}
+
+priv fn not_cancelled() -> bool {
+    false
+}
+
+priv fn interop_locators(base: str) -> Vec<TranscriptLocator> {
+    let ids = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444"]
+    let out: Vec<TranscriptLocator> = []
+    for id in ids {
+        out.push(TranscriptLocator { session_id: id.clone(), config_dir: std.path.join(base, "config"), project_dir: .Some(std.path.join(base, "project")) })
+    }
+    out
+}
+
+priv fn interop_session_tools(args: Vec<str>) -> u8 needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let cmd = arg_at(args, 0)
+    if cmd == "turn-hold" || cmd == "turn-try" {
+        let try_only = cmd == "turn-try"
+        let c = TurnCoordinator {
+            root: arg_at(args, 1)
+            acquire_timeout_ms: if try_only { std.num.parse_u64(arg_at(args, 3)) ?? 1000 } else { 10000 }
+            stale_after_ms: if try_only { std.num.parse_u64(arg_at(args, 4)) ?? 30000 } else { 30000 }
+        }
+        let ctx = LockContext.capture(std.sys.Env.var("MERIDIAN_HOST_ID"))
+        let boot = current_boot_time_ms(SessionEnv.now_ms())
+        let lease = c.acquire(mut ctx, arg_at(args, 2), boot, not_cancelled) catch {
+            TurnAcquireTimeout { .. } => {
+                say("timeout")
+                return 0
+            }
+            TurnLockError { why, .. } => {
+                say("error: $why")
+                return 1
+            }
+            TurnOwnershipError { why } => {
+                say("error: $why")
+                return 1
+            }
+        }
+        say(if try_only { "acquired" } else { "held ${ctx.host.pid}" })
+        if !try_only {
+            let until = SessionEnv.now_ms() + (std.num.parse_u64(arg_at(args, 3)) ?? 0).to_f64()
+            while SessionEnv.now_ms() < until {
+                if lease.heartbeat_due(SessionEnv.now_ms()) {
+                    lease.heartbeat(SessionEnv.now_ms())
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+            }
+        }
+        release_turn_lease(mut ctx, move lease) catch {
+            TurnLockError { why, .. } => {
+                say("release error: $why")
+                return 1
+            }
+            TurnOwnershipError { why } => {
+                say("release error: $why")
+                return 1
+            }
+        }
+        say("released")
+        return 0
+    }
+    let l = Lifecycle.open(LifecycleSettings { dir: arg_at(args, 1), options: LifecycleOptions { prepared_grace_ms: 0.0, retired_grace_ms: 0.0 } }, LockContext.capture(.None))
+    if cmd == "life-hold" {
+        let lock = l.acquire_lock() catch {
+            LifecycleError { why, .. } => {
+                say("error: $why")
+                return 1
+            }
+        }
+        say("held")
+        std.sys.Clock.sleep(std.time.Duration { ns: ((std.num.parse_u64(arg_at(args, 2)) ?? 0) * 1000000).to_i64() })
+        l.release_lock(lock)
+        say("released")
+        return 0
+    }
+    if cmd == "life-script" {
+        let r = try run_life_script(mut l, arg_at(args, 2))
+        if r is .Err(e) {
+            say("error: ${e.why}")
+            return 1
+        }
+        say("done")
+        return 0
+    }
+    if cmd == "gc" {
+        let exe = std.sys.Process.self_path() ?? ""
+        let r = l.run_gc([], .Child { executable: exe, args: ["gc-child"] }) catch {
+            LifecycleError { why, .. } => {
+                say("error: $why")
+                return 1
+            }
+        }
+        say("deleted=${r.deleted} notFound=${r.not_found} failed=${r.failed} deferred=${r.deferred}")
+        return 0
+    }
+    if cmd == "delete-session" {
+        let dir = arg_at(args, 3)
+        let r = sdk_delete_session(arg_at(args, 1), arg_at(args, 2), if dir.is_empty() { .None } else { .Some(dir) })
+        match r {
+            .Ok(_) => say("ok")
+            .Err(m) => say(m)
+        }
+        return 0
+    }
+    if cmd == "gate-script" {
+        let spec = parse_json(std.sys.Fs.read_text(arg_at(args, 1)) ?? "") ?? Json.Null
+        let argv: Vec<str> = []
+        if spec.field("args") is .Some(Json.Arr(items)) {
+            for a in items {
+                argv.push(a.as_str() ?? "")
+            }
+        }
+        let env: Vec<(str, str)> = []
+        if spec.field("env") is .Some(Json.Obj(o)) {
+            for i in 0..o.len() {
+                env.push((o.key_at(i).to_owned(), o.value_at(i).as_str() ?? ""))
+            }
+        }
+        std.sys.Stdio.write_out(posix_gate_script(spec.str_field("command") ?? "", argv, env, spec.str_field("cwd") ?? "")) ?? ()
+        return 0
+    }
+    say("unknown command")
+    2
+}
+
+/// The fixed sequence interop.ts also runs through Meridian's own lifecycle.
+priv fn run_life_script(mut l: Lifecycle, base: str) needs { SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } fails { LifecycleError } {
+    let locs = interop_locators(base)
+    let a = l.register_live_transcript(locs[0])?
+    let _b = l.prepare_fork(locs[1], true)?
+    let c = l.prepare_fork(locs[2], false)?
+    l.commit_fork(c)?
+    let d = l.prepare_fork(locs[3], false)?
+    l.abandon_fork(d)?
+    let lease = l.acquire_active_transcript_lease([a.clone()])?
+    let inc = l.ctx.host.current ?? ProcessIncarnation { pid: 1, host_id: "", boot_id: "", start_id: "", start_id_kind: "" }
+    l.attach_active_transcript_executor(lease, inc.clone(), true)?
+    l.release_active_transcript_lease(lease)?
+    let _ = l.reconcile([a, c])?
 }
