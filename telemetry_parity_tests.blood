@@ -1,0 +1,414 @@
+namespace blood_meridian.telemetry
+
+// Differential tests against upstream's own telemetry store. Upstream's
+// `createSqliteStores` (libsql, through Bun) creates and reads the
+// databases; Blood writes and reads the same files; `sqlite3` checks them.
+// Every database lives in a temporary directory, with HOME and
+// MERIDIAN_CONFIG_DIR pointed into it for the upstream side.
+//
+// Needs `bun` and `sqlite3` on PATH, upstream/node_modules and
+// spikes/bsqlite/fixtures/node_modules, and runs from the package root
+// (or with `BLOOD_MERIDIAN_ROOT` naming it).
+
+/// Reads a database through upstream's store and prints what the routes
+/// would serve. Arguments: repository root, database, since, until.
+const UPSTREAM_READER: str = r#"
+import { dirname, join } from "node:path"
+const [root, path, since, until] = process.argv.slice(2)
+process.env.HOME = dirname(path)
+process.env.MERIDIAN_CONFIG_DIR = join(dirname(path), "config")
+const { createSqliteStores } = await import(join(root, "upstream/src/telemetry/sqlite.ts"))
+const s = createSqliteStores(path, 3650)
+const out: string[] = []
+const dump = (tag: string, rows: unknown[]) => { out.push(`${tag} ${rows.length}`); for (const r of rows) out.push(JSON.stringify(r)) }
+dump("all", s.telemetry.getRecent({ limit: 100000 }))
+dump("default", s.telemetry.getRecent())
+dump("model", s.telemetry.getRecent({ limit: 5, model: "claude-opus-5-5" }))
+dump("window", s.telemetry.getRecent({ since: Number(since), until: Number(until) }))
+dump("zero", s.telemetry.getRecent({ limit: 0 }))
+for (const id of ["sdk-0", "sdk-1", "sdk-2", "sdk-3", "blood-sdk", "nope"]) {
+  const m = s.telemetry.getLastForSession(id)
+  out.push(`last ${id} ${m ? JSON.stringify(m) : "-"}`)
+}
+out.push(`size ${s.telemetry.size}`)
+out.push(`describe ${JSON.stringify(s.telemetry.describe())}`)
+dump("logs", s.diagnostics.getRecent())
+dump("logs-session", s.diagnostics.getRecent({ category: "session" }))
+dump("logs-since", s.diagnostics.getRecent({ since: Number(since), limit: 2 }))
+s.close()
+console.log(out.join("\n"))
+"#
+
+/// Upstream records one metric and one log through its own store.
+/// Arguments: repository root, database.
+const UPSTREAM_WRITER: str = r#"
+import { dirname, join } from "node:path"
+const [root, path] = process.argv.slice(2)
+process.env.HOME = dirname(path)
+process.env.MERIDIAN_CONFIG_DIR = join(dirname(path), "config")
+const { createSqliteStores } = await import(join(root, "upstream/src/telemetry/sqlite.ts"))
+const s = createSqliteStores(path, 3650)
+s.telemetry.record({ requestId: "upstream-after-blood", timestamp: Date.now() + 86400000, model: "claude-sonnet-5-5", mode: "stream",
+  isResume: false, isPassthrough: true, status: 200, queueWaitMs: 0, proxyOverheadMs: 1, ttfbMs: null,
+  upstreamDurationMs: 2, totalDurationMs: 3, contentBlocks: 0, textEvents: 0, error: null, discoveredTools: [] })
+s.diagnostics.lineage("upstream wrote after blood", "upstream-after-blood")
+s.close()
+"#
+
+/// Runs each line of a file as a query through libsql (upstream's engine)
+/// and prints every result as JSON rows of JavaScript values. Arguments:
+/// repository root, database, queries file.
+const UPSTREAM_QUERIES: str = r#"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
+const [root, path, file] = process.argv.slice(2)
+const { default: Database } = await import(join(root, "upstream/node_modules/libsql/index.js"))
+const db = new Database(path, { readonly: true })
+const out: string[] = []
+for (const q of readFileSync(file, "utf8").split("\n")) {
+  if (!q.trim()) continue
+  out.push(JSON.stringify((db.prepare(q).all() as object[]).map(r => Object.values(r))))
+}
+db.close()
+console.log(out.join("\n"))
+"#
+
+/// Runs `script` under `sh -c` with `args` as `$1`...; fails unless it exits 0.
+priv fn sh(script: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "sh")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.Process.run(cmd)?.stdout
+}
+
+/// `sh`, keeping the output of a child that exits nonzero.
+priv fn sh_any(script: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    sh(script, args) catch {
+        std.sys.Nonzero { output } => output.stdout
+        e => fail e
+    }
+}
+
+/// The repository: `$BLOOD_MERIDIAN_ROOT`, else the working directory.
+priv fn repo_root() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let root = std.path.resolve(std.sys.Env.var("BLOOD_MERIDIAN_ROOT") ?? ".")?
+    assert std.sys.Fs.exists(std.path.join(root, "upstream/src/telemetry/sqlite.ts"))?
+    root
+}
+
+/// Upstream's `gen-telemetry.ts` fixture: `rows` metrics and three logs.
+priv fn upstream_generate(root: str, dir: str, rows: u64) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    sh("cd \"$1\" && exec bun fixtures/gen-telemetry.ts \"$2\" \"$3\"", [std.path.join(root, "spikes/bsqlite"), dir.clone(), "$rows"])?
+    std.path.join(dir, "telemetry.db")
+}
+
+priv fn upstream_read(root: str, dir: str, db: str, since: i64, until: i64) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let script = std.path.join(dir, "upstream-reader.ts")
+    std.sys.write_text(script, UPSTREAM_READER)?
+    sh("exec bun \"$1\" \"$2\" \"$3\" \"$4\" \"$5\"", [script, root.clone(), db.clone(), "$since", "$until"])?
+}
+
+priv fn upstream_write(root: str, dir: str, db: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let script = std.path.join(dir, "upstream-writer.ts")
+    std.sys.write_text(script, UPSTREAM_WRITER)?
+    let _ = sh("exec bun \"$1\" \"$2\" \"$3\"", [script, root.clone(), db.clone()])?
+}
+
+priv fn sqlite3(db: str, sql: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    sh("exec sqlite3 -nullvalue NULL \"$1\" \"$2\"", [db.clone(), sql.clone()])?.trim()
+}
+
+/// What `read-telemetry`'s dump prints, from the Blood store.
+priv fn blood_dump(mut s: SqliteStores, since: i64, until: i64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<str> = []
+    dump_metrics(mut out, "all", s.get_recent(RecentQuery { limit: 100_000 }))
+    dump_metrics(mut out, "default", s.get_recent(RecentQuery {}))
+    dump_metrics(mut out, "model", s.get_recent(RecentQuery { limit: 5, model: .Some("claude-opus-5-5") }))
+    dump_metrics(mut out, "window", s.get_recent(RecentQuery { since: .Some(since), until: .Some(until) }))
+    dump_metrics(mut out, "zero", s.get_recent(RecentQuery { limit: 0 }))
+    for id in ["sdk-0", "sdk-1", "sdk-2", "sdk-3", "blood-sdk", "nope"] {
+        let shown = match s.get_last_for_session(id) {
+            .Some(m) => m.to_json()
+            .None => "-"
+        }
+        out.push("last $id $shown")
+    }
+    out.push("size ${s.size()}")
+    out.push("describe ${s.describe().to_json()}")
+    dump_logs(mut out, "logs", s.get_recent_logs(LogQuery {}))
+    dump_logs(mut out, "logs-session", s.get_recent_logs(LogQuery { category: .Some("session") }))
+    dump_logs(mut out, "logs-since", s.get_recent_logs(LogQuery { since: .Some(since), limit: 2 }))
+    std.text.join(out, "\n")
+}
+
+priv fn dump_metrics(mut out: Vec<str>, tag: str, rows: Vec<RequestMetric>) {
+    out.push("$tag ${rows.len()}")
+    for r in rows {
+        out.push(r.to_json())
+    }
+}
+
+priv fn dump_logs(mut out: Vec<str>, tag: str, rows: Vec<DiagnosticLog>) {
+    out.push("$tag ${rows.len()}")
+    for r in rows {
+        out.push(r.to_json())
+    }
+}
+
+/// Metrics that exercise every column's null, JSON and number rules.
+priv fn blood_metrics(base: i64) -> Vec<RequestMetric> {
+    [
+        RequestMetric {
+            request_id: "blood-1",
+            timestamp: base + 1,
+            adapter: .Some("opencode"),
+            model: "claude-opus-5-5",
+            request_model: .Some("opus"),
+            resolved_model: .Some("claude-haiku-5-5"),
+            mode: "non-stream",
+            is_resume: true,
+            lineage_type: .Some("undo"),
+            has_deferred_tools: .Some(true),
+            deferred_tool_count: .Some(4),
+            tool_count: .Some(12),
+            discovered_tools: .Some(["Read", "café ☕", "quote\"back\\slash\nnl\u{1}"]),
+            session_discovered_count: .Some(3),
+            message_count: .Some(7),
+            sdk_session_id: .Some("blood-sdk"),
+            status: 200,
+            queue_wait_ms: 0.1 + 0.2,
+            session_queue_wait_ms: .Some(2.5),
+            sdk_queue_wait_ms: .Some(1e-7),
+            proxy_overhead_ms: 3.0,
+            ttfb_ms: .Some(1234567.875),
+            upstream_duration_ms: 950.0,
+            total_duration_ms: 955.125,
+            content_blocks: 3,
+            text_events: 0,
+            input_tokens: .Some(0),
+            output_tokens: .Some(9_007_199_254_740_991),
+            cache_read_input_tokens: .Some(5000),
+            cache_creation_input_tokens: .Some(100),
+            cache_hit_rate: .Some(0.8333333333333334),
+            profile_id: .Some("profile-blood"),
+            envelope_violations: .Some(["dangling_block", "empty_tool_input"]),
+            route_kind: .Some("active+priority-hop"),
+            route_group_id: .Some("grp-blood"),
+            route_attempt: .Some(2),
+            route_refused_bucket: .Some("five_hour"),
+            reasoning_output_tokens: .Some(42),
+            fallback_from_model: .Some("gpt-5"),
+        },
+        RequestMetric {
+            request_id: "blood-2",
+            timestamp: base + 2,
+            model: "claude-sonnet-5-5",
+            mode: "stream",
+            sdk_session_id: .Some("blood-sdk"),
+            request_source: .Some("cache-keepalive"),
+            status: 0,
+            error: .Some("not reached"),
+            discovered_tools: .Some([]),
+            envelope_violations: .Some([]),
+        },
+        RequestMetric {
+            request_id: "",
+            timestamp: base + 2,
+            adapter: .Some(""),
+            model: "",
+            mode: "stream",
+            status: 529,
+            error: .Some(""),
+            queue_wait_ms: -0.0,
+            cache_hit_rate: .Some(1.0),
+        },
+    ]
+}
+
+test "Blood reads and extends an upstream-created database exactly as upstream does" {
+    provide { std.sys.Host } {
+        let root = repo_root()?
+        let t = std.test.TempDir.with_prefix("bm-parity")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let db = upstream_generate(root, dir, 60)?
+        let s = SqliteStores.open(db, .Num(3650.0))?
+        let newest = s.get_recent(RecentQuery { limit: 1 })
+        let base = if newest.is_empty() { 0 } else { newest[0].timestamp }
+        for m in blood_metrics(base) {
+            s.record(m)
+        }
+        s.log("info", "session", "blood session", .Some("blood-1"))
+        s.log("error", "auth", "blood auth \"quoted\" ☕", .None)
+        let all = s.get_recent(RecentQuery { limit: 100_000 })
+        assert all.len() == 63
+        let since = all[30].timestamp
+        let until = all[10].timestamp
+        let mine = blood_dump(mut s, since, until)
+        s.close()
+        assert sqlite3(db, "PRAGMA integrity_check")? == "ok"
+        assert sqlite3(db, "PRAGMA journal_mode")? == "delete"
+        assert sqlite3(db, "SELECT count(*) FROM metrics")? == "63"
+        let theirs = upstream_read(root, dir, db, since, until)?.trim()
+        assert mine == theirs
+        // Upstream keeps writing to the file Blood wrote, and Blood reads it.
+        upstream_write(root, dir, db)?
+        let s2 = SqliteStores.open(db, .Num(3650.0))?
+        let last = s2.get_recent(RecentQuery { limit: 1 })
+        assert last.len() == 1 && last[0].request_id == "upstream-after-blood" && last[0].discovered_tools == .Some([])
+        let lin = s2.get_recent_logs(LogQuery { category: .Some("lineage"), limit: 1 })
+        assert lin.len() == 1 && lin[0].message == "upstream wrote after blood"
+        s2.close()
+        assert sqlite3(db, "PRAGMA integrity_check")? == "ok"
+    }
+}
+
+test "every upstream read query returns the same values through bsqlite as through libsql" {
+    provide { std.sys.Host } {
+        let root = repo_root()?
+        let t = std.test.TempDir.with_prefix("bm-parity")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let db = upstream_generate(root, dir, 40)?
+        let s = SqliteStores.open(db, .Num(7.0))?
+        for m in blood_metrics(1798530850000) {
+            s.record(m)
+        }
+        s.close()
+        let file = std.path.join(root, "spikes/bsqlite/scripts/telemetry-reads.sql")
+        let script = std.path.join(dir, "upstream-queries.ts")
+        std.sys.write_text(script, UPSTREAM_QUERIES)?
+        let theirs = sh("exec bun \"$1\" \"$2\" \"$3\" \"$4\"", [script, root.clone(), db.clone(), file.clone()])?
+        let lines: Vec<str> = []
+        for q in std.sys.Fs.read_text(file)?.lines() {
+            if !q.trim().is_empty() {
+                lines.push(query_json(db, q)?)
+            }
+        }
+        assert lines.len() == 11
+        assert std.text.join(lines, "\n") == theirs.trim()
+        assert sqlite3(db, "PRAGMA integrity_check")? == "ok"
+    }
+}
+
+/// The rows of `sql` from a read-only bsqlite connection, as the JSON
+/// `JSON.stringify(rows.map(Object.values))` prints for libsql's rows.
+priv fn query_json(path: str, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    let r = try db.query(sql)
+    bsqlite.Database.close(move db)
+    let rs = r?
+    let rows: Vec<str> = []
+    for row in rs.rows {
+        let cells: Vec<str> = []
+        for v in row.vals {
+            cells.push(match v {
+                .Null => "null"
+                .Int(n) => "$n"
+                .Real(x) => blood_meridian.config.js_number_string(x)
+                .Text(b) => json_string(std.text.from_utf8_lossy(b))
+                .Blob(b) => "<blob ${b.len()}>"
+            })
+        }
+        rows.push("[${std.text.join(cells, ",")}]")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+test "legacy databases: an old schema gains its columns and a crash-left WAL file becomes DELETE" {
+    provide { std.sys.Host } {
+        let root = repo_root()?
+        let t = std.test.TempDir.with_prefix("bm-parity")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        // The generator kills itself to leave WAL frames uncheckpointed.
+        let _ = sh_any("cd \"$1\" && exec bun fixtures/gen-telemetry-legacy.ts \"$2\"", [std.path.join(root, "spikes/bsqlite"), dir.clone()])?
+        let old = std.path.join(dir, "old-schema.db")
+        let wal = std.path.join(dir, "wal.db")
+        assert sqlite3(old, "SELECT count(*) FROM pragma_table_info('metrics')")? == "31"
+        let s = SqliteStores.open(old, .Num(3650.0))?
+        s.record(RequestMetric { request_id: "after-migrate", timestamp: 1798000000001, model: "m", mode: "stream", status: 200, profile_id: .Some("p") })
+        s.close()
+        assert sqlite3(old, "SELECT count(*) FROM pragma_table_info('metrics')")? == "43"
+        assert sqlite3(old, "PRAGMA integrity_check")? == "ok"
+        let theirs = upstream_read(root, dir, old, 0, 9_999_999_999_999)?
+        assert theirs.contains("\"requestId\":\"after-migrate\"")
+        assert theirs.contains("\"requestId\":\"old-1\"")
+        let s2 = SqliteStores.open(old, .Num(3650.0))?
+        let mine = blood_dump(mut s2, 0, 9_999_999_999_999)
+        s2.close()
+        assert mine == theirs.trim()
+
+        let w = SqliteStores.open(wal, .Num(3650.0))?
+        assert w.get_recent_logs(LogQuery { limit: 1000 }).len() == 20
+        w.log("info", "session", "after conversion", .None)
+        w.close()
+        assert sqlite3(wal, "PRAGMA journal_mode")? == "delete"
+        assert sqlite3(wal, "SELECT count(*) FROM diagnostic_logs")? == "21"
+        assert sqlite3(wal, "PRAGMA integrity_check")? == "ok"
+        assert !std.sys.Fs.exists("$wal-wal")?
+    }
+}
+
+test "no write is lost while upstream's libsql polls the file every 5 ms" {
+    provide { std.sys.Host } {
+        let root = repo_root()?
+        let t = std.test.TempDir.with_prefix("bm-parity")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let db = upstream_generate(root, dir, 5)?
+        let done = std.path.join(dir, "reader.out")
+        let fixtures = std.path.join(root, "spikes/bsqlite")
+        let _ = sh("cd \"$1\" && (bun fixtures/concurrent.ts libsql read \"$2\" 600 5 blood > \"$3.tmp\" 2>&1; mv \"$3.tmp\" \"$3\") > /dev/null 2>&1 &", [fixtures, db.clone(), done.clone()])?
+        std.sys.Clock.sleep(std.time.Duration { ns: 400_000_000 })
+        let s = SqliteStores.open(db, .Num(3650.0))?
+        for i in 0u64..300 {
+            s.log("info", "session", "blood $i", .None)
+            std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+        }
+        s.close()
+        for _ in 0u64..600 {
+            if std.sys.Fs.exists(done)? {
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+        }
+        let reader = std.sys.Fs.read_text(done)?
+        assert reader.starts_with("libsql read ok=")
+        assert sqlite3(db, "SELECT count(*) FROM diagnostic_logs WHERE message LIKE 'blood %'")? == "300"
+        assert sqlite3(db, "PRAGMA integrity_check")? == "ok"
+    }
+}
+
+test "a write still locked out after BUSY_TIMEOUT_MS is dropped, and the next one lands" {
+    provide { std.sys.Host } {
+        let root = repo_root()?
+        let t = std.test.TempDir.with_prefix("bm-parity")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let db = upstream_generate(root, dir, 5)?
+        let s = SqliteStores.open(db, .Num(3650.0))?
+        let flag = std.path.join(dir, "locked")
+        // sqlite3 holds the write lock for two seconds. No `?` while `s` is open.
+        let _ = sh("(sqlite3 \"$1\" 'BEGIN IMMEDIATE' \".shell touch '$2'\" '.shell sleep 2' 'COMMIT' > /dev/null 2>&1 &) ", [db.clone(), flag.clone()]) ?? ""
+        for _ in 0u64..200 {
+            if std.sys.Fs.exists(flag) ?? false {
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        }
+        let before = std.sys.Clock.now()
+        s.record(RequestMetric { request_id: "dropped", timestamp: 1, model: "m", mode: "stream", status: 200 })
+        let waited_ms = (std.sys.Clock.now() - before) / 1_000_000
+        assert waited_ms >= 900 && waited_ms < 1500
+        std.sys.Clock.sleep(std.time.Duration { ns: 2_500_000_000 })
+        s.record(RequestMetric { request_id: "landed", timestamp: 2, model: "m", mode: "stream", status: 200 })
+        s.close()
+        assert sqlite3(db, "SELECT group_concat(request_id) FROM metrics WHERE request_id IN ('dropped', 'landed')")? == "landed"
+        assert sqlite3(db, "PRAGMA integrity_check")? == "ok"
+    }
+}

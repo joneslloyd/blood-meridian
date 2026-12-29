@@ -1,0 +1,196 @@
+namespace blood_meridian.telemetry
+
+// The running telemetry stores (src/telemetry/index.ts `createStores`): the
+// metric store and the diagnostic log store, on SQLite when persistence is
+// on and opens, else in memory. Built once at startup, as upstream does.
+//
+// Config: `blood_meridian.config.TelemetryConfig` (`persist`,
+// `retention_days`, `telemetry_size`, `diagnostic_log_size`, `quiet`) and
+// `Paths.telemetry_db`.
+
+/// Both stores, one backend.
+pub linear struct TelemetryStores {
+    priv sqlite: Option<SqliteStores>
+    priv metrics: MemoryTelemetryStore
+    priv logs: MemoryDiagnosticLogStore
+}
+
+/// In-memory stores sized by `cfg`.
+pub fn TelemetryStores.memory(cfg: blood_meridian.config.TelemetryConfig) -> TelemetryStores {
+    TelemetryStores {
+        sqlite: .None,
+        metrics: MemoryTelemetryStore.new(cfg.telemetry_size),
+        logs: MemoryDiagnosticLogStore.new(cfg.diagnostic_log_size),
+    }
+}
+
+/// `createStores()`: SQLite at `db_path` when `cfg.persist`, announced on
+/// stderr unless `cfg.quiet`; memory otherwise, or with a warning when the
+/// database cannot be opened.
+pub fn TelemetryStores.create(cfg: blood_meridian.config.TelemetryConfig, db_path: str) -> TelemetryStores needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !cfg.persist {
+        return TelemetryStores.memory(cfg)
+    }
+    match try SqliteStores.open(db_path, cfg.retention_days) {
+        .Ok(db) => {
+            if !cfg.quiet {
+                std.sys.Stdio.eprintln(persistence_banner(db_path, cfg.retention_days))
+            }
+            TelemetryStores {
+                sqlite: .Some(db),
+                metrics: MemoryTelemetryStore.new(cfg.telemetry_size),
+                logs: MemoryDiagnosticLogStore.new(cfg.diagnostic_log_size),
+            }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln(fallback_warning(e.reason))
+            TelemetryStores.memory(cfg)
+        }
+    }
+}
+
+/// The startup line when SQLite opens (src/telemetry/index.ts:114).
+pub fn persistence_banner(db_path: str, retention_days: blood_meridian.config.JsValue) -> str {
+    "[telemetry] SQLite persistence enabled: $db_path (${blood_meridian.config.js_string(retention_days)}d retention)"
+}
+
+/// The warning when it does not (src/telemetry/index.ts:126).
+pub fn fallback_warning(reason: str) -> str {
+    "[telemetry] MERIDIAN_TELEMETRY_PERSIST is set but SQLite could not be opened, falling back to in-memory telemetry: $reason"
+}
+
+/// `close()` (a no-op for memory).
+pub fn TelemetryStores.close(move s: TelemetryStores) needs { std.sys.Fs } {
+    let TelemetryStores { sqlite, .. } = move s
+    if move sqlite is .Some(db) {
+        db.close()
+    }
+}
+
+priv fn take(mut s: TelemetryStores) -> Option<SqliteStores> {
+    std.mem.replace(mut s.sqlite, .None)
+}
+
+priv fn put_back(mut s: TelemetryStores, move db: SqliteStores) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut s.sqlite, .Some(db))
+    if move old is .Some(other) {
+        other.close()
+    }
+}
+
+/// Whether metrics and logs go to SQLite.
+pub fn TelemetryStores.is_persistent(s: TelemetryStores) -> bool {
+    s.sqlite.is_some()
+}
+
+/// `diagnosticLogCapacity`: the ring's size, `.None` while persisting.
+pub fn TelemetryStores.diagnostic_log_capacity(s: TelemetryStores) -> Option<i64> {
+    if s.sqlite.is_some() {
+        return .None
+    }
+    .Some(s.logs.capacity())
+}
+
+/// `telemetryStore.record`.
+pub fn TelemetryStores.record(mut s: TelemetryStores, move metric: RequestMetric) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(db) = take(mut s) else {
+        s.metrics.record(metric)
+        return
+    }
+    db.record(metric)
+    put_back(mut s, move db)
+}
+
+/// `telemetryStore.size`.
+pub fn TelemetryStores.size(mut s: TelemetryStores) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(db) = take(mut s) else { return s.metrics.size() }
+    let n = db.size()
+    put_back(mut s, move db)
+    n
+}
+
+/// `telemetryStore.describe()`.
+pub fn TelemetryStores.describe(mut s: TelemetryStores) -> TelemetryRetention needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(db) = take(mut s) else { return s.metrics.describe() }
+    let d = db.describe()
+    put_back(mut s, move db)
+    d
+}
+
+/// `telemetryStore.getRecent`.
+pub fn TelemetryStores.get_recent(mut s: TelemetryStores, q: RecentQuery) -> Vec<RequestMetric> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(db) = take(mut s) else { return s.metrics.get_recent(q) }
+    let rows = db.get_recent(q)
+    put_back(mut s, move db)
+    rows
+}
+
+/// `telemetryStore.getLastForSession`.
+pub fn TelemetryStores.get_last_for_session(mut s: TelemetryStores, sdk_session_id: str) -> Option<RequestMetric> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(db) = take(mut s) else { return s.metrics.get_last_for_session(sdk_session_id) }
+    let m = db.get_last_for_session(sdk_session_id)
+    put_back(mut s, move db)
+    m
+}
+
+/// The rows `telemetryStore.summarize(windowMs)` summarises: the window's
+/// rows, newest first, bounded by 100,000 on SQLite and by the ring's
+/// capacity in memory. `computeSummary` belongs to the dashboard.
+pub fn TelemetryStores.summary_rows(mut s: TelemetryStores, window_ms: i64) -> Vec<RequestMetric> needs { std.sys.Fs, std.sys.Clock } {
+    let since = now_ms() - window_ms
+    let limit: i64 = if s.sqlite.is_some() { 100_000 } else { s.metrics.capacity() }
+    s.get_recent(RecentQuery { limit, since: .Some(since) })
+}
+
+/// `telemetryStore.clear()`.
+pub fn TelemetryStores.clear(mut s: TelemetryStores) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(db) = take(mut s) else {
+        s.metrics.clear()
+        return
+    }
+    db.clear()
+    put_back(mut s, move db)
+}
+
+/// `diagnosticLog.log(entry)`, stamped with `Date.now()`.
+pub fn TelemetryStores.log(mut s: TelemetryStores, level: str, category: str, message: str, request_id: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(db) = take(mut s) else {
+        s.logs.push(DiagnosticLog { timestamp: now_ms(), level: level.clone(), category: category.clone(), request_id: request_id.clone(), message: message.clone() })
+        return
+    }
+    db.log(level, category, message, request_id)
+    put_back(mut s, move db)
+}
+
+/// `diagnosticLog.session`.
+pub fn TelemetryStores.session(mut s: TelemetryStores, message: str, request_id: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    s.log("info", "session", message, request_id)
+}
+
+/// `diagnosticLog.lineage`.
+pub fn TelemetryStores.lineage(mut s: TelemetryStores, message: str, request_id: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    s.log("warn", "lineage", message, request_id)
+}
+
+/// `diagnosticLog.error`.
+pub fn TelemetryStores.error(mut s: TelemetryStores, message: str, request_id: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    s.log("error", "error", message, request_id)
+}
+
+/// `diagnosticLog.getRecent`.
+pub fn TelemetryStores.get_recent_logs(mut s: TelemetryStores, q: LogQuery) -> Vec<DiagnosticLog> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(db) = take(mut s) else { return s.logs.get_recent(q) }
+    let rows = db.get_recent_logs(q)
+    put_back(mut s, move db)
+    rows
+}
+
+/// `diagnosticLog.clear()`.
+pub fn TelemetryStores.clear_logs(mut s: TelemetryStores) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(db) = take(mut s) else {
+        s.logs.clear()
+        return
+    }
+    db.clear_logs()
+    put_back(mut s, move db)
+}

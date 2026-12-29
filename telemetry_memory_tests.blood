@@ -1,0 +1,101 @@
+namespace blood_meridian.telemetry
+
+// The in-memory rings against src/telemetry/store.ts and logStore.ts.
+
+priv fn metric_at(id: str, ts: i64, model: str) -> RequestMetric {
+    RequestMetric { request_id: id.clone(), timestamp: ts, model: model.clone(), mode: "stream", status: 200 }
+}
+
+priv fn ids(rows: Vec<RequestMetric>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows {
+        out.push(r.request_id.clone())
+    }
+    out
+}
+
+test "memory ring keeps the newest `capacity` rows, newest first" {
+    let s = MemoryTelemetryStore.new(3)
+    for i in 1..6 {
+        s.record(metric_at("r$i", i.to_i64() * 10, "m"))
+    }
+    assert s.size() == 3
+    assert ids(s.get_recent(RecentQuery {})) == ["r5", "r4", "r3"]
+    assert ids(s.get_recent(RecentQuery { limit: 2 })) == ["r5", "r4"]
+    let d = s.describe()
+    assert d.kind == "memory" && d.held == 3 && d.capacity == .Some(3) && d.oldest_timestamp == .Some(30)
+}
+
+test "memory getRecent: since stops at the first older row, until is exclusive, model filters" {
+    let s = MemoryTelemetryStore.new(10)
+    s.record(metric_at("a", 10, "x"))
+    s.record(metric_at("b", 20, "y"))
+    s.record(metric_at("c", 30, "x"))
+    s.record(metric_at("d", 40, "x"))
+    assert ids(s.get_recent(RecentQuery { since: .Some(20) })) == ["d", "c", "b"]
+    assert ids(s.get_recent(RecentQuery { until: .Some(40) })) == ["c", "b", "a"]
+    assert ids(s.get_recent(RecentQuery { model: .Some("x") })) == ["d", "c", "a"]
+    // Upstream tests `since` and `model` for truthiness.
+    assert ids(s.get_recent(RecentQuery { since: .Some(0) })).len() == 4
+    assert ids(s.get_recent(RecentQuery { model: .Some("") })).len() == 4
+    // A negative limit returns nothing in memory.
+    assert s.get_recent(RecentQuery { limit: -1 }).is_empty()
+}
+
+test "memory getLastForSession skips errors and keepalive beats" {
+    let s = MemoryTelemetryStore.new(10)
+    s.record(RequestMetric { sdk_session_id: .Some("s"), ..metric_at("ok", 1, "m") })
+    s.record(RequestMetric { sdk_session_id: .Some("s"), error: .Some("boom"), ..metric_at("err", 2, "m") })
+    s.record(RequestMetric { sdk_session_id: .Some("s"), request_source: .Some("cache-keepalive"), ..metric_at("beat", 3, "m") })
+    s.record(RequestMetric { sdk_session_id: .Some("t"), ..metric_at("other", 4, "m") })
+    assert s.get_last_for_session("s").map({ move m => m.request_id }) == .Some("ok")
+    assert s.get_last_for_session("nope").is_none()
+}
+
+test "memory clear empties the ring" {
+    let s = MemoryTelemetryStore.new(2)
+    s.record(metric_at("a", 1, "m"))
+    s.clear()
+    assert s.size() == 0
+    assert s.describe().oldest_timestamp == .None
+}
+
+priv fn log_at(ts: i64, category: str, message: str) -> DiagnosticLog {
+    DiagnosticLog { timestamp: ts, level: "info", category: category.clone(), message: message.clone() }
+}
+
+test "memory log ring: newest first, category and since filters, overwrite" {
+    let s = MemoryDiagnosticLogStore.new(3)
+    s.push(log_at(1, "session", "one"))
+    s.push(log_at(2, "lineage", "two"))
+    s.push(log_at(3, "session", "three"))
+    s.push(log_at(4, "error", "four"))
+    let all = s.get_recent(LogQuery {})
+    assert all.len() == 3
+    assert all[0].message == "four" && all[2].message == "two"
+    let sessions = s.get_recent(LogQuery { category: .Some("session") })
+    assert sessions.len() == 1 && sessions[0].message == "three"
+    assert s.get_recent(LogQuery { category: .Some("") }).len() == 3
+    assert s.get_recent(LogQuery { since: .Some(3) }).len() == 2
+    assert s.capacity() == 3
+    s.clear()
+    assert s.get_recent(LogQuery {}).is_empty()
+}
+
+test "keepalive detection matches isCacheKeepaliveMetric" {
+    assert RequestMetric { request_source: .Some("cache-keepalive"), ..metric_at("a", 1, "m") }.is_cache_keepalive()
+    assert !RequestMetric { request_source: .Some("main"), ..metric_at("a", 1, "m") }.is_cache_keepalive()
+    assert !metric_at("a", 1, "m").is_cache_keepalive()
+}
+
+test "JSON.stringify of a string array" {
+    assert json_string_array([]) == "[]"
+    assert json_string_array(["Read", "café ☕"]) == "[\"Read\",\"café ☕\"]"
+    assert json_string_array(["a\"b\\c\n\t\u{1}\u{7f}/"]) == "[\"a\\\"b\\\\c\\n\\t\\u0001\u{7f}/\"]"
+}
+
+test "JSON.parse of stored arrays keeps their strings" {
+    assert json_strings(parse_json("[\"a\",1,\"b\",null]") ?? .Null) == .Some(["a", "b"])
+    assert json_strings(parse_json("{\"a\":1}") ?? .Null) == .None
+    assert parse_json("[\"a\"").is_none()
+}

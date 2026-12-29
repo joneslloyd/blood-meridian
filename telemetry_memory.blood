@@ -1,0 +1,161 @@
+namespace blood_meridian.telemetry
+
+// The in-memory stores Meridian uses when persistence is off, or when SQLite
+// could not be opened (src/telemetry/store.ts, src/telemetry/logStore.ts).
+// Both are fixed-capacity rings that overwrite their oldest entry. The ring
+// grows to its capacity instead of being allocated full up front; what it
+// holds and returns is the same.
+
+/// `MemoryTelemetryStore` (src/telemetry/store.ts:38).
+pub struct MemoryTelemetryStore {
+    priv buffer: Vec<RequestMetric>
+    /// The next write position once the ring is full.
+    priv head: u64 = 0
+    priv capacity: u64
+}
+
+pub fn MemoryTelemetryStore.new(capacity: i64) -> MemoryTelemetryStore {
+    MemoryTelemetryStore { buffer: [], capacity: ring_capacity(capacity) }
+}
+
+priv fn ring_capacity(capacity: i64) -> u64 {
+    if capacity < 1 {
+        return 1
+    }
+    capacity.to_u64()
+}
+
+/// The ring index of the entry `back` places behind the newest one.
+priv fn ring_index(len: u64, head: u64, capacity: u64, back: u64) -> u64 {
+    if len < capacity {
+        return len - 1 - back
+    }
+    (head + capacity - 1 - back) % capacity
+}
+
+pub fn MemoryTelemetryStore.record(mut s: MemoryTelemetryStore, move metric: RequestMetric) {
+    if s.buffer.len() < s.capacity {
+        s.buffer.push(metric)
+        return
+    }
+    let _ = std.mem.replace(mut s.buffer[s.head], move metric)
+    s.head = (s.head + 1) % s.capacity
+}
+
+pub fn MemoryTelemetryStore.size(s: MemoryTelemetryStore) -> i64 {
+    s.buffer.len().to_i64()
+}
+
+pub fn MemoryTelemetryStore.capacity(s: MemoryTelemetryStore) -> i64 {
+    s.capacity.to_i64()
+}
+
+/// `describe()`: the oldest live entry sits `count` slots behind the head.
+pub fn MemoryTelemetryStore.describe(s: MemoryTelemetryStore) -> TelemetryRetention {
+    let n = s.buffer.len()
+    let oldest: Option<i64> = if n == 0 {
+        .None
+    } else {
+        .Some(s.buffer[ring_index(n, s.head, s.capacity, n - 1)].timestamp)
+    }
+    TelemetryRetention {
+        kind: "memory",
+        held: n.to_i64(),
+        capacity: .Some(s.capacity.to_i64()),
+        oldest_timestamp: oldest,
+    }
+}
+
+/// `getRecent`, newest first. Upstream tests `since` and `model` for
+/// truthiness, so `since: 0` and `model: ""` filter nothing, and stops at
+/// the first row older than `since`.
+pub fn MemoryTelemetryStore.get_recent(s: MemoryTelemetryStore, q: RecentQuery) -> Vec<RequestMetric> {
+    let out: Vec<RequestMetric> = []
+    let n = s.buffer.len()
+    for i in 0..n {
+        if out.len().to_i64() >= q.limit {
+            break
+        }
+        let m = s.buffer[ring_index(n, s.head, s.capacity, i)]
+        if q.since is .Some(since) && since != 0 && m.timestamp < since {
+            break
+        }
+        if q.until is .Some(until) && m.timestamp >= until {
+            continue
+        }
+        if q.model is .Some(model) && !model.is_empty() && m.model != model {
+            continue
+        }
+        out.push(m.clone())
+    }
+    out
+}
+
+/// `getLastForSession`: the newest successful row of the session that is
+/// not a keepalive beat.
+pub fn MemoryTelemetryStore.get_last_for_session(s: MemoryTelemetryStore, sdk_session_id: str) -> Option<RequestMetric> {
+    let n = s.buffer.len()
+    for i in 0..n {
+        let m = s.buffer[ring_index(n, s.head, s.capacity, i)]
+        if m.sdk_session_id is .Some(id) && id == sdk_session_id && m.error.is_none() && !m.is_cache_keepalive() {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+pub fn MemoryTelemetryStore.clear(mut s: MemoryTelemetryStore) {
+    s.buffer = []
+    s.head = 0
+}
+
+/// `MemoryDiagnosticLogStore` (src/telemetry/logStore.ts:46).
+pub struct MemoryDiagnosticLogStore {
+    priv buffer: Vec<DiagnosticLog>
+    priv head: u64 = 0
+    priv capacity: u64
+}
+
+pub fn MemoryDiagnosticLogStore.new(capacity: i64) -> MemoryDiagnosticLogStore {
+    MemoryDiagnosticLogStore { buffer: [], capacity: ring_capacity(capacity) }
+}
+
+pub fn MemoryDiagnosticLogStore.capacity(s: MemoryDiagnosticLogStore) -> i64 {
+    s.capacity.to_i64()
+}
+
+/// `log()` with the timestamp already stamped.
+pub fn MemoryDiagnosticLogStore.push(mut s: MemoryDiagnosticLogStore, move entry: DiagnosticLog) {
+    if s.buffer.len() < s.capacity {
+        s.buffer.push(entry)
+        return
+    }
+    let _ = std.mem.replace(mut s.buffer[s.head], move entry)
+    s.head = (s.head + 1) % s.capacity
+}
+
+/// `getRecent`, newest first, with upstream's truthiness tests on `since`
+/// and `category`.
+pub fn MemoryDiagnosticLogStore.get_recent(s: MemoryDiagnosticLogStore, q: LogQuery) -> Vec<DiagnosticLog> {
+    let out: Vec<DiagnosticLog> = []
+    let n = s.buffer.len()
+    for i in 0..n {
+        if out.len().to_i64() >= q.limit {
+            break
+        }
+        let e = s.buffer[ring_index(n, s.head, s.capacity, i)]
+        if q.since is .Some(since) && since != 0 && e.timestamp < since {
+            break
+        }
+        if q.category is .Some(c) && !c.is_empty() && e.category != c {
+            continue
+        }
+        out.push(e.clone())
+    }
+    out
+}
+
+pub fn MemoryDiagnosticLogStore.clear(mut s: MemoryDiagnosticLogStore) {
+    s.buffer = []
+    s.head = 0
+}

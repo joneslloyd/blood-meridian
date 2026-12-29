@@ -1,0 +1,87 @@
+namespace blood_meridian.telemetry
+
+// `createStores` (src/telemetry/index.ts) over both backends.
+
+priv fn cfg(persist: bool) -> blood_meridian.config.TelemetryConfig {
+    blood_meridian.config.TelemetryConfig {
+        persist,
+        retention_days: .Num(7.0),
+        telemetry_size: 3,
+        diagnostic_log_size: 2,
+        quiet: true,
+    }
+}
+
+priv fn m(id: str, ts: i64) -> RequestMetric {
+    RequestMetric { request_id: id.clone(), timestamp: ts, model: "m", mode: "stream", status: 200, sdk_session_id: .Some("s") }
+}
+
+test "persistence off: rings sized by the config" {
+    provide { std.sys.Host } {
+        let s = TelemetryStores.create(cfg(false), "/nonexistent/never-opened.db")
+        assert !s.is_persistent()
+        assert s.diagnostic_log_capacity() == .Some(2)
+        for i in 0..5 {
+            s.record(m("r$i", now_ms() - 10 + i.to_i64()))
+        }
+        assert s.size() == 3
+        assert s.describe().to_json().starts_with("{\"kind\":\"memory\",\"held\":3,\"capacity\":3,\"oldestTimestamp\":")
+        assert s.get_last_for_session("s").map({ move x => x.request_id }) == .Some("r4")
+        assert s.summary_rows(60_000).len() == 3
+        s.session("one", .None)
+        s.lineage("two", .Some("r1"))
+        s.error("three", .None)
+        let logs = s.get_recent_logs(LogQuery {})
+        assert logs.len() == 2 && logs[0].category == "error" && logs[1].level == "warn"
+        assert logs[1].to_json_memory().starts_with("{\"level\":\"warn\",\"category\":\"lineage\",\"message\":\"two\",\"requestId\":\"r1\",\"timestamp\":")
+        s.clear()
+        s.clear_logs()
+        assert s.size() == 0 && s.get_recent_logs(LogQuery {}).is_empty()
+        s.close()
+    }
+}
+
+test "persistence on: SQLite, which survives a restart" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bm-stores")?
+        let path = std.path.join(t.path(), "telemetry.db")
+        defer std.test.TempDir.close_quiet(move t)
+        let s = TelemetryStores.create(cfg(true), path)
+        assert s.is_persistent()
+        assert s.diagnostic_log_capacity() == .None
+        for i in 0..5 {
+            s.record(m("r$i", now_ms() - 10 + i.to_i64()))
+        }
+        s.session("kept", .Some("r0"))
+        s.close()
+        let again = TelemetryStores.create(cfg(true), path)
+        assert again.size() == 5
+        assert again.summary_rows(60_000).len() == 5
+        assert again.describe().kind == "sqlite"
+        let logs = again.get_recent_logs(LogQuery {})
+        assert logs.len() == 1 && logs[0].to_json().ends_with("\"level\":\"info\",\"category\":\"session\",\"requestId\":\"r0\",\"message\":\"kept\"}")
+        again.close()
+    }
+}
+
+test "an unopenable database falls back to memory" {
+    provide { std.sys.Host } {
+        let s = TelemetryStores.create(cfg(true), "/nonexistent-bm-dir/telemetry.db")
+        assert !s.is_persistent()
+        assert s.diagnostic_log_capacity() == .Some(2)
+        s.close()
+    }
+}
+
+test "startup lines match upstream's" {
+    assert persistence_banner("/x/telemetry.db", .Num(7.0)) == "[telemetry] SQLite persistence enabled: /x/telemetry.db (7d retention)"
+    assert persistence_banner("/x/telemetry.db", .Str("30")) == "[telemetry] SQLite persistence enabled: /x/telemetry.db (30d retention)"
+    assert fallback_warning("boom") == "[telemetry] MERIDIAN_TELEMETRY_PERSIST is set but SQLite could not be opened, falling back to in-memory telemetry: boom"
+}
+
+test "describe() serialises as upstream's object" {
+    let r = TelemetryRetention { kind: "sqlite", held: 2, retention_days: .Some(.Num(7.0)), db_path: .Some("/d/t.db"), db_bytes: .Some(4096), oldest_timestamp: .None }
+    assert r.to_json() == "{\"kind\":\"sqlite\",\"held\":2,\"retentionDays\":7,\"dbPath\":\"/d/t.db\",\"dbBytes\":4096,\"oldestTimestamp\":null}"
+    let empty = TelemetryRetention { kind: "sqlite", held: 0, retention_days: .Some(.Undefined), db_path: .Some(""), oldest_timestamp: .None }
+    assert empty.to_json() == "{\"kind\":\"sqlite\",\"held\":0,\"dbPath\":\"\",\"oldestTimestamp\":null}"
+}

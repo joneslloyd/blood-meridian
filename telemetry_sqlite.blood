@@ -1,0 +1,788 @@
+namespace blood_meridian.telemetry
+
+// The persistent stores behind `MERIDIAN_TELEMETRY_PERSIST`
+// (src/telemetry/sqlite.ts), on bsqlite. One connection serves both the
+// metrics and the diagnostic logs, as upstream's does.
+//
+// Every statement below is upstream's text, except that named `@param`
+// placeholders are written `?` and bound in the same order.
+//
+// ## Busy retry
+//
+// Upstream sets `busy_timeout = 1000`, so libsql waits up to a second for
+// another connection's lock before a write fails and the row is dropped.
+// This connection sets the same busy timeout, but bsqlite does not always
+// wait on it: spike S2 lost 2 to 5% of writes to `database is locked` at
+// once while another process read every 5 ms in DELETE journal mode. So a
+// statement that fails `Busy` is also retried here, after 1 ms, doubling to
+// at most 64 ms between attempts, while the statement as a whole stays
+// within `BUSY_TIMEOUT_MS` (each retry's own busy wait is cut to what is
+// left). A write still failing after that is dropped with upstream's stderr
+// line, exactly as upstream drops it; a read still failing returns
+// upstream's empty answer. Only `Busy` is retried: every other error fails
+// at once, as it does upstream.
+
+/// `BUSY_TIMEOUT_MS` (src/telemetry/sqlite.ts:96).
+pub const BUSY_TIMEOUT_MS: i64 = 1000
+
+/// `CLEANUP_INTERVAL` (src/telemetry/sqlite.ts:84): inserts between cleanups.
+pub const CLEANUP_INTERVAL: u64 = 1000
+
+/// `METRICS_SCHEMA` (src/telemetry/sqlite.ts:7).
+pub const METRICS_SCHEMA: str = """
+    CREATE TABLE IF NOT EXISTS metrics (
+      id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+      request_id           TEXT    NOT NULL,
+      timestamp            INTEGER NOT NULL,
+      adapter              TEXT,
+      request_source       TEXT,
+      model                TEXT    NOT NULL,
+      request_model        TEXT,
+      mode                 TEXT    NOT NULL,
+      is_resume            INTEGER NOT NULL,
+      is_passthrough       INTEGER NOT NULL,
+      lineage_type         TEXT,
+      has_deferred_tools   INTEGER,
+      deferred_tool_count  INTEGER,
+      tool_count           INTEGER,
+      discovered_tools     TEXT,
+      session_discovered_count INTEGER,
+      message_count        INTEGER,
+      sdk_session_id       TEXT,
+      status               INTEGER NOT NULL,
+      queue_wait_ms        REAL    NOT NULL,
+      session_queue_wait_ms REAL   NOT NULL DEFAULT 0,
+      sdk_queue_wait_ms     REAL   NOT NULL DEFAULT 0,
+      proxy_overhead_ms    REAL    NOT NULL,
+      ttfb_ms              REAL,
+      upstream_duration_ms REAL    NOT NULL,
+      total_duration_ms    REAL    NOT NULL,
+      content_blocks       INTEGER NOT NULL,
+      text_events          INTEGER NOT NULL,
+      error                TEXT,
+      input_tokens         INTEGER,
+      output_tokens        INTEGER,
+      cache_read_input_tokens INTEGER,
+      cache_creation_input_tokens INTEGER,
+      cache_hit_rate       REAL,
+      profile_id           TEXT,
+      envelope_violations  TEXT,
+      route_kind           TEXT,
+      route_group_id       TEXT,
+      route_attempt        INTEGER,
+      route_refused_bucket TEXT,
+      resolved_model       TEXT,
+      reasoning_output_tokens INTEGER,
+      fallback_from_model  TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_metrics_ts    ON metrics(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_metrics_model ON metrics(model);
+    CREATE INDEX IF NOT EXISTS idx_metrics_session_success ON metrics(sdk_session_id, timestamp DESC, id DESC);
+    """
+
+/// `LOGS_SCHEMA` (src/telemetry/sqlite.ts:71).
+pub const LOGS_SCHEMA: str = """
+    CREATE TABLE IF NOT EXISTS diagnostic_logs (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      timestamp  INTEGER NOT NULL,
+      level      TEXT    NOT NULL,
+      category   TEXT    NOT NULL,
+      request_id TEXT,
+      message    TEXT    NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_logs_ts  ON diagnostic_logs(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_logs_cat ON diagnostic_logs(category);
+    """
+
+/// `METRICS_MIGRATIONS` (src/telemetry/sqlite.ts:56): additive columns for
+/// databases created before each existed. Each runs at every start and its
+/// failure (the column already exists) is ignored.
+pub fn metrics_migrations() -> Vec<str> {
+    [
+        "ALTER TABLE metrics ADD COLUMN request_source TEXT",
+        "ALTER TABLE metrics ADD COLUMN profile_id TEXT",
+        "ALTER TABLE metrics ADD COLUMN envelope_violations TEXT",
+        "ALTER TABLE metrics ADD COLUMN session_queue_wait_ms REAL NOT NULL DEFAULT 0",
+        "ALTER TABLE metrics ADD COLUMN sdk_queue_wait_ms REAL NOT NULL DEFAULT 0",
+        "ALTER TABLE metrics ADD COLUMN route_kind TEXT",
+        "ALTER TABLE metrics ADD COLUMN route_group_id TEXT",
+        "ALTER TABLE metrics ADD COLUMN route_attempt INTEGER",
+        "ALTER TABLE metrics ADD COLUMN route_refused_bucket TEXT",
+        "ALTER TABLE metrics ADD COLUMN resolved_model TEXT",
+        "ALTER TABLE metrics ADD COLUMN reasoning_output_tokens INTEGER",
+        "ALTER TABLE metrics ADD COLUMN fallback_from_model TEXT",
+    ]
+}
+
+/// The metrics insert (src/telemetry/sqlite.ts:137), 42 columns.
+pub const INSERT_METRIC_SQL: str = """
+    INSERT INTO metrics (
+      request_id, timestamp, adapter, request_source, model, request_model, resolved_model, mode,
+      is_resume, is_passthrough, lineage_type,
+      has_deferred_tools, deferred_tool_count, tool_count, discovered_tools, session_discovered_count,
+      message_count, sdk_session_id,
+      status, queue_wait_ms, session_queue_wait_ms, sdk_queue_wait_ms, proxy_overhead_ms, ttfb_ms,
+      upstream_duration_ms, total_duration_ms, content_blocks, text_events, error,
+      input_tokens, output_tokens, cache_read_input_tokens,
+      cache_creation_input_tokens, cache_hit_rate, profile_id, envelope_violations,
+      route_kind, route_group_id, route_attempt, route_refused_bucket,
+      reasoning_output_tokens, fallback_from_model
+    ) VALUES (
+      ?, ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?,
+      ?, ?, ?, ?, ?,
+      ?, ?,
+      ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?,
+      ?, ?, ?,
+      ?, ?, ?, ?,
+      ?, ?, ?, ?,
+      ?, ?
+    )
+    """
+
+/// The diagnostic log insert (src/telemetry/sqlite.ts:268).
+pub const INSERT_LOG_SQL: str = """
+    INSERT INTO diagnostic_logs (timestamp, level, category, request_id, message)
+    VALUES (?, ?, ?, ?, ?)
+    """
+
+pub const COUNT_SQL: str = "SELECT COUNT(*) as cnt FROM metrics"
+pub const OLDEST_SQL: str = "SELECT MIN(timestamp) as oldest FROM metrics"
+pub const LAST_FOR_SESSION_SQL: str = """
+    SELECT * FROM metrics WHERE sdk_session_id = ? AND error IS NULL
+               AND (request_source IS NULL OR request_source != ?)
+             ORDER BY timestamp DESC, id DESC LIMIT 1
+    """
+
+/// Why the SQLite stores could not be opened; `reason` is what upstream's
+/// fallback warning names.
+@derive(Eq, Show)
+pub struct OpenFailed {
+    pub reason: str
+}
+
+/// The open telemetry database and what the stores need to run it.
+pub linear struct SqliteStores {
+    priv db: bsqlite.Database
+    priv db_path: str
+    priv retention_days: blood_meridian.config.JsValue
+    /// `retentionDays * 24 * 60 * 60 * 1000`, a JavaScript number.
+    priv retention_ms: f64
+    priv insert_count: u64 = 0
+}
+
+/// `Date.now()`.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+priv fn ms(n: i64) -> std.time.Duration {
+    std.time.Duration { ns: n * 1_000_000 }
+}
+
+/// The pause before retry number `attempt` (from 0): 1 ms doubling to 64 ms.
+pub fn busy_backoff_ms(attempt: u64) -> i64 {
+    if attempt >= 6 {
+        return 64
+    }
+    1 << attempt.to_i64()
+}
+
+/// How many retries fit in `BUSY_TIMEOUT_MS` of sleeping.
+pub fn busy_retry_count() -> u64 {
+    let total: i64 = 0
+    let n: u64 = 0
+    while total + busy_backoff_ms(n) <= BUSY_TIMEOUT_MS {
+        total += busy_backoff_ms(n)
+        n += 1
+    }
+    n
+}
+
+/// After attempt `attempt` failed `e`, started at `start_ns`: whether to
+/// try again. Only `Busy` is retried, at most `busy_retry_count()` times and
+/// only while the whole statement stays within `BUSY_TIMEOUT_MS`; the
+/// connection's own busy wait is cut to what remains of that budget.
+priv fn retry_after(mut db: bsqlite.Database, e: bsqlite.Error, start_ns: u64, attempt: u64) -> bool needs { std.sys.Clock } {
+    if e != bsqlite.Error.Busy || attempt >= busy_retry_count() {
+        return false
+    }
+    let pause = busy_backoff_ms(attempt)
+    let elapsed = ((std.sys.Clock.now() - start_ns) / 1_000_000).to_i64()
+    if elapsed + pause >= BUSY_TIMEOUT_MS {
+        return false
+    }
+    std.sys.Clock.sleep(ms(pause))
+    db.set_busy_timeout(ms(BUSY_TIMEOUT_MS - elapsed - pause))
+    true
+}
+
+/// `exec_params` (or `exec` when `params` is empty) with the busy retry.
+pub fn exec_retry(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let start = std.sys.Clock.now()
+    let out: Result<i64, bsqlite.Error> = loop (attempt: u64 = 0) {
+        let r: Result<i64, bsqlite.Error> = if params.is_empty() {
+            match try db.exec(sql) {
+                .Ok(o) => .Ok(o.changes)
+                .Err(e) => .Err(e)
+            }
+        } else {
+            try db.exec_params(sql, params)
+        }
+        match r {
+            .Ok(n) => break .Ok(n)
+            .Err(e) => {
+                if !retry_after(mut db, e, start, attempt) {
+                    break .Err(e)
+                }
+            }
+        }
+        continue(attempt + 1)
+    }
+    db.set_busy_timeout(ms(BUSY_TIMEOUT_MS))
+    out?
+}
+
+/// `query_params` with the busy retry.
+pub fn query_retry(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let start = std.sys.Clock.now()
+    let out: Result<bsqlite.RowSet, bsqlite.Error> = loop (attempt: u64 = 0) {
+        match try db.query_params(sql, params) {
+            .Ok(rs) => break .Ok(rs)
+            .Err(e) => {
+                if !retry_after(mut db, e, start, attempt) {
+                    break .Err(e)
+                }
+            }
+        }
+        continue(attempt + 1)
+    }
+    db.set_busy_timeout(ms(BUSY_TIMEOUT_MS))
+    out?
+}
+
+/// `Number(v)` for the retention setting, then `* 86_400_000`.
+pub fn retention_ms_of(v: blood_meridian.config.JsValue) -> f64 {
+    let days: f64 = match v {
+        .Undefined => std.f64.NAN
+        .Null => 0.0
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Num(n) => n
+        .Str(s) => js_to_number(s)
+        .Json(_) => js_to_number(blood_meridian.config.js_string(v))
+    }
+    days * 24.0 * 60.0 * 60.0 * 1000.0
+}
+
+/// `Number(s)` for a string: blank is `0`, anything unparsable `NaN`.
+priv fn js_to_number(s: str) -> f64 {
+    if blood_meridian.config.js_trim(s).is_empty() {
+        return 0.0
+    }
+    blood_meridian.config.js_number(s) ?? std.f64.NAN
+}
+
+/// A JavaScript number as libsql binds it. NaN binds NULL.
+pub fn number_val(x: f64) -> bsqlite.OwnedVal {
+    if x.is_nan() {
+        return .Null
+    }
+    if x.trunc() == x && x > -9.2e18 && x < 9.2e18 {
+        return .Int(x.to_i64())
+    }
+    .Real(x)
+}
+
+priv fn text_val(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.text(s)
+}
+
+priv fn opt_text(o: Option<str>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(s) => bsqlite.OwnedVal.text(s)
+        .None => .Null
+    }
+}
+
+priv fn opt_int(o: Option<i64>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(n) => .Int(n)
+        .None => .Null
+    }
+}
+
+priv fn opt_real(o: Option<f64>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(x) => .Real(x)
+        .None => .Null
+    }
+}
+
+/// The 42 values `record()` binds, in `INSERT_METRIC_SQL` order.
+pub fn metric_params(m: RequestMetric) -> Vec<bsqlite.OwnedVal> {
+    let has_deferred: bsqlite.OwnedVal = match m.has_deferred_tools {
+        .Some(b) => .Int(if b { 1 } else { 0 })
+        .None => .Null
+    }
+    let discovered: bsqlite.OwnedVal = match m.discovered_tools {
+        .Some(t) => text_val(json_string_array(t))
+        .None => .Null
+    }
+    // JSON text; the common clean case stays NULL.
+    let violations: bsqlite.OwnedVal = match m.envelope_violations {
+        .Some(v) => if v.is_empty() { .Null } else { text_val(json_string_array(v)) }
+        .None => .Null
+    }
+    [
+        text_val(m.request_id),
+        .Int(m.timestamp),
+        opt_text(m.adapter),
+        opt_text(m.request_source),
+        text_val(m.model),
+        opt_text(m.request_model),
+        opt_text(m.resolved_model),
+        text_val(m.mode),
+        .Int(if m.is_resume { 1 } else { 0 }),
+        .Int(if m.is_passthrough { 1 } else { 0 }),
+        opt_text(m.lineage_type),
+        has_deferred,
+        opt_int(m.deferred_tool_count),
+        opt_int(m.tool_count),
+        discovered,
+        opt_int(m.session_discovered_count),
+        opt_int(m.message_count),
+        opt_text(m.sdk_session_id),
+        .Int(m.status),
+        .Real(m.queue_wait_ms),
+        .Real(m.session_queue_wait_ms ?? 0.0),
+        .Real(m.sdk_queue_wait_ms ?? 0.0),
+        .Real(m.proxy_overhead_ms),
+        opt_real(m.ttfb_ms),
+        .Real(m.upstream_duration_ms),
+        .Real(m.total_duration_ms),
+        .Int(m.content_blocks),
+        .Int(m.text_events),
+        opt_text(m.error),
+        opt_int(m.input_tokens),
+        opt_int(m.output_tokens),
+        opt_int(m.cache_read_input_tokens),
+        opt_int(m.cache_creation_input_tokens),
+        opt_real(m.cache_hit_rate),
+        opt_text(m.profile_id),
+        violations,
+        opt_text(m.route_kind),
+        opt_text(m.route_group_id),
+        opt_int(m.route_attempt),
+        opt_text(m.route_refused_bucket),
+        opt_int(m.reasoning_output_tokens),
+        opt_text(m.fallback_from_model),
+    ]
+}
+
+/// `getRecent`'s statement and parameters (src/telemetry/sqlite.ts:213).
+pub fn recent_metrics_sql(q: RecentQuery) -> (str, Vec<bsqlite.OwnedVal>) {
+    let conditions: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    if q.since is .Some(since) {
+        conditions.push("timestamp >= ?")
+        params.push(.Int(since))
+    }
+    if q.until is .Some(until) {
+        conditions.push("timestamp < ?")
+        params.push(.Int(until))
+    }
+    if q.model is .Some(model) {
+        conditions.push("model = ?")
+        params.push(text_val(model))
+    }
+    params.push(.Int(q.limit))
+    let where_clause = if conditions.is_empty() { "" } else { "WHERE ${std.text.join(conditions, " AND ")}" }
+    ("SELECT * FROM metrics $where_clause ORDER BY timestamp DESC, id DESC LIMIT ?", params)
+}
+
+/// The diagnostic logs' `getRecent` statement (src/telemetry/sqlite.ts:296).
+pub fn recent_logs_sql(q: LogQuery) -> (str, Vec<bsqlite.OwnedVal>) {
+    let conditions: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    if q.since is .Some(since) {
+        conditions.push("timestamp >= ?")
+        params.push(.Int(since))
+    }
+    if q.category is .Some(c) {
+        conditions.push("category = ?")
+        params.push(text_val(c))
+    }
+    params.push(.Int(q.limit))
+    let where_clause = if conditions.is_empty() { "" } else { "WHERE ${std.text.join(conditions, " AND ")}" }
+    ("SELECT * FROM diagnostic_logs $where_clause ORDER BY timestamp DESC, id DESC LIMIT ?", params)
+}
+
+/// Column positions of a result, by name.
+pub struct Columns {
+    priv index: Map<str, u64>
+}
+
+pub fn Columns.of(rs: bsqlite.RowSet) -> Columns {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..rs.columns.len() {
+        if !index.contains(rs.columns[i].name) {
+            index.insert(rs.columns[i].name.clone(), i)
+        }
+    }
+    Columns { index }
+}
+
+/// The cell named `name` in row `row`; `.Null` when the column is absent,
+/// as a missing property reads `undefined` upstream.
+priv fn cell(rs: bsqlite.RowSet, cols: Columns, row: u64, name: str) -> bsqlite.OwnedVal {
+    let .Some(i) = cols.index.lookup(name) else { return .Null }
+    if rs.cell(row, i) is .Some(v) {
+        return v.to_owned()
+    }
+    .Null
+}
+
+priv fn val_str(v: bsqlite.OwnedVal) -> Option<str> {
+    match v {
+        .Null => .None
+        .Int(n) => .Some("$n")
+        .Real(x) => .Some(blood_meridian.config.js_number_string(x))
+        .Text(b) => .Some(std.text.from_utf8_lossy(b))
+        .Blob(b) => .Some(std.text.from_utf8_lossy(b))
+    }
+}
+
+priv fn val_i64(v: bsqlite.OwnedVal) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        .Real(x) => .Some(x.to_i64())
+        _ => .None
+    }
+}
+
+priv fn val_f64(v: bsqlite.OwnedVal) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64())
+        .Real(x) => .Some(x)
+        _ => .None
+    }
+}
+
+/// `=== 1` on a JavaScript number.
+priv fn val_is(v: bsqlite.OwnedVal, n: i64) -> bool {
+    match v {
+        .Int(x) => x == n
+        .Real(x) => x == n.to_f64()
+        _ => false
+    }
+}
+
+/// Why a row cannot become a metric: `JSON.parse` of its `discovered_tools`
+/// throws, which upstream's caller turns into an empty answer.
+@derive(Copy, Eq, Show)
+pub struct BadRow {}
+
+/// `rowToMetric` (src/telemetry/sqlite.ts:340).
+///
+/// `discovered_tools` holds what Meridian wrote, a JSON array of strings;
+/// a value that parses but is not one keeps only its strings (upstream
+/// would return the parsed value as it is).
+pub fn row_to_metric(rs: bsqlite.RowSet, cols: Columns, row: u64) -> RequestMetric fails { BadRow } {
+    let discovered: Option<Vec<str>> = match val_str(cell(rs, cols, row, "discovered_tools")) {
+        .Some(raw) => {
+            if raw.is_empty() {
+                .None
+            } else {
+                let .Some(parsed) = parse_json(raw) else { fail BadRow {} }
+                .Some(json_strings(parsed) ?? [])
+            }
+        }
+        .None => .None
+    }
+    let violations: Option<Vec<str>> = match val_str(cell(rs, cols, row, "envelope_violations")) {
+        .Some(raw) => {
+            if raw.is_empty() {
+                .None
+            } else if parse_json(raw) is .Some(parsed) {
+                json_strings(parsed)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let has_deferred_raw = cell(rs, cols, row, "has_deferred_tools")
+    RequestMetric {
+        request_id: val_str(cell(rs, cols, row, "request_id")) ?? "",
+        timestamp: val_i64(cell(rs, cols, row, "timestamp")) ?? 0,
+        adapter: val_str(cell(rs, cols, row, "adapter")),
+        request_source: val_str(cell(rs, cols, row, "request_source")),
+        model: val_str(cell(rs, cols, row, "model")) ?? "",
+        request_model: val_str(cell(rs, cols, row, "request_model")),
+        resolved_model: val_str(cell(rs, cols, row, "resolved_model")),
+        mode: val_str(cell(rs, cols, row, "mode")) ?? "",
+        is_resume: val_is(cell(rs, cols, row, "is_resume"), 1),
+        is_passthrough: val_is(cell(rs, cols, row, "is_passthrough"), 1),
+        lineage_type: val_str(cell(rs, cols, row, "lineage_type")),
+        has_deferred_tools: if val_is(has_deferred_raw, 1) { .Some(true) } else if val_is(has_deferred_raw, 0) { .Some(false) } else { .None },
+        deferred_tool_count: val_i64(cell(rs, cols, row, "deferred_tool_count")),
+        tool_count: val_i64(cell(rs, cols, row, "tool_count")),
+        discovered_tools: discovered,
+        session_discovered_count: val_i64(cell(rs, cols, row, "session_discovered_count")),
+        message_count: val_i64(cell(rs, cols, row, "message_count")),
+        sdk_session_id: val_str(cell(rs, cols, row, "sdk_session_id")),
+        status: val_i64(cell(rs, cols, row, "status")) ?? 0,
+        queue_wait_ms: val_f64(cell(rs, cols, row, "queue_wait_ms")) ?? 0.0,
+        session_queue_wait_ms: .Some(val_f64(cell(rs, cols, row, "session_queue_wait_ms")) ?? 0.0),
+        sdk_queue_wait_ms: .Some(val_f64(cell(rs, cols, row, "sdk_queue_wait_ms")) ?? 0.0),
+        proxy_overhead_ms: val_f64(cell(rs, cols, row, "proxy_overhead_ms")) ?? 0.0,
+        ttfb_ms: val_f64(cell(rs, cols, row, "ttfb_ms")),
+        upstream_duration_ms: val_f64(cell(rs, cols, row, "upstream_duration_ms")) ?? 0.0,
+        total_duration_ms: val_f64(cell(rs, cols, row, "total_duration_ms")) ?? 0.0,
+        content_blocks: val_i64(cell(rs, cols, row, "content_blocks")) ?? 0,
+        text_events: val_i64(cell(rs, cols, row, "text_events")) ?? 0,
+        error: val_str(cell(rs, cols, row, "error")),
+        input_tokens: val_i64(cell(rs, cols, row, "input_tokens")),
+        output_tokens: val_i64(cell(rs, cols, row, "output_tokens")),
+        cache_read_input_tokens: val_i64(cell(rs, cols, row, "cache_read_input_tokens")),
+        cache_creation_input_tokens: val_i64(cell(rs, cols, row, "cache_creation_input_tokens")),
+        cache_hit_rate: val_f64(cell(rs, cols, row, "cache_hit_rate")),
+        profile_id: val_str(cell(rs, cols, row, "profile_id")),
+        envelope_violations: violations,
+        route_kind: val_str(cell(rs, cols, row, "route_kind")),
+        route_group_id: val_str(cell(rs, cols, row, "route_group_id")),
+        route_attempt: val_i64(cell(rs, cols, row, "route_attempt")),
+        route_refused_bucket: val_str(cell(rs, cols, row, "route_refused_bucket")),
+        reasoning_output_tokens: val_i64(cell(rs, cols, row, "reasoning_output_tokens")),
+        fallback_from_model: val_str(cell(rs, cols, row, "fallback_from_model")),
+    }
+}
+
+/// Every row of a metrics result; upstream's `.all().map(rowToMetric)`.
+pub fn rows_to_metrics(rs: bsqlite.RowSet) -> Vec<RequestMetric> fails { BadRow } {
+    let cols = Columns.of(rs)
+    let out: Vec<RequestMetric> = []
+    for i in 0..rs.len() {
+        out.push(row_to_metric(rs, cols, i)?)
+    }
+    out
+}
+
+/// The diagnostic log mapping (src/telemetry/sqlite.ts:305).
+pub fn rows_to_logs(rs: bsqlite.RowSet) -> Vec<DiagnosticLog> {
+    let cols = Columns.of(rs)
+    let out: Vec<DiagnosticLog> = []
+    for i in 0..rs.len() {
+        out.push(DiagnosticLog {
+            timestamp: val_i64(cell(rs, cols, i, "timestamp")) ?? 0,
+            level: val_str(cell(rs, cols, i, "level")) ?? "",
+            category: val_str(cell(rs, cols, i, "category")) ?? "",
+            request_id: val_str(cell(rs, cols, i, "request_id")),
+            message: val_str(cell(rs, cols, i, "message")) ?? "",
+        })
+    }
+    out
+}
+
+/// What libsql reports when SQLite cannot open the file (`SQLITE_CANTOPEN`).
+pub fn cant_open_reason(path: str) -> str {
+    "ConnectionFailed(\"Unable to open connection to local database $path: 14\")"
+}
+
+/// Whether SQLite could create or open a file at `path`: its directory must
+/// already exist (libsql creates no directories) and `path` must not be one.
+priv fn openable(path: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? "."
+    let dir = if parent.is_empty() { "." } else { parent }
+    let parent_ok = match try std.sys.Fs.stat(dir) {
+        .Ok(st) => st.kind is .Dir
+        .Err(_) => false
+    }
+    if !parent_ok {
+        return false
+    }
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => !(st.kind is .Dir)
+        .Err(_) => true
+    }
+}
+
+/// `new Database(dbPath)`. An empty path and `:memory:` are SQLite's private
+/// databases, which vanish on close, as they do under libsql.
+priv fn open_database(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { OpenFailed } {
+    if path.is_empty() || path == ":memory:" {
+        return bsqlite.Database.open_memory_rw() catch {
+            e => fail OpenFailed { reason: bsqlite.error_text(e) }
+        }
+    }
+    if !openable(path) {
+        fail OpenFailed { reason: cant_open_reason(path) }
+    }
+    bsqlite.Database.open_rw(path) catch {
+        e => fail OpenFailed { reason: bsqlite.error_text(e) }
+    }
+}
+
+/// `initializeDatabase` (src/telemetry/sqlite.ts:98).
+pub fn initialize_database(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.set_busy_timeout(ms(BUSY_TIMEOUT_MS))
+    let _ = exec_retry(mut db, "PRAGMA busy_timeout = $BUSY_TIMEOUT_MS", [])?
+    // Only a busy database keeps its journal mode, so an older connection
+    // can keep a WAL file open through an upgrade.
+    match try exec_retry(mut db, "PRAGMA journal_mode = DELETE", []) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e != bsqlite.Error.Busy {
+                fail e
+            }
+        }
+    }
+    let _ = exec_retry(mut db, "PRAGMA synchronous = NORMAL", [])?
+    let _ = exec_retry(mut db, METRICS_SCHEMA, [])?
+    let _ = exec_retry(mut db, LOGS_SCHEMA, [])?
+    // Swallow "duplicate column" so this is safe to rerun on every boot.
+    for sql in metrics_migrations() {
+        let _ = try exec_retry(mut db, sql, [])
+    }
+}
+
+/// `createSqliteStores(dbPath, retentionDays)` (src/telemetry/sqlite.ts:410).
+pub fn SqliteStores.open(db_path: str, retention_days: blood_meridian.config.JsValue) -> SqliteStores needs { std.sys.Fs, std.sys.Clock } fails { OpenFailed } {
+    let db = open_database(db_path)?
+    match try initialize_database(mut db) {
+        .Ok(_) => {}
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail OpenFailed { reason: bsqlite.error_text(e) }
+        }
+    }
+    SqliteStores {
+        db,
+        db_path: db_path.clone(),
+        retention_ms: retention_ms_of(retention_days),
+        retention_days: retention_days.clone(),
+    }
+}
+
+/// `close()`.
+pub fn SqliteStores.close(move s: SqliteStores) needs { std.sys.Fs } {
+    let SqliteStores { db, .. } = move s
+    bsqlite.Database.close(move db)
+}
+
+pub fn SqliteStores.db_path(s: SqliteStores) -> str {
+    s.db_path.clone()
+}
+
+/// `record()`: a failed write is reported and dropped. Every
+/// `CLEANUP_INTERVAL`th successful insert runs the retention cleanup.
+pub fn SqliteStores.record(mut s: SqliteStores, metric: RequestMetric) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let params = metric_params(metric)
+    match try exec_retry(mut s.db, INSERT_METRIC_SQL, params.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[telemetry] SQLite write failed, skipping: ${bsqlite.error_text(e)}")
+            return
+        }
+    }
+    s.insert_count += 1
+    if s.insert_count % CLEANUP_INTERVAL == 0 {
+        s.cleanup()
+    }
+}
+
+/// `size`: rows held, `0` when the count fails.
+pub fn SqliteStores.size(mut s: SqliteStores) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(rs) = (try query_retry(mut s.db, COUNT_SQL, [])).ok() else { return 0 }
+    if rs.cell(0, 0) is .Some(v) {
+        return val_i64(v.to_owned()) ?? 0
+    }
+    0
+}
+
+/// The database plus its `-wal`, `.None` when neither exists.
+pub fn file_bytes(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let total: Option<u64> = .None
+    for suffix in ["", "-wal"] {
+        if (try std.sys.Fs.stat("$path$suffix")).ok() is .Some(st) {
+            total = .Some((total ?? 0) + st.len)
+        }
+    }
+    total
+}
+
+/// `describe()`.
+pub fn SqliteStores.describe(mut s: SqliteStores) -> TelemetryRetention needs { std.sys.Fs, std.sys.Clock } {
+    let oldest: Option<i64> = match try query_retry(mut s.db, OLDEST_SQL, []) {
+        .Ok(rs) => if rs.cell(0, 0) is .Some(v) { val_i64(v.to_owned()) } else { .None }
+        .Err(_) => .None
+    }
+    TelemetryRetention {
+        kind: "sqlite",
+        held: s.size(),
+        retention_days: .Some(s.retention_days.clone()),
+        db_path: .Some(s.db_path.clone()),
+        db_bytes: file_bytes(s.db_path),
+        oldest_timestamp: oldest,
+    }
+}
+
+/// `getRecent`: newest first; empty when the query or a row fails.
+pub fn SqliteStores.get_recent(mut s: SqliteStores, q: RecentQuery) -> Vec<RequestMetric> needs { std.sys.Fs, std.sys.Clock } {
+    let (sql, params) = recent_metrics_sql(q)
+    let .Some(rs) = (try query_retry(mut s.db, sql, params.view_of())).ok() else { return [] }
+    rows_to_metrics(rs) ?? []
+}
+
+/// `getLastForSession`.
+pub fn SqliteStores.get_last_for_session(mut s: SqliteStores, sdk_session_id: str) -> Option<RequestMetric> needs { std.sys.Fs, std.sys.Clock } {
+    let params: Vec<bsqlite.OwnedVal> = [text_val(sdk_session_id), text_val(CACHE_KEEPALIVE_REQUEST_SOURCE)]
+    let .Some(rs) = (try query_retry(mut s.db, LAST_FOR_SESSION_SQL, params.view_of())).ok() else { return .None }
+    if rs.is_empty() {
+        return .None
+    }
+    let cols = Columns.of(rs)
+    (try row_to_metric(rs, cols, 0)).ok()
+}
+
+/// `clear()`: errors are ignored.
+pub fn SqliteStores.clear(mut s: SqliteStores) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try exec_retry(mut s.db, "DELETE FROM metrics", [])
+}
+
+/// `cleanup()`: retention deletes, then a WAL checkpoint. The first failure
+/// stops it and is reported.
+pub fn SqliteStores.cleanup(mut s: SqliteStores) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cutoff: Vec<bsqlite.OwnedVal> = [number_val(now_ms().to_f64() - s.retention_ms)]
+    let r = try {
+        let _ = exec_retry(mut s.db, "DELETE FROM metrics WHERE timestamp < ?", cutoff.view_of())?
+        let _ = exec_retry(mut s.db, "DELETE FROM diagnostic_logs WHERE timestamp < ?", cutoff.view_of())?
+        let _ = query_retry(mut s.db, "PRAGMA wal_checkpoint(TRUNCATE)", [])?
+    }
+    if r is .Err(e) {
+        std.sys.Stdio.eprintln("[telemetry] SQLite cleanup failed: ${bsqlite.error_text(e)}")
+    }
+}
+
+/// The diagnostic log store's `log()`, timestamped now; a failed write is
+/// reported and dropped.
+pub fn SqliteStores.log(mut s: SqliteStores, level: str, category: str, message: str, request_id: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let params: Vec<bsqlite.OwnedVal> = [.Int(now_ms()), text_val(level), text_val(category), opt_text(request_id), text_val(message)]
+    match try exec_retry(mut s.db, INSERT_LOG_SQL, params.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => std.sys.Stdio.eprintln("[telemetry] SQLite log write failed: ${bsqlite.error_text(e)}")
+    }
+}
+
+/// The diagnostic log store's `getRecent`.
+pub fn SqliteStores.get_recent_logs(mut s: SqliteStores, q: LogQuery) -> Vec<DiagnosticLog> needs { std.sys.Fs, std.sys.Clock } {
+    let (sql, params) = recent_logs_sql(q)
+    let .Some(rs) = (try query_retry(mut s.db, sql, params.view_of())).ok() else { return [] }
+    rows_to_logs(rs)
+}
+
+/// The diagnostic log store's `clear()`.
+pub fn SqliteStores.clear_logs(mut s: SqliteStores) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try exec_retry(mut s.db, "DELETE FROM diagnostic_logs", [])
+}

@@ -1,0 +1,400 @@
+namespace blood_meridian.telemetry
+
+// The records the telemetry store keeps (src/telemetry/types.ts). A field
+// Meridian marks optional is an `Option`; `.None` is JavaScript's `undefined`,
+// so it is left out of the JSON the routes serve. `ttfb_ms` and `error` are
+// `number | null` and `string | null` upstream: `.None` there is `null`.
+
+/// `CACHE_KEEPALIVE_REQUEST_SOURCE` (src/telemetry/percentiles.ts:25).
+pub const CACHE_KEEPALIVE_REQUEST_SOURCE: str = "cache-keepalive"
+
+/// One completed request (`RequestMetric`, src/telemetry/types.ts:61).
+@derive(Eq, Show)
+pub struct RequestMetric {
+    pub request_id: str
+    pub timestamp: i64
+    pub adapter: Option<str> = .None
+    pub request_source: Option<str> = .None
+    pub model: str
+    pub request_model: Option<str> = .None
+    pub resolved_model: Option<str> = .None
+    pub profile_id: Option<str> = .None
+    pub route_kind: Option<str> = .None
+    pub route_refused_bucket: Option<str> = .None
+    pub route_group_id: Option<str> = .None
+    pub route_attempt: Option<i64> = .None
+    /// `"stream"` or `"non-stream"`.
+    pub mode: str
+    pub envelope_violations: Option<Vec<str>> = .None
+    pub is_resume: bool = false
+    pub is_passthrough: bool = false
+    pub lineage_type: Option<str> = .None
+    pub has_deferred_tools: Option<bool> = .None
+    pub deferred_tool_count: Option<i64> = .None
+    pub tool_count: Option<i64> = .None
+    pub discovered_tools: Option<Vec<str>> = .None
+    pub session_discovered_count: Option<i64> = .None
+    pub message_count: Option<i64> = .None
+    pub sdk_session_id: Option<str> = .None
+    pub status: i64
+    pub queue_wait_ms: f64 = 0.0
+    pub session_queue_wait_ms: Option<f64> = .None
+    pub sdk_queue_wait_ms: Option<f64> = .None
+    pub proxy_overhead_ms: f64 = 0.0
+    /// `number | null`.
+    pub ttfb_ms: Option<f64> = .None
+    pub upstream_duration_ms: f64 = 0.0
+    pub total_duration_ms: f64 = 0.0
+    pub content_blocks: i64 = 0
+    pub text_events: i64 = 0
+    /// `string | null`: `.None` is a success.
+    pub error: Option<str> = .None
+    pub input_tokens: Option<i64> = .None
+    pub output_tokens: Option<i64> = .None
+    pub cache_read_input_tokens: Option<i64> = .None
+    pub cache_creation_input_tokens: Option<i64> = .None
+    pub cache_hit_rate: Option<f64> = .None
+    pub reasoning_output_tokens: Option<i64> = .None
+    pub fallback_from_model: Option<str> = .None
+}
+
+/// `isCacheKeepaliveMetric` (src/telemetry/percentiles.ts:28).
+pub fn RequestMetric.is_cache_keepalive(m: RequestMetric) -> bool {
+    if m.request_source is .Some(s) {
+        return s == CACHE_KEEPALIVE_REQUEST_SOURCE
+    }
+    false
+}
+
+/// One diagnostic log entry (`DiagnosticLog`, src/telemetry/types.ts:430).
+@derive(Eq, Show)
+pub struct DiagnosticLog {
+    pub timestamp: i64
+    /// `"info"`, `"warn"` or `"error"`.
+    pub level: str
+    /// `"session"`, `"lineage"`, `"error"`, `"lifecycle"`, `"token"` or `"auth"`.
+    pub category: str
+    pub request_id: Option<str> = .None
+    pub message: str
+}
+
+/// The options of `ITelemetryStore.getRecent`. `limit` defaults to 50;
+/// `since` is inclusive and `until` exclusive.
+@derive(Eq, Show)
+pub struct RecentQuery {
+    pub limit: i64 = 50
+    pub since: Option<i64> = .None
+    pub until: Option<i64> = .None
+    pub model: Option<str> = .None
+}
+
+/// The options of `IDiagnosticLogStore.getRecent`. `limit` defaults to 100.
+@derive(Eq, Show)
+pub struct LogQuery {
+    pub limit: i64 = 100
+    pub since: Option<i64> = .None
+    pub category: Option<str> = .None
+}
+
+/// What the store holds (`TelemetryRetention`, src/telemetry/types.ts:375).
+@derive(Eq, Show)
+pub struct TelemetryRetention {
+    /// `"memory"` or `"sqlite"`.
+    pub kind: str
+    pub held: i64
+    /// Memory only.
+    pub capacity: Option<i64> = .None
+    /// SQLite only. Kept as Meridian resolved it, whatever its JSON type.
+    pub retention_days: Option<blood_meridian.config.JsValue> = .None
+    /// SQLite only.
+    pub db_path: Option<str> = .None
+    /// SQLite only: the database plus its `-wal`; `.None` when neither exists.
+    pub db_bytes: Option<u64> = .None
+    /// `number | null`.
+    pub oldest_timestamp: Option<i64> = .None
+}
+
+/// `JSON.stringify` of an array of strings, as Meridian stores
+/// `discovered_tools` and `envelope_violations`.
+pub fn json_string_array(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        push_json_string(mut out, items[i])
+    }
+    out.push("]")
+    out
+}
+
+/// `JSON.stringify` of one string.
+pub fn json_string(s: str) -> str {
+    let out: str = ""
+    push_json_string(mut out, s)
+    out
+}
+
+priv fn push_json_string(mut out: str, s: str) {
+    let hex = "0123456789abcdef"
+    out.push("\"")
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x20 || c == '"' || c == '\\' {
+            out.push(s[start..i])
+            if c == '"' {
+                out.push("\\\"")
+            } else if c == '\\' {
+                out.push("\\\\")
+            } else if c == '\n' {
+                out.push("\\n")
+            } else if c == '\r' {
+                out.push("\\r")
+            } else if c == '\t' {
+                out.push("\\t")
+            } else if c == 0x08 {
+                out.push("\\b")
+            } else if c == 0x0c {
+                out.push("\\f")
+            } else {
+                let hi = (c >> 4).to_u64()
+                let lo = (c & 15).to_u64()
+                out.push("\\u00")
+                out.push(hex[hi..hi + 1])
+                out.push(hex[lo..lo + 1])
+            }
+            start = i + 1
+        }
+    }
+    out.push(s[start..])
+    out.push("\"")
+}
+
+/// `JSON.parse(raw)`: `.None` when it would throw.
+pub fn parse_json(raw: str) -> Option<std.json.Value> {
+    (try std.json.Value.parse(raw)).ok()
+}
+
+/// The strings of a JSON array, in order, skipping other elements
+/// (`parseEnvelopeViolations`'s filter, src/telemetry/sqlite.ts:330).
+/// `.None` when `v` is not an array.
+pub fn json_strings(v: std.json.Value) -> Option<Vec<str>> {
+    let .List { items } = v else { return .None }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if items[i] is .Str { value } {
+            out.push(value.clone())
+        }
+    }
+    .Some(out)
+}
+
+/// Writes JSON object members in order, leaving out `undefined` ones.
+priv struct JsonObject {
+    out: str = "{"
+    first: bool = true
+}
+
+priv fn JsonObject.key(mut o: JsonObject, k: str) {
+    if !o.first {
+        o.out.push(",")
+    }
+    o.first = false
+    push_json_string(mut o.out, k)
+    o.out.push(":")
+}
+
+priv fn JsonObject.str(mut o: JsonObject, k: str, v: str) {
+    o.key(k)
+    push_json_string(mut o.out, v)
+}
+
+priv fn JsonObject.opt_str(mut o: JsonObject, k: str, v: Option<str>) {
+    if v is .Some(x) {
+        o.str(k, x)
+    }
+}
+
+/// `string | null`: `.None` is written `null`.
+priv fn JsonObject.nullable_str(mut o: JsonObject, k: str, v: Option<str>) {
+    o.key(k)
+    match v {
+        .Some(x) => push_json_string(mut o.out, x)
+        .None => o.out.push("null")
+    }
+}
+
+priv fn JsonObject.int(mut o: JsonObject, k: str, v: i64) {
+    o.key(k)
+    o.out.push("$v")
+}
+
+priv fn JsonObject.opt_int(mut o: JsonObject, k: str, v: Option<i64>) {
+    if v is .Some(x) {
+        o.int(k, x)
+    }
+}
+
+/// A JavaScript number; `JSON.stringify` writes NaN and the infinities `null`.
+priv fn JsonObject.num(mut o: JsonObject, k: str, v: f64) {
+    o.key(k)
+    if v.is_nan() || v.is_infinite() {
+        o.out.push("null")
+    } else {
+        o.out.push(blood_meridian.config.js_number_string(v))
+    }
+}
+
+priv fn JsonObject.opt_num(mut o: JsonObject, k: str, v: Option<f64>) {
+    if v is .Some(x) {
+        o.num(k, x)
+    }
+}
+
+priv fn JsonObject.nullable_num(mut o: JsonObject, k: str, v: Option<f64>) {
+    match v {
+        .Some(x) => o.num(k, x)
+        .None => {
+            o.key(k)
+            o.out.push("null")
+        }
+    }
+}
+
+priv fn JsonObject.bool(mut o: JsonObject, k: str, v: bool) {
+    o.key(k)
+    o.out.push(if v { "true" } else { "false" })
+}
+
+priv fn JsonObject.opt_bool(mut o: JsonObject, k: str, v: Option<bool>) {
+    if v is .Some(x) {
+        o.bool(k, x)
+    }
+}
+
+priv fn JsonObject.opt_strings(mut o: JsonObject, k: str, v: Option<Vec<str>>) {
+    if v is .Some(xs) {
+        o.key(k)
+        o.out.push(json_string_array(xs))
+    }
+}
+
+priv fn JsonObject.finish(move o: JsonObject) -> str {
+    let out = o.out
+    out.push("}")
+    out
+}
+
+/// `JSON.stringify(metric)` for a metric read from SQLite: members in
+/// `rowToMetric`'s order (src/telemetry/sqlite.ts:340), `undefined` ones
+/// left out. A metric recorded in memory keeps the key order of the object
+/// the proxy built, which the recording site decides.
+pub fn RequestMetric.to_json(m: RequestMetric) -> str {
+    let o = JsonObject {}
+    o.str("requestId", m.request_id)
+    o.int("timestamp", m.timestamp)
+    o.opt_str("adapter", m.adapter)
+    o.opt_str("requestSource", m.request_source)
+    o.str("model", m.model)
+    o.opt_str("requestModel", m.request_model)
+    o.opt_str("resolvedModel", m.resolved_model)
+    o.str("mode", m.mode)
+    o.bool("isResume", m.is_resume)
+    o.bool("isPassthrough", m.is_passthrough)
+    o.opt_str("lineageType", m.lineage_type)
+    o.opt_bool("hasDeferredTools", m.has_deferred_tools)
+    o.opt_int("deferredToolCount", m.deferred_tool_count)
+    o.opt_int("toolCount", m.tool_count)
+    o.opt_strings("discoveredTools", m.discovered_tools)
+    o.opt_int("sessionDiscoveredCount", m.session_discovered_count)
+    o.opt_int("messageCount", m.message_count)
+    o.opt_str("sdkSessionId", m.sdk_session_id)
+    o.int("status", m.status)
+    o.num("queueWaitMs", m.queue_wait_ms)
+    o.opt_num("sessionQueueWaitMs", m.session_queue_wait_ms)
+    o.opt_num("sdkQueueWaitMs", m.sdk_queue_wait_ms)
+    o.num("proxyOverheadMs", m.proxy_overhead_ms)
+    o.nullable_num("ttfbMs", m.ttfb_ms)
+    o.num("upstreamDurationMs", m.upstream_duration_ms)
+    o.num("totalDurationMs", m.total_duration_ms)
+    o.int("contentBlocks", m.content_blocks)
+    o.int("textEvents", m.text_events)
+    o.nullable_str("error", m.error)
+    o.opt_int("inputTokens", m.input_tokens)
+    o.opt_int("outputTokens", m.output_tokens)
+    o.opt_int("cacheReadInputTokens", m.cache_read_input_tokens)
+    o.opt_int("cacheCreationInputTokens", m.cache_creation_input_tokens)
+    o.opt_num("cacheHitRate", m.cache_hit_rate)
+    o.opt_str("profileId", m.profile_id)
+    o.opt_strings("envelopeViolations", m.envelope_violations)
+    o.opt_str("routeKind", m.route_kind)
+    o.opt_str("routeGroupId", m.route_group_id)
+    o.opt_int("routeAttempt", m.route_attempt)
+    o.opt_str("routeRefusedBucket", m.route_refused_bucket)
+    o.opt_int("reasoningOutputTokens", m.reasoning_output_tokens)
+    o.opt_str("fallbackFromModel", m.fallback_from_model)
+    o.finish()
+}
+
+/// `JSON.stringify(log)` for a log read from SQLite (src/telemetry/sqlite.ts:305).
+pub fn DiagnosticLog.to_json(l: DiagnosticLog) -> str {
+    let o = JsonObject {}
+    o.int("timestamp", l.timestamp)
+    o.str("level", l.level)
+    o.str("category", l.category)
+    o.opt_str("requestId", l.request_id)
+    o.str("message", l.message)
+    o.finish()
+}
+
+/// `JSON.stringify(log)` for a log held in memory: `{ ...entry, timestamp }`,
+/// where every caller builds `entry` as `{ level, category, message,
+/// requestId }` (src/telemetry/logStore.ts:57).
+pub fn DiagnosticLog.to_json_memory(l: DiagnosticLog) -> str {
+    let o = JsonObject {}
+    o.str("level", l.level)
+    o.str("category", l.category)
+    o.str("message", l.message)
+    o.opt_str("requestId", l.request_id)
+    o.int("timestamp", l.timestamp)
+    o.finish()
+}
+
+/// `JSON.stringify(describe())`: `{ kind, held, capacity, oldestTimestamp }`
+/// for memory (src/telemetry/store.ts:60) and `{ kind, held, retentionDays,
+/// dbPath, dbBytes, oldestTimestamp }` for SQLite (src/telemetry/sqlite.ts:183).
+pub fn TelemetryRetention.to_json(r: TelemetryRetention) -> str {
+    let o = JsonObject {}
+    o.str("kind", r.kind)
+    o.int("held", r.held)
+    o.opt_int("capacity", r.capacity)
+    if r.retention_days is .Some(days) {
+        if js_json(days) is .Some(text) {
+            o.key("retentionDays")
+            o.out.push(text)
+        }
+    }
+    o.opt_str("dbPath", r.db_path)
+    if r.db_bytes is .Some(n) {
+        o.int("dbBytes", n.to_i64())
+    }
+    o.key("oldestTimestamp")
+    match r.oldest_timestamp {
+        .Some(t) => o.out.push("$t")
+        .None => o.out.push("null")
+    }
+    o.finish()
+}
+
+/// `JSON.stringify` of a configuration value; `.None` for `undefined`.
+priv fn js_json(v: blood_meridian.config.JsValue) -> Option<str> {
+    match v {
+        .Undefined => .None
+        .Null => .Some("null")
+        .Bool(b) => .Some(if b { "true" } else { "false" })
+        .Num(n) => .Some(if n.is_nan() || n.is_infinite() { "null" } else { blood_meridian.config.js_number_string(n) })
+        .Str(s) => .Some(json_string(s))
+        .Json(j) => .Some("$j")
+    }
+}

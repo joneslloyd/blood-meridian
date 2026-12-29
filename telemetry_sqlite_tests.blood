@@ -1,0 +1,243 @@
+namespace blood_meridian.telemetry
+
+// The SQLite stores against src/telemetry/sqlite.ts, on databases in a
+// temporary directory. The differential checks against upstream's own code
+// are in telemetry_parity_tests.blood.
+
+priv fn rv(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(n) => "i:$n"
+        .Real(x) => "r:$x"
+        .Text(b) => "t:${std.text.from_utf8_lossy(b)}"
+        .Blob(b) => "b:${b.len()}"
+    }
+}
+
+/// Runs `sql` on its own connection to `path`.
+priv fn raw_exec(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    let r = try db.exec(sql)
+    bsqlite.Database.close(move db)
+    let _ = r?
+}
+
+/// How many rows `sql` returns on a read-only connection to `path`.
+priv fn raw_rows(path: str, sql: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    let r = try db.query(sql)
+    bsqlite.Database.close(move db)
+    r?.len()
+}
+
+priv fn days(n: f64) -> blood_meridian.config.JsValue {
+    .Num(n)
+}
+
+priv fn full_metric(id: str, ts: i64) -> RequestMetric {
+    RequestMetric {
+        request_id: id.clone(),
+        timestamp: ts,
+        adapter: .Some("opencode"),
+        model: "claude-sonnet-5-5",
+        request_model: .Some("sonnet"),
+        mode: "stream",
+        is_resume: true,
+        lineage_type: .Some("continuation"),
+        has_deferred_tools: .Some(false),
+        tool_count: .Some(9),
+        discovered_tools: .Some(["Read", "café ☕"]),
+        sdk_session_id: .Some("sdk-1"),
+        status: 200,
+        queue_wait_ms: 1.5,
+        session_queue_wait_ms: .Some(0.25),
+        proxy_overhead_ms: 3.75,
+        ttfb_ms: .Some(121.5),
+        upstream_duration_ms: 950.0,
+        total_duration_ms: 955.125,
+        content_blocks: 2,
+        text_events: 10,
+        input_tokens: .Some(1234),
+        cache_hit_rate: .Some(0.83),
+        profile_id: .Some("profile-a"),
+        envelope_violations: .Some(["missing_y"]),
+        route_attempt: .Some(1),
+    }
+}
+
+test "busy retry waits at most BUSY_TIMEOUT_MS in total" {
+    let n = busy_retry_count()
+    let total: i64 = 0
+    for i in 0..n {
+        total += busy_backoff_ms(i)
+    }
+    assert total <= BUSY_TIMEOUT_MS
+    assert total + busy_backoff_ms(n) > BUSY_TIMEOUT_MS
+    assert busy_backoff_ms(0) == 1 && busy_backoff_ms(6) == 64 && busy_backoff_ms(20) == 64
+}
+
+test "retention days follow JavaScript's Number()" {
+    assert retention_ms_of(days(7.0)) == 604_800_000.0
+    assert retention_ms_of(.Str("2")) == 172_800_000.0
+    assert retention_ms_of(.Str("")) == 0.0
+    assert retention_ms_of(.Null) == 0.0
+    assert retention_ms_of(.Bool(true)) == 86_400_000.0
+    assert retention_ms_of(.Str("x")).is_nan()
+    assert retention_ms_of(.Undefined).is_nan()
+    assert rv(number_val(std.f64.NAN)) == "NULL"
+    assert rv(number_val(5.0)) == "i:5"
+    assert rv(number_val(5.5)) == "r:5.5"
+}
+
+test "getRecent builds upstream's WHERE clause in parameter order" {
+    let (a, pa) = recent_metrics_sql(RecentQuery {})
+    assert a == "SELECT * FROM metrics  ORDER BY timestamp DESC, id DESC LIMIT ?"
+    assert pa.len() == 1 && rv(pa[0]) == "i:50"
+    let (b, pb) = recent_metrics_sql(RecentQuery { limit: 5, since: .Some(1), until: .Some(2), model: .Some("m") })
+    assert b == "SELECT * FROM metrics WHERE timestamp >= ? AND timestamp < ? AND model = ? ORDER BY timestamp DESC, id DESC LIMIT ?"
+    assert pb.len() == 4
+    let (c, _) = recent_logs_sql(LogQuery { category: .Some("") })
+    assert c == "SELECT * FROM diagnostic_logs WHERE category = ? ORDER BY timestamp DESC, id DESC LIMIT ?"
+}
+
+test "metric params follow record()'s null and JSON rules" {
+    let p = metric_params(full_metric("r", 5))
+    assert p.len() == 42
+    assert rv(p[11]) == "i:0"
+    assert rv(p[14]) == "t:[\"Read\",\"café ☕\"]"
+    assert rv(p[21]) == "r:0.0"
+    assert rv(p[35]) == "t:[\"missing_y\"]"
+    let bare = metric_params(RequestMetric { request_id: "x", timestamp: 1, model: "m", mode: "stream", status: 200, discovered_tools: .Some([]), envelope_violations: .Some([]) })
+    assert rv(bare[11]) == "NULL"
+    assert rv(bare[14]) == "t:[]"
+    assert rv(bare[35]) == "NULL"
+}
+
+test "a fresh database: schema, round trip, filters and describe" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bm-telemetry")?
+        let path = std.path.join(t.path(), "telemetry.db")
+        defer std.test.TempDir.close_quiet(move t)
+        let s = SqliteStores.open(path, days(7.0))?
+        let now = now_ms()
+        s.record(full_metric("a", now - 3000))
+        s.record(RequestMetric { model: "claude-opus-5-5", ..full_metric("b", now - 2000) })
+        s.record(RequestMetric { error: .Some("overloaded"), ..full_metric("c", now - 1000) })
+        assert s.size() == 3
+        let rows = s.get_recent(RecentQuery {})
+        assert rows.len() == 3
+        assert rows[0].request_id == "c" && rows[2].request_id == "a"
+        let a = rows[2]
+        let want = RequestMetric { sdk_queue_wait_ms: .Some(0.0), ..full_metric("a", now - 3000) }
+        assert a == want
+        assert s.get_recent(RecentQuery { model: .Some("claude-opus-5-5") }).len() == 1
+        assert s.get_recent(RecentQuery { since: .Some(now - 2000), until: .Some(now - 1000) }).len() == 1
+        // getLastForSession skips the errored row.
+        assert s.get_last_for_session("sdk-1").map({ move m => m.request_id }) == .Some("b")
+        let d = s.describe()
+        assert d.kind == "sqlite" && d.held == 3 && d.oldest_timestamp == .Some(now - 3000)
+        assert d.db_path == .Some(path.clone()) && d.retention_days == .Some(days(7.0))
+        assert (d.db_bytes ?? 0) > 0
+        s.log("info", "session", "hello", .Some("req-1"))
+        s.log("warn", "lineage", "diverged", .None)
+        let logs = s.get_recent_logs(LogQuery {})
+        assert logs.len() == 2 && logs[0].message == "diverged" && logs[0].request_id == .None
+        assert s.get_recent_logs(LogQuery { category: .Some("session") })[0].request_id == .Some("req-1")
+        s.clear_logs()
+        assert s.get_recent_logs(LogQuery {}).is_empty()
+        s.clear()
+        assert s.size() == 0
+        s.close()
+        // A second open finds the tables and reruns the migrations harmlessly.
+        let again = SqliteStores.open(path, days(7.0))?
+        assert again.size() == 0
+        again.close()
+    }
+}
+
+test "cleanup deletes rows older than the retention window" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bm-telemetry")?
+        let path = std.path.join(t.path(), "telemetry.db")
+        defer std.test.TempDir.close_quiet(move t)
+        let s = SqliteStores.open(path, days(1.0))?
+        let now = now_ms()
+        s.record(full_metric("old", now - 2 * 86_400_000))
+        s.record(full_metric("new", now))
+        s.cleanup()
+        let rows = s.get_recent(RecentQuery {})
+        assert rows.len() == 1 && rows[0].request_id == "new"
+        s.close()
+    }
+}
+
+test "an unparsable discovered_tools empties getRecent, as JSON.parse throwing does" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bm-telemetry")?
+        let path = std.path.join(t.path(), "telemetry.db")
+        defer std.test.TempDir.close_quiet(move t)
+        let s = SqliteStores.open(path, days(7.0))?
+        s.record(full_metric("a", 1))
+        s.close()
+        raw_exec(path, "UPDATE metrics SET discovered_tools = '[oops', envelope_violations = 'nope'")?
+        let s2 = SqliteStores.open(path, days(7.0))?
+        assert s2.get_recent(RecentQuery {}).is_empty()
+        assert s2.get_last_for_session("sdk-1").is_none()
+        assert s2.size() == 1
+        s2.close()
+    }
+}
+
+test "an old database gains the migrated columns" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bm-telemetry")?
+        let path = std.path.join(t.path(), "old.db")
+        defer std.test.TempDir.close_quiet(move t)
+        raw_exec(path, "CREATE TABLE metrics (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, timestamp INTEGER NOT NULL, adapter TEXT, model TEXT NOT NULL, request_model TEXT, mode TEXT NOT NULL, is_resume INTEGER NOT NULL, is_passthrough INTEGER NOT NULL, lineage_type TEXT, has_deferred_tools INTEGER, deferred_tool_count INTEGER, tool_count INTEGER, discovered_tools TEXT, session_discovered_count INTEGER, message_count INTEGER, sdk_session_id TEXT, status INTEGER NOT NULL, queue_wait_ms REAL NOT NULL, proxy_overhead_ms REAL NOT NULL, ttfb_ms REAL, upstream_duration_ms REAL NOT NULL, total_duration_ms REAL NOT NULL, content_blocks INTEGER NOT NULL, text_events INTEGER NOT NULL, error TEXT, input_tokens INTEGER, output_tokens INTEGER, cache_read_input_tokens INTEGER, cache_creation_input_tokens INTEGER, cache_hit_rate REAL)")?
+        raw_exec(path, "INSERT INTO metrics (request_id, timestamp, model, mode, is_resume, is_passthrough, status, queue_wait_ms, proxy_overhead_ms, upstream_duration_ms, total_duration_ms, content_blocks, text_events) VALUES ('old-1', 5, 'claude-3', 'stream', 0, 0, 200, 1, 2, 3, 4, 1, 1)")?
+        let s = SqliteStores.open(path, days(7.0))?
+        s.record(full_metric("new-1", 6))
+        let rows = s.get_recent(RecentQuery {})
+        assert rows.len() == 2
+        assert rows[0].profile_id == .Some("profile-a")
+        assert rows[1].request_id == "old-1" && rows[1].session_queue_wait_ms == .Some(0.0) && rows[1].profile_id == .None
+        s.close()
+        assert raw_rows(path, "PRAGMA table_info(metrics)")? == 43
+    }
+}
+
+test "opening fails like libsql when the directory is missing" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bm-telemetry")?
+        let path = std.path.join(t.path(), "missing/telemetry.db")
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let r = try SqliteStores.open(path, days(7.0))
+        match move r {
+            .Ok(s) => {
+                s.close()
+                assert false
+            }
+            .Err(e) => assert e.reason == cant_open_reason(path)
+        }
+        assert !std.sys.Fs.exists(std.path.join(dir, "missing"))?
+        let r2 = try SqliteStores.open(dir, days(7.0))
+        match move r2 {
+            .Ok(s) => {
+                s.close()
+                assert false
+            }
+            .Err(e) => assert e.reason == cant_open_reason(dir)
+        }
+    }
+}
+
+test "an empty path is a private database, as under libsql" {
+    provide { std.sys.Host } {
+        let s = SqliteStores.open("", days(7.0))?
+        s.record(full_metric("a", 1))
+        assert s.size() == 1
+        assert s.describe().db_bytes == .None
+        s.close()
+    }
+}
