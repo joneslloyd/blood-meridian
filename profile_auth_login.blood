@@ -1,0 +1,933 @@
+namespace blood_meridian.auth
+
+// OAuth login: the PKCE flow and code exchange shared by
+// `meridian profile login --headless` and the browser routes
+// (src/proxy/profileCli.ts:41-448), and the browser login registry behind
+// `POST /profiles/login/start`, `GET /callback`, `GET /profiles/login/status`
+// and `POST /profiles/login/complete` (src/proxy/profileLogin.ts).
+
+/// `OAUTH_REDIRECT_URI` (profileCli.ts:44): Anthropic's code-display page.
+pub const OAUTH_REDIRECT_URI: str = "https://platform.claude.com/oauth/code/callback"
+
+/// `OAUTH_LOOPBACK_CALLBACK_PATH` (profileCli.ts:56).
+pub const OAUTH_LOOPBACK_CALLBACK_PATH: str = "/callback"
+
+/// `OAUTH_SCOPES` (profileCli.ts:57).
+pub const OAUTH_SCOPES: [str; 6] = ["org:create_api_key", "user:profile", "user:inference", "user:sessions:claude_code", "user:mcp_servers", "user:file_upload"]
+
+pub fn oauth_scopes() -> Vec<str> {
+    let out: Vec<str> = []
+    for s in OAUTH_SCOPES {
+        out.push(s.clone())
+    }
+    out
+}
+
+/// `isValidProfileId` (profileCli.ts:81): letters, digits, `_` and `-`.
+pub fn is_valid_profile_id(id: str) -> bool {
+    if id.is_empty() {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// `profileConfigDirFor` (profileCli.ts:96).
+pub fn profile_config_dir_for(config_dir: str, id: str) -> str {
+    std.path.join(std.path.join(config_dir, "profiles"), id)
+}
+
+// --- PKCE and URLs ---------------------------------------------------------
+
+/// `OAuthPkce` (profileCli.ts:145).
+@derive(Eq, Show)
+pub struct OAuthPkce {
+    pub code_verifier: str
+    pub code_challenge: str
+    pub state: str
+}
+
+pub fn base64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+/// `createOAuthPkce` (profileCli.ts:151): a 32-byte verifier, its SHA-256
+/// challenge, and a 32-byte state, all base64url.
+pub fn create_oauth_pkce() -> OAuthPkce needs { AuthClock } {
+    let verifier = base64url(AuthClock.random_bytes(32).view_of())
+    let challenge = base64url(std.crypto.sha256(std.bytes.of_str(verifier)))
+    let state = base64url(AuthClock.random_bytes(32).view_of())
+    OAuthPkce { code_verifier: verifier, code_challenge: challenge, state }
+}
+
+/// The application/x-www-form-urlencoded byte serializer URLSearchParams
+/// uses: `*-._` and alphanumerics kept, space as `+`, the rest `%XX`.
+pub fn form_encode(s: str) -> str {
+    let out: str = ""
+    let hex: [u8; 16] = b"0123456789ABCDEF"
+    let bytes = std.bytes.of_str(s)
+    let buf: Vec<u8> = []
+    for b in bytes {
+        let keep = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '*' || b == '-' || b == '.' || b == '_'
+        if keep {
+            buf.push(b)
+        } else if b == ' ' {
+            buf.push('+')
+        } else {
+            buf.push('%')
+            buf.push(hex[(b >> 4).to_u64()])
+            buf.push(hex[(b & 15).to_u64()])
+        }
+    }
+    out.push(std.text.from_utf8_lossy(buf.view_of()))
+    out
+}
+
+/// `encodeURIComponent`.
+pub fn encode_uri_component(s: str) -> str {
+    let hex: [u8; 16] = b"0123456789ABCDEF"
+    let buf: Vec<u8> = []
+    for b in std.bytes.of_str(s) {
+        let keep = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')'
+        if keep {
+            buf.push(b)
+        } else {
+            buf.push('%')
+            buf.push(hex[(b >> 4).to_u64()])
+            buf.push(hex[(b & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// `buildAuthorizeUrl` (profileCli.ts:175): one PKCE challenge and one
+/// redirect_uri. `code=true` is sent in both modes; the redirect alone
+/// decides whether Anthropic displays the code.
+pub fn build_authorize_url(authorize_url: str, code_challenge: str, state: str, redirect_uri: str, scopes: Option<Vec<str>>) -> str {
+    let scope = std.text.join(scopes ?? oauth_scopes(), " ")
+    let params: Vec<(str, str)> = [
+        ("code", "true"),
+        ("client_id", OAUTH_CLIENT_ID),
+        ("response_type", "code"),
+        ("redirect_uri", redirect_uri.clone()),
+        ("scope", scope),
+        ("code_challenge", code_challenge.clone()),
+        ("code_challenge_method", "S256"),
+        ("state", state.clone()),
+    ]
+    let out = authorize_url.clone()
+    for i in 0..params.len() {
+        out.push(if i == 0 { "?" } else { "&" })
+        out.push(form_encode(params[i].0))
+        out.push("=")
+        out.push(form_encode(params[i].1))
+    }
+    out
+}
+
+/// `ManualOAuthSession` (profileCli.ts:110).
+@derive(Eq, Show)
+pub struct ManualOAuthSession {
+    pub authorize_url: str
+    pub code_verifier: str
+    pub state: str
+}
+
+/// `createManualOAuthSession` (profileCli.ts:193).
+pub fn create_manual_oauth_session(endpoints: AuthEndpoints, scopes: Option<Vec<str>>) -> ManualOAuthSession needs { AuthClock } {
+    let pkce = create_oauth_pkce()
+    ManualOAuthSession {
+        authorize_url: build_authorize_url(endpoints.authorize_url, pkce.code_challenge, pkce.state, OAUTH_REDIRECT_URI, scopes),
+        code_verifier: pkce.code_verifier,
+        state: pkce.state,
+    }
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10)
+    }
+    .None
+}
+
+/// URLSearchParams' percent-decoding of one name or value: `+` is a space,
+/// a `%XX` with two hex digits is that byte, anything else is kept.
+pub fn form_decode(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '+' {
+            out.push(' ')
+            i += 1
+            continue
+        }
+        if c == '%' && i + 2 < s.len() {
+            if hex_digit(s.byte(i + 1)) is .Some(hi) && hex_digit(s.byte(i + 2)) is .Some(lo) {
+                out.push(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `new URLSearchParams(query).get(key)`: the first value of `key`.
+pub fn form_get(query: str, key: str) -> Option<str> {
+    let q: str = if query.starts_with("?") { query[1..].clone() } else { query.clone() }
+    for pair in q.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let at = pair.find("=") ?? pair.len()
+        let name = form_decode(pair[0..at].clone())
+        if name == key {
+            let value: str = if at < pair.len() { pair[at + 1..].clone() } else { "" }
+            return .Some(form_decode(value))
+        }
+    }
+    .None
+}
+
+/// `new URL(s)`, or `.None` where it throws.
+pub fn parse_url_opt(s: str) -> Option<std.url.Url> {
+    let u = std.url.parse(s) catch {
+        std.Malformed { .. } => { return .None },
+    }
+    .Some(u)
+}
+
+/// `url.hostname`: the host without the port, IPv6 keeping its brackets.
+pub fn url_hostname(u: std.url.Url) -> str {
+    u.host.clone()
+}
+
+/// A parsed authorization code and the state it came with.
+@derive(Eq, Show)
+pub struct ParsedAuthorizationCode {
+    pub code: str
+    pub state: Option<str>
+}
+
+/// `parseAuthorizationCodeInput` (profileCli.ts:207): a bare code, a
+/// `code#state` paste, a `code&state=...` paste, or a whole callback URL.
+pub fn parse_authorization_code_input(input: str) -> Option<ParsedAuthorizationCode> {
+    let trimmed = blood_meridian.config.js_trim(input)
+    if trimmed.is_empty() {
+        return .None
+    }
+    if parse_url_opt(trimmed) is .Some(url) {
+        let hash = url.fragment.clone() ?? ""
+        let query = url.query.clone() ?? ""
+        let code = blood_meridian.config.first_some(form_get(query, "code"), form_get(hash, "code"))
+        let state = blood_meridian.config.first_some(form_get(query, "state"), form_get(hash, "state"))
+        let .Some(c) = code else { return .None }
+        if c.is_empty() {
+            return .None
+        }
+        return .Some(ParsedAuthorizationCode { code: c, state })
+    }
+    let parts = trimmed.split("#")
+    let code_part = parts[0].clone()
+    if code_part.is_empty() {
+        return .None
+    }
+    let hash_state: Option<str> = if parts.len() > 1 { .Some(blood_meridian.config.js_trim(parts[1])) } else { .None }
+    let amp_state: Option<str> = if code_part.contains("&") {
+        let at = code_part.find("&") ?? 0
+        form_get(code_part[at + 1..].clone(), "state")
+    } else {
+        .None
+    }
+    let first = code_part.split("&")[0].clone()
+    let code = blood_meridian.config.js_trim(first)
+    if code.is_empty() {
+        return .None
+    }
+    .Some(ParsedAuthorizationCode { code, state: blood_meridian.config.first_some(amp_state, hash_state) })
+}
+
+// --- Exchanging a code ---------------------------------------------------------
+
+/// `OAuthExchangeFailureReason` (profileCli.ts:334).
+@derive(Copy, Eq, Show)
+pub enum ExchangeFailure {
+    StateMismatch
+    RequestFailed
+    HttpError
+    InvalidResponse
+    MissingTokens
+    WriteFailed
+}
+
+/// `OAuthExchangeResult` (profileCli.ts:342).
+@derive(Eq, Show)
+pub enum ExchangeResult {
+    Ok
+    Failed { reason: ExchangeFailure, status: Option<u64> = .None, detail: Option<str> = .None }
+}
+
+/// `OAuthExchangeParams` (profileCli.ts:346).
+@derive(Eq, Show)
+pub struct ExchangeParams {
+    pub code: str
+    pub returned_state: Option<str> = .None
+    pub session_state: str
+    pub code_verifier: str
+    pub claude_config_dir: str
+    pub redirect_uri: Option<str> = .None
+    pub scopes: Option<Vec<str>> = .None
+}
+
+/// The body of an `authorization_code` grant (profileCli.ts:396).
+pub fn authorization_grant_body(p: ExchangeParams) -> str {
+    blood_meridian.routing.js_stringify(.Obj([
+        ("grant_type", .Str("authorization_code")),
+        ("client_id", .Str(OAUTH_CLIENT_ID)),
+        ("code", .Str(p.code.clone())),
+        ("redirect_uri", .Str(p.redirect_uri.clone() ?? OAUTH_REDIRECT_URI)),
+        ("code_verifier", .Str(p.code_verifier.clone())),
+        ("state", .Str(p.returned_state.clone() ?? p.session_state.clone())),
+    ]), 0)
+}
+
+/// The first `n` UTF-16 code units, as `String.prototype.slice(0, n)`.
+pub fn js_slice_prefix(s: str, n: u64) -> str {
+    let units: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let w: u64 = if c >= 0x10000 { 2 } else { 1 }
+        if units + w > n {
+            break
+        }
+        units += w
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    s[0..at].clone()
+}
+
+/// `buildLoginCredentials` (profileCli.ts:306): the record a login writes.
+/// Plan fields only when known; a null seat is not written.
+pub fn build_login_credentials(token_data: blood_meridian.routing.Js, plan: PlanFields, now: f64) -> blood_meridian.routing.Js {
+    let deadline: Option<f64> = match jg(token_data, "refresh_token_expires_at") {
+        .Some(.Null) | .None => match jg(token_data, "refresh_token_expires_in") {
+            .Some(.Num(n)) if n > 0.0 => .Some(now + n * 1000.0),
+            _ => .None,
+        },
+        .Some(.Num(n)) => .Some(n),
+        _ => .None,
+    }
+    let refresh_deadline: Option<f64> = match deadline {
+        .Some(d) if d.is_finite() && d > now && d <= 8.64e15 => .Some(d),
+        _ => .None,
+    }
+    let expires_at: blood_meridian.routing.Js = match jg(token_data, "expires_at") {
+        .Some(.Null) | .None => {
+            let secs: f64 = match jg(token_data, "expires_in") {
+                .Some(.Null) | .None => 28_800.0,
+                .Some(v) => js_to_number(v),
+            }
+            .Num(now + secs * 1000.0)
+        },
+        .Some(v) => v,
+    }
+    let fields: Vec<(str, blood_meridian.routing.Js)> = [
+        ("accessToken", jg(token_data, "access_token") ?? .Null),
+        ("refreshToken", jg(token_data, "refresh_token") ?? .Null),
+        ("expiresAt", expires_at),
+    ]
+    if refresh_deadline is .Some(d) {
+        fields.push(("refreshTokenExpiresAt", .Num(d)))
+    }
+    let scopes: blood_meridian.routing.Js = match jg(token_data, "scope") {
+        .Some(.Str(s)) => {
+            let kept: Vec<str> = []
+            for part in s.split(" ") {
+                if !part.is_empty() {
+                    kept.push(part.clone())
+                }
+            }
+            str_array(kept)
+        },
+        _ => str_array(oauth_scopes()),
+    }
+    fields.push(("scopes", scopes))
+    if plan.subscription_type is .Some(s) {
+        fields.push(("subscriptionType", .Str(s.clone())))
+    }
+    if plan.rate_limit_tier is .Some(r) {
+        fields.push(("rateLimitTier", r.clone()))
+    }
+    if plan.seat_tier is .Some(t) && t.truthy() {
+        fields.push(("seatTier", t.clone()))
+    }
+    .Obj([("claudeAiOauth", .Obj(fields))])
+}
+
+/// `exchangeAuthorizationCodeForCredentials` (profileCli.ts:385): the one
+/// implementation behind the CLI's paste prompt and the browser routes.
+pub fn exchange_authorization_code(params: ExchangeParams, cfg: AuthConfig, mut st: AuthState) -> ExchangeResult needs { AuthNet, AuthLog, AuthClock, CredentialIo, std.sys.Fs, std.sys.Clock } {
+    if params.returned_state is .Some(r) && !r.is_empty() && r != params.session_state {
+        return .Failed { reason: .StateMismatch }
+    }
+    let req = NetRequest {
+        method: "POST",
+        url: cfg.endpoints.token_url.clone(),
+        headers: [("Content-Type", "application/json")],
+        body: .Some(authorization_grant_body(params)),
+        timeout_ms: 30_000,
+    }
+    let resp = AuthNet.send(req) catch {
+        NetError { message } => { return .Failed { reason: .RequestFailed, detail: .Some(message.clone()) } },
+    }
+    if !resp.ok() {
+        let detail = js_slice_prefix(resp.body, 300)
+        return .Failed { reason: .HttpError, status: .Some(resp.status), detail: if detail.is_empty() { .None } else { .Some(detail) } }
+    }
+    let token_data = blood_meridian.routing.js_parse(resp.body) catch {
+        blood_meridian.routing.JsonSyntaxError { message } => { return .Failed { reason: .InvalidResponse, detail: .Some(message.clone()) } },
+    }
+    claude_log("auth.token_discovered", [("fields", str_array(auth_field_paths(token_data))), ("payload", describe_auth_fields(token_data))])
+    let access = blood_meridian.routing.Js.get(token_data, "access_token")
+    let refresh = blood_meridian.routing.Js.get(token_data, "refresh_token")
+    if !(access is .Some(a) && a.truthy()) || !(refresh is .Some(r) && r.truthy()) {
+        return .Failed { reason: .MissingTokens }
+    }
+    let plan = fetch_oauth_plan_fields(blood_meridian.routing.Js.str_of(access) ?? "", cfg.endpoints)
+    let store = cfg.store(.Some(params.claude_config_dir.clone()))
+    let data_fields = obj_fields(.Some(token_data.clone()))
+    let scope: Option<blood_meridian.routing.Js> = match blood_meridian.routing.Js.get(token_data, "scope") {
+        .Some(.Null) | .None => match params.scopes {
+            .Some(ss) => .Some(.Str(std.text.join(ss, " "))),
+            .None => .None,
+        },
+        .Some(v) => .Some(v),
+    }
+    match scope {
+        .Some(s) => blood_meridian.routing.js_set(mut data_fields, "scope", s),
+        .None => blood_meridian.routing.js_delete(mut data_fields, "scope"),
+    }
+    let credentials = build_login_credentials(.Obj(data_fields), plan, AuthClock.now_ms())
+    let oauth = oauth_of(.Some(credentials.clone())) ?? .Null
+    claude_log("auth.credentials_built", [("fields", str_array(auth_field_paths(oauth))), ("payload", describe_auth_fields(oauth))])
+    let written = guarded_write(store, credentials, cfg, mut st)
+    if !written {
+        return .Failed { reason: .WriteFailed }
+    }
+    let _ = note_auth_login(mut st.lifecycle, store.refresh_key,
+        blood_meridian.routing.Js.num_of(blood_meridian.routing.Js.get(oauth, "refreshTokenExpiresAt")),
+        blood_meridian.routing.Js.str_of(blood_meridian.routing.Js.get(oauth, "refreshToken")))
+    .Ok
+}
+
+// --- The browser login registry (profileLogin.ts) ------------------------------
+
+/// `LOGIN_TTL_MS`, `LOGIN_RESULT_TTL_MS` (profileLogin.ts:50-58).
+pub const LOGIN_TTL_MS: f64 = 600_000.0
+pub const LOGIN_RESULT_TTL_MS: f64 = 300_000.0
+
+@derive(Eq, Show)
+pub struct PendingLogin {
+    pub profile_id: str
+    pub claude_config_dir: str
+    pub code_verifier: str
+    pub state: str
+    pub expires_at: f64
+    pub loopback_redirect_uri: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct FinishedLogin {
+    pub profile_id: str
+    pub completed: bool
+    pub expires_at: f64
+    pub failure: Option<(str, str)> = .None
+}
+
+/// The module maps of profileLogin.ts:94-108.
+@derive(Eq, Show)
+pub struct LoginRegistry {
+    priv pending: Vec<(str, PendingLogin)> = []
+    priv exchanging: Vec<(str, str)> = []
+    priv by_state: Vec<(str, str)> = []
+    priv finished: Vec<(str, FinishedLogin)> = []
+}
+
+pub fn LoginRegistry.pending_count(r: LoginRegistry) -> u64 {
+    r.pending.len()
+}
+
+priv fn prune_logins(mut r: LoginRegistry, now: f64) {
+    let expired: Vec<str> = []
+    for p in r.pending {
+        if p.1.expires_at <= now {
+            expired.push(p.1.state.clone())
+        }
+    }
+    r.pending.retain { p => p.1.expires_at > now }
+    r.by_state.retain { s => !expired.contains(s.0) }
+    r.finished.retain { f => f.1.expires_at > now }
+}
+
+priv fn consume_login(mut r: LoginRegistry, login_id: str) -> Option<PendingLogin> {
+    let .Some(pending) = kv_get(r.pending, login_id) else { return .None }
+    kv_del(mut r.pending, login_id)
+    kv_del(mut r.by_state, pending.state)
+    kv_put(mut r.exchanging, login_id, pending.profile_id.clone())
+    .Some(pending)
+}
+
+priv fn restore_login(mut r: LoginRegistry, login_id: str, pending: PendingLogin) {
+    kv_del(mut r.exchanging, login_id)
+    kv_put(mut r.pending, login_id, pending.clone())
+    kv_put(mut r.by_state, pending.state, login_id.clone())
+}
+
+priv fn finish_login(mut r: LoginRegistry, login_id: str, profile_id: str, now: f64, failure: Option<LoginFailure>) {
+    kv_del(mut r.exchanging, login_id)
+    let f: Option<(str, str)> = match failure {
+        .Some(x) => .Some((x.code.clone(), x.message.clone())),
+        .None => .None,
+    }
+    kv_put(mut r.finished, login_id, FinishedLogin { profile_id: profile_id.clone(), completed: failure.is_none(), expires_at: now + LOGIN_RESULT_TTL_MS, failure: f })
+}
+
+/// `LoginFailure` (profileLogin.ts:124).
+@derive(Eq, Show)
+pub struct LoginFailure {
+    pub code: str
+    pub status: u64
+    pub message: str
+    pub retryable: bool = false
+}
+
+pub fn LoginFailure.to_js(f: LoginFailure) -> blood_meridian.routing.Js {
+    let fields: Vec<(str, blood_meridian.routing.Js)> = [
+        ("ok", .Bool(false)),
+        ("code", .Str(f.code.clone())),
+        ("status", .Num(f.status.to_f64())),
+    ]
+    if f.retryable {
+        fields.push(("retryable", .Bool(true)))
+    }
+    fields.push(("message", .Str(f.message.clone())))
+    .Obj(fields)
+}
+
+/// `StartLoginSuccess` (profileLogin.ts:143).
+@derive(Eq, Show)
+pub struct StartLoginSuccess {
+    pub profile_id: str
+    pub login_id: str
+    /// `"redirect"` or `"paste"`.
+    pub mode: str
+    pub authorize_url: str
+    pub paste_authorize_url: str
+    pub loopback_authorize_url: Option<str> = .None
+    pub loopback_probe_url: Option<str> = .None
+    pub expires_at: f64
+}
+
+pub fn StartLoginSuccess.to_js(s: StartLoginSuccess) -> blood_meridian.routing.Js {
+    let fields: Vec<(str, blood_meridian.routing.Js)> = [
+        ("ok", .Bool(true)),
+        ("profileId", .Str(s.profile_id.clone())),
+        ("loginId", .Str(s.login_id.clone())),
+        ("mode", .Str(s.mode.clone())),
+        ("authorizeUrl", .Str(s.authorize_url.clone())),
+        ("pasteAuthorizeUrl", .Str(s.paste_authorize_url.clone())),
+    ]
+    if s.loopback_authorize_url is .Some(u) {
+        fields.push(("loopbackAuthorizeUrl", .Str(u.clone())))
+    }
+    if s.loopback_probe_url is .Some(u) {
+        fields.push(("loopbackProbeUrl", .Str(u.clone())))
+    }
+    fields.push(("expiresAt", .Num(s.expires_at)))
+    .Obj(fields)
+}
+
+/// `LOOPBACK_HOSTNAMES` (profileLogin.ts:67).
+priv fn loopback_hostname(h: str) -> bool {
+    h == "localhost" || h == "127.0.0.1"
+}
+
+/// `resolveLoopbackRedirectUri` (profileLogin.ts:283): rebuilt from the
+/// parsed `Host`, never echoed, and always spelled `localhost`.
+pub fn resolve_loopback_redirect_uri(host_header: Option<str>) -> Option<str> {
+    let .Some(h) = host_header else { return .None }
+    if h.is_empty() {
+        return .None
+    }
+    let .Some(u) = parse_url_opt("http://$h") else { return .None }
+    if !loopback_hostname(u.host) {
+        return .None
+    }
+    let port: str = match u.port {
+        .Some(p) => ":$p",
+        .None => "",
+    }
+    .Some("http://localhost$port$OAUTH_LOOPBACK_CALLBACK_PATH")
+}
+
+/// `loopbackRedirectUriForPort` (profileLogin.ts:314).
+pub fn loopback_redirect_uri_for_port(port: Option<f64>) -> Option<str> {
+    let .Some(p) = port else { return .None }
+    if p == 0.0 || p.floor() != p || p <= 0.0 || p > 65535.0 {
+        return .None
+    }
+    .Some("http://localhost:${p.to_u64()}$OAUTH_LOOPBACK_CALLBACK_PATH")
+}
+
+/// `normalizeClientAddress` (profileLogin.ts:330).
+pub fn normalize_client_address(raw: str) -> str {
+    let addr = blood_meridian.config.js_trim(raw).lower()
+    if addr.is_empty() {
+        return ""
+    }
+    if addr.starts_with("[") {
+        if !addr.contains("]") {
+            return ""
+        }
+        let close = addr.find("]") ?? 0
+        addr = addr[1..close].clone()
+    } else if addr.contains(".") && addr.split(":").len() == 2 {
+        let at = addr.find(":") ?? addr.len()
+        addr = addr[0..at].clone()
+    }
+    if addr.contains("%") {
+        let zone = addr.find("%") ?? addr.len()
+        addr = addr[0..zone].clone()
+    }
+    if addr.starts_with("::ffff:") && addr.contains(".") {
+        addr = addr[7..].clone()
+    }
+    addr
+}
+
+/// `clientIsOnThisHost` (profileLogin.ts:381): the first `X-Forwarded-For`
+/// entry is loopback or one of this machine's addresses (`own_addresses`,
+/// as `networkInterfaces()` reports them).
+pub fn client_is_on_this_host(forwarded_for: Option<str>, own_addresses: [str]) -> bool {
+    let .Some(ff) = forwarded_for else { return false }
+    let first = ff.split(",")[0].clone()
+    if first.is_empty() {
+        return false
+    }
+    let addr = normalize_client_address(first)
+    if addr.is_empty() {
+        return false
+    }
+    if addr == "::1" || addr.starts_with("127.") {
+        return true
+    }
+    for own in own_addresses {
+        if normalize_client_address(own) == addr {
+            return true
+        }
+    }
+    false
+}
+
+/// `isLoopbackCallbackInput` (profileLogin.ts:400).
+pub fn is_loopback_callback_input(input: str) -> bool {
+    let .Some(u) = parse_url_opt(blood_meridian.config.js_trim(input)) else { return false }
+    u.scheme == "http" && loopback_hostname(u.host) && u.path == OAUTH_LOOPBACK_CALLBACK_PATH
+}
+
+/// `StartLoginParams` (profileLogin.ts:181), with the profile list already
+/// made effective and the host's addresses passed in.
+@derive(Eq, Show)
+pub struct StartLoginParams {
+    pub effective: Vec<blood_meridian.routing.ProfileConfig>
+    pub paths: blood_meridian.config.Paths
+    pub profile_id: str
+    pub host_header: Option<str> = .None
+    pub forwarded_for: Option<str> = .None
+    pub server_port: Option<f64> = .None
+    /// `process.env.CLAUDE_CONFIG_DIR`.
+    pub process_claude_config_dir: Option<str> = .None
+    pub own_addresses: Vec<str> = []
+}
+
+/// `readonlyRefusal` (profileLogin.ts:421).
+priv fn readonly_refusal(profile_id: str) -> LoginFailure {
+    LoginFailure {
+        code: "credentials_readonly",
+        status: 409,
+        message: "This Meridian instance runs with MERIDIAN_CREDENTIALS_READONLY=1 and must not write credential files, so it cannot complete a login. Use the instance that owns these credentials, or a terminal on the box that holds them: meridian profile login $profile_id",
+    }
+}
+
+/// `startProfileLogin` (profileLogin.ts:439): every refusal happens here,
+/// before the user is sent to sign in.
+pub fn start_profile_login(params: StartLoginParams, cfg: AuthConfig, mut reg: LoginRegistry) -> Result<StartLoginSuccess, LoginFailure> needs { AuthClock } {
+    let now = AuthClock.now_ms()
+    let profile_id = blood_meridian.config.js_trim(params.profile_id)
+    if profile_id.is_empty() {
+        return .Err(LoginFailure { code: "invalid_request", status: 400, message: "Missing 'profile' in request body" })
+    }
+    if cfg.read_only {
+        return .Err(readonly_refusal(profile_id))
+    }
+    if params.effective.is_empty() {
+        return .Err(LoginFailure { code: "no_profiles", status: 400, message: "No profiles configured" })
+    }
+    let known = false
+    for p in params.effective {
+        if p.id == profile_id {
+            known = true
+        }
+    }
+    if !known {
+        let ids = std.text.join(blood_meridian.routing.profile_ids(params.effective), ", ")
+        return .Err(LoginFailure { code: "unknown_profile", status: 404, message: "Unknown profile: $profile_id. Available: $ids" })
+    }
+    let resolved = blood_meridian.routing.resolve_profile(params.effective, params.paths, .None, .Some(profile_id.clone()), .None, .None, .None).profile
+    if resolved.profile_type != "claude-max" {
+        let hint = if resolved.profile_type == "oauth-token" {
+            "Replace its token instead: meridian profile remove $profile_id && meridian profile add $profile_id --oauth-token"
+        } else {
+            "Edit its API key in ~/.config/meridian/profiles.json instead."
+        }
+        return .Err(LoginFailure {
+            code: "unsupported_profile_type",
+            status: 400,
+            message: "Profile \"$profile_id\" is an ${resolved.profile_type} profile, which has no OAuth login flow. $hint",
+        })
+    }
+    let dir: Option<str> = match resolved.env_var("CLAUDE_CONFIG_DIR") {
+        .Some(d) if !d.is_empty() => .Some(d),
+        _ => match params.process_claude_config_dir {
+            .Some(d) if !d.is_empty() => .Some(d.clone()),
+            _ => .None,
+        },
+    }
+    let .Some(claude_config_dir) = dir else {
+        return .Err(LoginFailure {
+            code: "missing_config_dir",
+            status: 400,
+            message: "Profile \"$profile_id\" has no explicit Claude credential directory. Configure claudeConfigDir or CLAUDE_CONFIG_DIR before using browser login.",
+        })
+    }
+    let pkce = create_oauth_pkce()
+    let certain: Option<str> = match resolve_loopback_redirect_uri(params.host_header) {
+        .Some(u) => .Some(u),
+        .None => if client_is_on_this_host(params.forwarded_for, params.own_addresses) { loopback_redirect_uri_for_port(params.server_port) } else { .None },
+    }
+    let loopback: Option<str> = match certain {
+        .Some(u) => .Some(u.clone()),
+        .None => loopback_redirect_uri_for_port(params.server_port),
+    }
+    let paste_url = build_authorize_url(cfg.endpoints.authorize_url, pkce.code_challenge, pkce.state, OAUTH_REDIRECT_URI, .None)
+    let loopback_url: Option<str> = match loopback {
+        .Some(u) => .Some(build_authorize_url(cfg.endpoints.authorize_url, pkce.code_challenge, pkce.state, u, .None)),
+        .None => .None,
+    }
+    let authorize_url = if certain.is_some() { loopback_url.clone() ?? paste_url.clone() } else { paste_url.clone() }
+    let login_id = base64url(AuthClock.random_bytes(16).view_of())
+    let expires_at = now + LOGIN_TTL_MS
+    prune_logins(mut reg, now)
+    restore_login(mut reg, login_id, PendingLogin {
+        profile_id: profile_id.clone(),
+        claude_config_dir,
+        code_verifier: pkce.code_verifier.clone(),
+        state: pkce.state.clone(),
+        expires_at,
+        loopback_redirect_uri: loopback.clone(),
+    })
+    let probe: Option<str> = match loopback {
+        .Some(u) => match parse_url_opt(u) {
+            .Some(parsed) => .Some("${parsed.origin()}/profiles/login/status?loginId=${encode_uri_component(login_id)}"),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    .Ok(StartLoginSuccess {
+        profile_id,
+        login_id,
+        mode: if certain.is_some() { "redirect" } else { "paste" },
+        authorize_url,
+        paste_authorize_url: paste_url,
+        loopback_authorize_url: loopback_url,
+        loopback_probe_url: probe,
+        expires_at,
+    })
+}
+
+/// `exchangeFailure` (profileLogin.ts:699): the token endpoint's body is
+/// never forwarded to a page.
+pub fn exchange_failure(result: ExchangeResult, profile_id: str) -> LoginFailure {
+    match result {
+        .Failed { reason, status, .. } => match reason {
+            .StateMismatch => LoginFailure { code: "state_mismatch", status: 400, message: "OAuth state did not match this login. Start the login again." },
+            .WriteFailed => LoginFailure { code: "write_failed", status: 500, message: "Signed in, but the credentials for \"$profile_id\" could not be written." },
+            _ => LoginFailure {
+                code: "exchange_failed",
+                status: 502,
+                message: match status {
+                    .Some(s) if s != 0 => "Anthropic rejected the authorization code (HTTP $s). Codes expire quickly — start the login again.",
+                    _ => "Could not reach Anthropic to exchange the authorization code. Start the login again.",
+                },
+            },
+        },
+        .Ok => LoginFailure { code: "exchange_failed", status: 502, message: "" },
+    }
+}
+
+/// `completeProfileLogin` (profileLogin.ts:548): finishes from a paste (a
+/// bare code or the whole callback URL). Answers the profile id.
+pub fn complete_profile_login(login_id: str, input: str, cfg: AuthConfig, mut st: AuthState) -> Result<str, LoginFailure> needs { AuthNet, AuthLog, AuthClock, CredentialIo, std.sys.Fs, std.sys.Clock } {
+    let now = AuthClock.now_ms()
+    prune_logins(mut st.logins, now)
+    let .Some(pending) = kv_get(st.logins.pending, login_id) else {
+        return .Err(LoginFailure { code: "expired_login", status: 410, message: "This login is no longer open — it expired, or it was already completed. Start it again." })
+    }
+    let .Some(parsed) = parse_authorization_code_input(input) else {
+        return .Err(LoginFailure { code: "no_code", status: 400, retryable: true, message: "No authorization code found in that paste. Paste the code Claude showed you, or the whole callback URL." })
+    }
+    let _ = consume_login(mut st.logins, login_id)
+    let redirect: str = match pending.loopback_redirect_uri {
+        .Some(u) if is_loopback_callback_input(input) => u.clone(),
+        _ => OAUTH_REDIRECT_URI,
+    }
+    let result = exchange_authorization_code(ExchangeParams {
+        code: parsed.code,
+        returned_state: parsed.state,
+        session_state: pending.state.clone(),
+        code_verifier: pending.code_verifier.clone(),
+        claude_config_dir: pending.claude_config_dir.clone(),
+        redirect_uri: .Some(redirect),
+    }, cfg, mut st)
+    if result == .Ok {
+        finish_login(mut st.logins, login_id, pending.profile_id, now, .None)
+        return .Ok(pending.profile_id.clone())
+    }
+    if result is .Failed { reason: .StateMismatch, .. } {
+        restore_login(mut st.logins, login_id, pending)
+        return .Err(LoginFailure { code: "state_mismatch", status: 400, retryable: true, message: "OAuth state did not match this login. Paste the code from the tab this login opened." })
+    }
+    let failure = exchange_failure(result, pending.profile_id)
+    finish_login(mut st.logins, login_id, pending.profile_id, now, .Some(failure.clone()))
+    .Err(failure)
+}
+
+/// `CallbackParams` (profileLogin.ts:209).
+@derive(Eq, Show)
+pub struct CallbackParams {
+    pub state: Option<str> = .None
+    pub code: Option<str> = .None
+    pub error: Option<str> = .None
+    pub error_description: Option<str> = .None
+}
+
+/// `completeProfileLoginFromCallback` (profileLogin.ts:634): Anthropic's
+/// redirect back to `/callback`, addressed by `state` alone.
+pub fn complete_profile_login_from_callback(params: CallbackParams, cfg: AuthConfig, mut st: AuthState) -> Result<str, LoginFailure> needs { AuthNet, AuthLog, AuthClock, CredentialIo, std.sys.Fs, std.sys.Clock } {
+    let now = AuthClock.now_ms()
+    prune_logins(mut st.logins, now)
+    let login_id: Option<str> = match params.state {
+        .Some(s) if !s.is_empty() => kv_get(st.logins.by_state, s),
+        _ => .None,
+    }
+    let pending: Option<PendingLogin> = match login_id {
+        .Some(id) => kv_get(st.logins.pending, id),
+        .None => .None,
+    }
+    let (.Some(id), .Some(p)) = (login_id, pending) else {
+        return .Err(LoginFailure { code: "expired_login", status: 410, message: "No login is waiting for this sign-in — it expired, or it was already completed. Start it again from the Profiles page." })
+    }
+    if params.error is .Some(e) && !e.is_empty() {
+        let detail: str = match params.error_description {
+            .Some(d) if !d.is_empty() => ": $d",
+            _ => "",
+        }
+        let failure = LoginFailure { code: "login_denied", status: 400, message: "Claude did not authorize this login ($e$detail)." }
+        let _ = consume_login(mut st.logins, id)
+        finish_login(mut st.logins, id, p.profile_id, now, .Some(failure.clone()))
+        return .Err(failure)
+    }
+    let code: Option<str> = match params.code {
+        .Some(c) if !c.is_empty() => .Some(c.clone()),
+        _ => .None,
+    }
+    if code.is_none() || p.loopback_redirect_uri.is_none() {
+        let failure = LoginFailure { code: "no_code", status: 400, message: "That sign-in came back without an authorization code. Start the login again." }
+        let _ = consume_login(mut st.logins, id)
+        finish_login(mut st.logins, id, p.profile_id, now, .Some(failure.clone()))
+        return .Err(failure)
+    }
+    let _ = consume_login(mut st.logins, id)
+    let result = exchange_authorization_code(ExchangeParams {
+        code: code ?? "",
+        returned_state: params.state.clone(),
+        session_state: p.state.clone(),
+        code_verifier: p.code_verifier.clone(),
+        claude_config_dir: p.claude_config_dir.clone(),
+        redirect_uri: p.loopback_redirect_uri.clone(),
+    }, cfg, mut st)
+    if result == .Ok {
+        finish_login(mut st.logins, id, p.profile_id, now, .None)
+        return .Ok(p.profile_id.clone())
+    }
+    let failure = exchange_failure(result, p.profile_id)
+    finish_login(mut st.logins, id, p.profile_id, now, .Some(failure.clone()))
+    .Err(failure)
+}
+
+/// `LoginStatusReport` (profileLogin.ts:219).
+@derive(Eq, Show)
+pub struct LoginStatusReport {
+    /// `"waiting"`, `"completed"` or `"failed"`.
+    pub status: str
+    pub profile_id: str
+    pub error: Option<str> = .None
+    pub code: Option<str> = .None
+}
+
+pub fn LoginStatusReport.to_js(r: LoginStatusReport) -> blood_meridian.routing.Js {
+    let fields: Vec<(str, blood_meridian.routing.Js)> = [("status", .Str(r.status.clone())), ("profileId", .Str(r.profile_id.clone()))]
+    if r.error is .Some(e) {
+        fields.push(("error", .Str(e.clone())))
+    }
+    if r.code is .Some(c) {
+        fields.push(("code", .Str(c.clone())))
+    }
+    .Obj(fields)
+}
+
+/// `getProfileLoginStatus` (profileLogin.ts:735).
+pub fn profile_login_status(mut reg: LoginRegistry, login_id: str, now: f64) -> Option<LoginStatusReport> {
+    prune_logins(mut reg, now)
+    if kv_get(reg.pending, login_id) is .Some(p) {
+        return .Some(LoginStatusReport { status: "waiting", profile_id: p.profile_id.clone() })
+    }
+    if kv_get(reg.exchanging, login_id) is .Some(profile) {
+        return .Some(LoginStatusReport { status: "waiting", profile_id: profile })
+    }
+    let .Some(f) = kv_get(reg.finished, login_id) else { return .None }
+    if f.completed {
+        return .Some(LoginStatusReport { status: "completed", profile_id: f.profile_id.clone() })
+    }
+    let (error, code): (Option<str>, Option<str>) = match f.failure {
+        .Some(x) => (.Some(x.1.clone()), .Some(x.0.clone())),
+        .None => (.None, .None),
+    }
+    .Some(LoginStatusReport { status: "failed", profile_id: f.profile_id.clone(), error, code })
+}

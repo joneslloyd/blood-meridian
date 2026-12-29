@@ -38,8 +38,8 @@ Each item is done when the harness shows no differences for it:
 | P4 | `/v1/messages` (Anthropic), streaming and non-streaming. | P1, P1c, P2, P3, T1, H1. | running |
 | P5 | OpenAI-compatible endpoints (`/v1/chat/completions`, Responses). | P4. | todo |
 | P6a | Profiles, routing, and rate-limit state as pure logic and file formats; login, token refresh, and usage calls excluded. | C1. | done |
-| P6b | Profile login, token refresh, usage and organisation fetches, Keychain access, and the `meridian profile` commands, as I/O modules tested against a fake server. | P6a. | running |
-| P6 | Profiles, auth, and routing: wiring into requests. | P4, P6a, P6b. | todo |
+| P6b | Profile login, token refresh, usage and organisation fetches, Keychain access, and the `meridian profile` commands, as I/O modules tested against a fake server. | P6a. | done |
+| P6 | Profiles, auth, and routing: wiring into requests and timers (drain the auth-lifecycle queue promptly, drive `schedule_next`, log lifecycle transitions, never hold the server lock across network calls), concurrent request sharing and refresh deduplication, `meridian profile remove` and `rename`, and hidden token input. | P4, P6a, P6b. | todo |
 | T4a | Telemetry data, pricing, and the telemetry JSON and `/metrics` APIs, as pure logic. | C1. | done |
 | T4b | Server-rendered dashboard pages, as pure rendering. | C1. | done |
 | Z1 | Local time zones from the system's zoneinfo (Blood has no time-zone database), for the dashboard's reset times. | T4b. | done |

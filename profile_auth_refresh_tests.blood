@@ -1,0 +1,390 @@
+namespace blood_meridian.auth
+
+// Ported from upstream/src/__tests__/token-refresh.test.ts (TR),
+// token-refresh-plan-backfill.test.ts (PB) and oauth plan cases in
+// profile-login-plan-fields.test.ts (PF). Every store is in memory, every
+// request goes to the scripted network, and the clock is fixed at
+// 1767225600000 (2026-01-01T00:00:00Z).
+
+priv const NOW: f64 = 1767225600000.0
+
+priv fn test_platform() -> CredentialPlatform {
+    CredentialPlatform { darwin: false, home: "/home/test", cwd: "/work", keychain: KeychainAccess { account: "tester" } }
+}
+
+priv fn test_cfg() -> AuthConfig {
+    AuthConfig { config_dir: "/tmp/meridian-auth-test-unused", platform: test_platform() }
+}
+
+priv fn mem_store() -> CredentialStore {
+    file_store("/mem/.credentials.json", "/")
+}
+
+/// MOCK_CREDENTIALS (TR:22): expired, with a fresh plan reading.
+priv fn mock_credentials(expires_at: f64) -> str {
+    "{\"claudeAiOauth\":{\"accessToken\":\"old-access-token\",\"refreshToken\":\"the-refresh-token\",\"expiresAt\":${blood_meridian.config.js_number_string(expires_at)},\"scopes\":[\"openid\",\"profile\"],\"subscriptionType\":\"max\",\"rateLimitTier\":\"standard\",\"planCheckedAt\":${blood_meridian.config.js_number_string(NOW)}},\"extraField\":\"keep-me\"}"
+}
+
+priv fn seed(text: str) needs { CredentialMemoryControl } {
+    CredentialMemoryControl.put(mem_store().refresh_key ?? "", .Some(text.clone()))
+}
+
+priv fn stored_oauth() -> blood_meridian.routing.Js needs { CredentialMemoryControl } {
+    let text = CredentialMemoryControl.stored(mem_store().refresh_key ?? "") ?? "null"
+    oauth_of(js_parse_opt(text)) ?? .Null
+}
+
+priv fn token_requests() -> u64 needs { AuthNetControl } {
+    let n: u64 = 0
+    for r in AuthNetControl.requests() {
+        if r.url.ends_with("/v1/oauth/token") {
+            n += 1
+        }
+    }
+    n
+}
+
+test "TR:118 returns false when store cannot read credentials" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let st = AuthState.new("/tmp/x")
+        assert !refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert captured_events() == ["token_refresh.no_credentials"]
+    }
+}
+
+test "TR:124 returns false when credentials have no refreshToken" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed("{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"\",\"expiresAt\":1}}")
+        let st = AuthState.new("/tmp/x")
+        assert !refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert token_requests() == 0
+    }
+}
+
+test "TR:137 returns false when fetch throws" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply.fails("", "network error"))
+        let st = AuthState.new("/tmp/x")
+        assert !refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert captured_events() == ["token_refresh.request_failed"]
+    }
+}
+
+test "TR:144 returns false on non-ok HTTP response" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply { status: 401, body: "Unauthorized" })
+        let st = AuthState.new("/tmp/x")
+        assert !refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        // Not invalid_grant: no logout is queued.
+        assert st.lifecycle.pending() == 0
+    }
+}
+
+test "TR:151 returns false when response body is invalid JSON" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply { body: "not-json" })
+        let st = AuthState.new("/tmp/x")
+        assert !refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert captured_events() == ["token_refresh.parse_failed"]
+    }
+}
+
+test "TR:162 returns false when credential write fails" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW - 1000.0))
+        CredentialMemoryControl.fail_writes(true)
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"new-access-token\",\"refresh_token\":\"new-refresh-token\",\"expires_in\":3600}"))
+        let st = AuthState.new("/tmp/x")
+        assert !refresh_oauth_token(mem_store(), test_cfg(), mut st)
+    }
+}
+
+test "TR:173 returns true and writes updated tokens on success; TR:194 keeps extra fields" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"new-access-token\",\"refresh_token\":\"new-refresh-token\",\"expires_in\":3600}"))
+        let st = AuthState.new("/tmp/x")
+        assert refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        let o = stored_oauth()
+        assert jg(o, "accessToken") == .Some(.Str("new-access-token"))
+        assert jg(o, "refreshToken") == .Some(.Str("new-refresh-token"))
+        assert jg(o, "expiresAt") == .Some(.Num(NOW + 3_600_000.0))
+        // The exact bytes: compact, keys in place, extra field kept.
+        let text = CredentialMemoryControl.stored(mem_store().refresh_key ?? "") ?? ""
+        assert text == "{\"claudeAiOauth\":{\"accessToken\":\"new-access-token\",\"refreshToken\":\"new-refresh-token\",\"expiresAt\":1767229200000,\"scopes\":[\"openid\",\"profile\"],\"subscriptionType\":\"max\",\"rateLimitTier\":\"standard\",\"planCheckedAt\":1767225600000},\"extraField\":\"keep-me\"}"
+        // The success is recorded in the background.
+        assert st.lifecycle.pending() == 1
+    }
+}
+
+test "TR:183 preserves old refreshToken when response omits it" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"new-access-token\",\"expires_in\":3600}"))
+        let st = AuthState.new("/tmp/x")
+        assert refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert jg(stored_oauth(), "refreshToken") == .Some(.Str("the-refresh-token"))
+    }
+}
+
+test "TR:217 prefers expires_at over expires_in when both present" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"tok\",\"expires_at\":1777225599999,\"expires_in\":3600}"))
+        let st = AuthState.new("/tmp/x")
+        assert refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert jg(stored_oauth(), "expiresAt") == .Some(.Num(1777225599999.0))
+    }
+}
+
+test "refresh request carries upstream's URL, header and body" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"tok\"}"))
+        let st = AuthState.new("/tmp/x")
+        assert refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        let reqs = AuthNetControl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].method == "POST"
+        assert reqs[0].url == "https://platform.claude.com/v1/oauth/token"
+        assert reqs[0].headers == [("Content-Type", "application/json")]
+        assert reqs[0].body == .Some("{\"grant_type\":\"refresh_token\",\"client_id\":\"9d1c250a-e61b-44d9-88ed-5944d1962f5e\",\"refresh_token\":\"the-refresh-token\"}")
+        assert reqs[0].timeout_ms == 15000
+        // No expires_in: eight hours.
+        assert jg(stored_oauth(), "expiresAt") == .Some(.Num(NOW + 28_800_000.0))
+    }
+}
+
+test "read-only refuses the refresh before the network" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW - 1000.0))
+        let cfg = test_cfg()
+        cfg.read_only = true
+        let st = AuthState.new("/tmp/x")
+        assert !refresh_oauth_token(mem_store(), cfg, mut st)
+        assert AuthNetControl.requests().is_empty()
+        let lines = AuthLogControl.lines()
+        assert lines.len() == 1
+        assert lines[0].text == "[PROXY] REFUSED credential write (oauth-refresh → file:/mem/.credentials.json): MERIDIAN_CREDENTIALS_READONLY is set, so this instance must not modify credentials. If this is unexpected, the calling code path is missing a read-only guard."
+    }
+}
+
+test "invalid_grant queues a refusal check; other errors do not" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply.json(400, "{\"error\":\"invalid_grant\"}"))
+        AuthNetControl.script(FakeReply.json(400, "{\"error\":\"invalid_request\"}"))
+        let st = AuthState.new("/tmp/x")
+        assert !refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert st.lifecycle.pending() == 1
+        assert !refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert st.lifecycle.pending() == 1
+    }
+}
+
+test "TR:315 ensureFreshToken returns true without refreshing when far from expiry" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW + 3_600_000.0))
+        let st = AuthState.new("/tmp/x")
+        assert ensure_fresh_token(mem_store(), REFRESH_BUFFER_MS, false, test_cfg(), mut st)
+        assert token_requests() == 0
+    }
+}
+
+test "TR:334 TR:345 ensureFreshToken refreshes near or past expiry" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW + 60_000.0))
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"new\",\"expires_in\":3600}"))
+        let st = AuthState.new("/tmp/x")
+        assert ensure_fresh_token(mem_store(), REFRESH_BUFFER_MS, false, test_cfg(), mut st)
+        assert token_requests() == 1
+    }
+}
+
+test "TR:356 TR:366 TR:377 ensureFreshToken false without credentials, expiresAt, or a working refresh" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let st = AuthState.new("/tmp/x")
+        assert !ensure_fresh_token(mem_store(), REFRESH_BUFFER_MS, false, test_cfg(), mut st)
+        seed("{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\"}}")
+        assert !ensure_fresh_token(mem_store(), REFRESH_BUFFER_MS, false, test_cfg(), mut st)
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply.fails("", "down"))
+        assert !ensure_fresh_token(mem_store(), REFRESH_BUFFER_MS, false, test_cfg(), mut st)
+    }
+}
+
+test "TR:385 ensureFreshToken respects a custom buffer" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed(mock_credentials(NOW + 600_000.0))
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"new\"}"))
+        let st = AuthState.new("/tmp/x")
+        assert ensure_fresh_token(mem_store(), REFRESH_BUFFER_MS, false, test_cfg(), mut st)
+        assert token_requests() == 0
+        assert ensure_fresh_token(mem_store(), 900_000.0, false, test_cfg(), mut st)
+        assert token_requests() == 1
+    }
+}
+
+test "TR:415 TR:431 TR:449 TR:477 scheduler: immediate, scheduled, polling, retry" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let st = AuthState.new("/tmp/x")
+        // No credentials: poll again after the retry interval.
+        assert schedule_next(mem_store(), REFRESH_BUFFER_MS, REFRESH_FAILURE_RETRY_MS, test_cfg(), mut st) == 300_000.0
+        // Time left: arm for expiry minus the buffer, no refresh.
+        seed(mock_credentials(NOW + 3_600_000.0))
+        assert schedule_next(mem_store(), REFRESH_BUFFER_MS, REFRESH_FAILURE_RETRY_MS, test_cfg(), mut st) == 3_300_000.0
+        assert token_requests() == 0
+        // Expired and the refresh works: the next tick at once.
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"new\",\"expires_in\":3600}"))
+        assert schedule_next(mem_store(), REFRESH_BUFFER_MS, REFRESH_FAILURE_RETRY_MS, test_cfg(), mut st) == 0.0
+        // Expired and the refresh fails: retry later.
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply { status: 500 })
+        assert schedule_next(mem_store(), REFRESH_BUFFER_MS, REFRESH_FAILURE_RETRY_MS, test_cfg(), mut st) == 300_000.0
+    }
+}
+
+test "TR:812 TR:821 timer delays are clamped to the 32-bit maximum" {
+    assert arm_delay(30.0 * 86_400_000.0) == MAX_TIMEOUT_MS
+    assert arm_delay(8.0 * 3_600_000.0) == 28_800_000.0
+}
+
+test "TR:740-764 serializeCredentials is compact JSON.stringify" {
+    let v = js_parse_opt("{\"claudeAiOauth\":{\"accessToken\":\"a\",\"scopes\":[\"x\"]},\"extra\":{\"n\":1}}") ?? .Null
+    let s = serialize_credentials(v)
+    assert s == "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"scopes\":[\"x\"]},\"extra\":{\"n\":1}}"
+    assert !s.contains("\n")
+}
+
+test "TR:841 TR:851 TR:863 refreshTokenExpiresAt persistence" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let st = AuthState.new("/tmp/x")
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"t\",\"refresh_token_expires_at\":1769817600000}"))
+        assert refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert jg(stored_oauth(), "refreshTokenExpiresAt") == .Some(.Num(1769817600000.0))
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"t\",\"refresh_token_expires_in\":86400}"))
+        assert refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert jg(stored_oauth(), "refreshTokenExpiresAt") == .Some(.Num(NOW + 86_400_000.0))
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"t\"}"))
+        assert refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert jg(stored_oauth(), "refreshTokenExpiresAt") == .Some(.Num(NOW + 86_400_000.0))
+    }
+}
+
+test "TR:945 TR:959 refreshTokenExpiresAt sanity guard" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let st = AuthState.new("/tmp/x")
+        seed(mock_credentials(NOW - 1000.0))
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"t\",\"refresh_token_expires_at\":1769817600}"))
+        assert refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert jg(stored_oauth(), "refreshTokenExpiresAt").is_none()
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"t\",\"refresh_token_expires_at\":1767225000000}"))
+        assert refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert jg(stored_oauth(), "refreshTokenExpiresAt").is_none()
+    }
+}
+
+test "TR:879-929 TR:973 getAuthRenewalStatus" {
+    assert renewal_status_for(.Some(NOW + 10.0 * 86_400_000.0), 3.0, NOW) == AuthRenewalStatus { refresh_token_expires_at: .Some(NOW + 864_000_000.0), days_until_renewal: .Some(10.0), renewal_required_soon: false }
+    assert renewal_status_for(.Some(NOW + 2.0 * 86_400_000.0), 3.0, NOW).renewal_required_soon
+    assert renewal_status_for(.Some(NOW - 86_400_000.0), 3.0, NOW).days_until_renewal == .Some(-1.0)
+    assert renewal_status_for(.None, 3.0, NOW) == AuthRenewalStatus {}
+    assert renewal_status_for(.Some(NOW + 1.5 * 86_400_000.0), 3.0, NOW).days_until_renewal == .Some(2.0)
+    assert !renewal_status_for(.Some(NOW + 1.0), 0.0, NOW).renewal_required_soon
+    assert renewal_status_for(.Some(NOW - 1.0), 0.0, NOW).renewal_required_soon
+}
+
+test "TR:1031-1133 credential facts are cached per refreshKey, failures are not" {
+    provide { AuthClock.Test, CredentialIo.Memory } {
+        let cache = FactsCache.new()
+        seed("{\"claudeAiOauth\":{\"refreshTokenExpiresAt\":1769817600000}}")
+        let a = auth_renewal_status(mem_store(), 3.0, mut cache)
+        let b = auth_renewal_status(mem_store(), 3.0, mut cache)
+        assert a == b
+        assert CredentialMemoryControl.read_count() == 1
+        // A store with no refreshKey is never cached.
+        let keyless = CredentialStore { refresh_key: .None, backend: .File { path: "/x" } }
+        let _ = auth_renewal_status(keyless, 3.0, mut cache)
+        let _ = auth_renewal_status(keyless, 3.0, mut cache)
+        assert CredentialMemoryControl.read_count() == 3
+        // Past the TTL it reads again; a reset reads again.
+        AuthClockControl.advance(CREDENTIAL_FACTS_TTL_MS)
+        let _ = auth_renewal_status(mem_store(), 3.0, mut cache)
+        assert CredentialMemoryControl.read_count() == 4
+        cache.reset()
+        let _ = auth_renewal_status(mem_store(), 3.0, mut cache)
+        assert CredentialMemoryControl.read_count() == 5
+    }
+}
+
+test "snapshot presence: unknown for a failed read, absent without an access token" {
+    assert snapshot_of(.None).presence == .Unknown
+    assert snapshot_of(js_parse_opt("{\"claudeAiOauth\":{}}")).presence == .Absent
+    let s = snapshot_of(js_parse_opt("{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":5,\"refreshTokenExpiresAt\":1e20}}"))
+    assert s.presence == .Present
+    assert s.access_token_expires_at == .Some(5.0)
+    assert s.refresh_token_expires_at.is_none()
+    assert s.refresh_token_id == blood_meridian.routing.refresh_token_id(.Some("r"))
+}
+
+test "oauthErrorCode reads both error shapes and only safe codes" {
+    assert oauth_error_code("{\"error\":\"invalid_grant\"}") == .Some("invalid_grant")
+    assert oauth_error_code("{\"error\":{\"type\":\"rate_limit_error\"}}") == .Some("rate_limit_error")
+    assert oauth_error_code("{\"error\":\"Bad Thing\"}").is_none()
+    assert oauth_error_code("nope").is_none()
+    assert oauth_error_code("[1]").is_none()
+}
+
+test "PB plan is read with the refresh when due, and fields are merged" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        seed("{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":1,\"seatTier\":\"old\"}}")
+        AuthNetControl.script(FakeReply.on("oauth/token", 200, "{\"access_token\":\"new\",\"expires_in\":3600}"))
+        AuthNetControl.script(FakeReply.on("oauth/profile", 200, "{\"organization\":{\"organization_type\":\"claude_max\",\"rate_limit_tier\":\"default_claude_max_20x\",\"seat_tier\":null}}"))
+        let st = AuthState.new("/tmp/x")
+        assert refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        let o = stored_oauth()
+        assert jg(o, "subscriptionType") == .Some(.Str("max"))
+        assert jg(o, "rateLimitTier") == .Some(.Str("default_claude_max_20x"))
+        assert jg(o, "seatTier").is_none()
+        assert jg(o, "planCheckedAt") == .Some(.Num(NOW))
+        let reqs = AuthNetControl.requests()
+        assert reqs[1].url == "https://api.anthropic.com/api/oauth/profile"
+        assert reqs[1].headers == [("Authorization", "Bearer new"), ("Content-Type", "application/json"), ("Cache-Control", "no-cache")]
+        // Inside the retry window no second lookup is made.
+        AuthNetControl.script(FakeReply.on("oauth/token", 200, "{\"access_token\":\"newer\"}"))
+        seed("{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":1}}")
+        assert refresh_oauth_token(mem_store(), test_cfg(), mut st)
+        assert AuthNetControl.requests().len() == 3
+    }
+}
+
+test "PF extractPlanFields and planFieldsMissing" {
+    let p = extract_plan_fields(js_parse_opt("{\"organization\":{\"organization_type\":\"claude_team\",\"rate_limit_tier\":\"default_raven\",\"seat_tier\":\"premium\"}}"))
+    assert p.subscription_type == .Some("team")
+    assert p.seat_tier == .Some(.Str("premium"))
+    assert extract_plan_fields(js_parse_opt("{\"organization\":{\"organization_type\":\"weird\"}}")).is_empty()
+    assert plan_fields_missing(js_parse_opt("{\"subscriptionType\":\"team\",\"rateLimitTier\":\"x\"}"))
+    assert !plan_fields_missing(js_parse_opt("{\"subscriptionType\":\"team\",\"seatTier\":\"standard\"}"))
+    assert !plan_fields_missing(js_parse_opt("{\"subscriptionType\":\"max\",\"rateLimitTier\":\"x\"}"))
+    assert plan_fields_missing(js_parse_opt("{\"rateLimitTier\":\"x\"}"))
+}
+
+test "plan fetch failures warn on stderr and read as empty" {
+    provide { AuthNet.Fake, AuthLog.Capture } {
+        AuthNetControl.script(FakeReply { status: 503 })
+        assert fetch_oauth_plan_fields("tok", AuthEndpoints {}).is_empty()
+        let lines = AuthLogControl.lines()
+        assert lines[lines.len() - 1].text == "[meridian] Could not read the account plan (503)."
+    }
+}
+
+test "describeAuthFields and authFieldPaths redact by allow-list" {
+    let v = js_parse_opt("{\"access_token\":\"secret\",\"expires_in\":3600,\"scope\":\"a b\",\"organization\":{\"uuid\":\"u\",\"rate_limit_tier\":\"t\"}}") ?? .Null
+    assert blood_meridian.routing.js_stringify(describe_auth_fields(v), 0) == "{\"access_token\":\"[string len=6]\",\"expires_in\":3600,\"scope\":\"a b\",\"organization\":{\"uuid\":\"[string len=1]\",\"rate_limit_tier\":\"t\"}}"
+    assert auth_field_paths(v) == ["access_token", "expires_in", "scope", "organization", "organization.uuid", "organization.rate_limit_tier"]
+}

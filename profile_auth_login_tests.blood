@@ -1,0 +1,319 @@
+namespace blood_meridian.auth
+
+// Ported from upstream/src/__tests__/profile-login-unit.test.ts (PL),
+// profile-login-plan-fields.test.ts (PF) and the parse cases of
+// profile-add-unit.test.ts (PA). Credentials go to the in-memory store, so
+// unlike upstream (which skips its write cases on darwin) every case runs.
+
+priv fn g_cfg() -> AuthConfig {
+    AuthConfig {
+        config_dir: "/tmp/meridian-login-test-unused",
+        platform: CredentialPlatform { darwin: false, home: "/home/test", cwd: "/work", keychain: KeychainAccess { account: "tester" } },
+    }
+}
+
+priv fn g_profiles() -> Vec<blood_meridian.routing.ProfileConfig> {
+    let out: Vec<blood_meridian.routing.ProfileConfig> = []
+    for text in [
+        "{\"id\":\"personal\",\"claudeConfigDir\":\"/cfg/personal\"}",
+        "{\"id\":\"work\",\"claudeConfigDir\":\"/cfg/work\"}",
+        "{\"id\":\"ci\",\"type\":\"oauth-token\",\"oauthToken\":\"sk-ant-oat01-test\"}",
+        "{\"id\":\"direct\",\"type\":\"api\",\"apiKey\":\"sk-ant-api-test\"}",
+    ] {
+        if blood_meridian.routing.ProfileConfig.from_js(js_parse_opt(text) ?? .Null) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn g_params(id: str) -> StartLoginParams {
+    StartLoginParams {
+        effective: g_profiles(),
+        paths: blood_meridian.config.resolve_paths(blood_meridian.config.Env.empty(), "/home/test"),
+        profile_id: id.clone(),
+    }
+}
+
+priv fn started(r: Result<StartLoginSuccess, LoginFailure>) -> StartLoginSuccess {
+    match r {
+        .Ok(s) => s.clone(),
+        .Err(_) => StartLoginSuccess { profile_id: "", login_id: "", mode: "", authorize_url: "", paste_authorize_url: "", expires_at: 0.0 },
+    }
+}
+
+priv fn failure(r: Result<StartLoginSuccess, LoginFailure>) -> LoginFailure {
+    match r {
+        .Err(f) => f.clone(),
+        .Ok(_) => LoginFailure { code: "", status: 0, message: "" },
+    }
+}
+
+priv fn url_param(url: str, key: str) -> Option<str> {
+    let at = url.find("?") ?? url.len()
+    if at >= url.len() {
+        return .None
+    }
+    form_get(url[at + 1..].clone(), key)
+}
+
+test "PL:113 returns an authorize URL and an opaque login id, and never the verifier" {
+    provide { AuthClock.Test } {
+        let reg = LoginRegistry {}
+        let s = started(start_profile_login(g_params("personal"), g_cfg(), mut reg))
+        assert s.profile_id == "personal"
+        assert s.login_id.len() > 16
+        assert s.expires_at == 1767225600000.0 + LOGIN_TTL_MS
+        assert s.authorize_url.starts_with("https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile+user%3Ainference+user%3Asessions%3Aclaude_code+user%3Amcp_servers+user%3Afile_upload&code_challenge=")
+        assert url_param(s.authorize_url, "code_challenge_method") == .Some("S256")
+        assert url_param(s.authorize_url, "state").is_some()
+        let serialized = blood_meridian.routing.js_stringify(s.to_js(), 0)
+        assert !serialized.contains("codeVerifier") && !serialized.contains("code_verifier")
+        assert s.mode == "paste"
+        assert reg.pending_count() == 1
+    }
+}
+
+test "PL:136-170 refusals: unknown, none, blank, oauth-token, api, read-only" {
+    provide { AuthClock.Test } {
+        let reg = LoginRegistry {}
+        let unknown = failure(start_profile_login(g_params("nope"), g_cfg(), mut reg))
+        assert unknown == LoginFailure { code: "unknown_profile", status: 404, message: "Unknown profile: nope. Available: personal, work, ci, direct" }
+        let none = g_params("personal")
+        none.effective = []
+        assert failure(start_profile_login(none, g_cfg(), mut reg)).code == "no_profiles"
+        assert failure(start_profile_login(g_params("  "), g_cfg(), mut reg)) == LoginFailure { code: "invalid_request", status: 400, message: "Missing 'profile' in request body" }
+        let token = failure(start_profile_login(g_params("ci"), g_cfg(), mut reg))
+        assert token.message == "Profile \"ci\" is an oauth-token profile, which has no OAuth login flow. Replace its token instead: meridian profile remove ci && meridian profile add ci --oauth-token"
+        let api = failure(start_profile_login(g_params("direct"), g_cfg(), mut reg))
+        assert api.message == "Profile \"direct\" is an api profile, which has no OAuth login flow. Edit its API key in ~/.config/meridian/profiles.json instead."
+        let ro = g_cfg()
+        ro.read_only = true
+        let refused = failure(start_profile_login(g_params("personal"), ro, mut reg))
+        assert refused.code == "credentials_readonly" && refused.status == 409
+        assert refused.message.ends_with("meridian profile login personal")
+        assert reg.pending_count() == 0
+    }
+}
+
+test "PL:189 two logins for different profiles are independent" {
+    provide { AuthClock.Test } {
+        let reg = LoginRegistry {}
+        let a = started(start_profile_login(g_params("personal"), g_cfg(), mut reg))
+        let b = started(start_profile_login(g_params("work"), g_cfg(), mut reg))
+        assert a.login_id != b.login_id
+        assert url_param(a.authorize_url, "state") != url_param(b.authorize_url, "state")
+        assert reg.pending_count() == 2
+    }
+}
+
+test "PL:202 PL:209 unknown and expired login ids" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory, std.sys.Host } {
+        let st = AuthState.new("/tmp/x")
+        assert complete_profile_login("nope", "code", g_cfg(), mut st) is .Err(f) && f.code == "expired_login" && f.status == 410
+        let s = started(start_profile_login(g_params("personal"), g_cfg(), mut st.logins))
+        AuthClockControl.advance(LOGIN_TTL_MS)
+        assert complete_profile_login(s.login_id, "code", g_cfg(), mut st) is .Err(f2) && f2.code == "expired_login"
+        assert AuthNetControl.requests().is_empty()
+    }
+}
+
+test "PL:225 a mismatched state sends nothing and keeps the login; the right paste then completes" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory, std.sys.Host } {
+        let st = AuthState.new("/tmp/x")
+        let s = started(start_profile_login(g_params("personal"), g_cfg(), mut st.logins))
+        let wrong = complete_profile_login(s.login_id, "https://platform.claude.com/oauth/code/callback?code=abc123&state=not-my-state", g_cfg(), mut st)
+        assert wrong is .Err(f) && f.code == "state_mismatch" && f.retryable && f.status == 400
+        assert AuthNetControl.requests().is_empty()
+        assert st.logins.pending_count() == 1
+        let state = url_param(s.authorize_url, "state") ?? ""
+        AuthNetControl.script(FakeReply.on("oauth/token", 200, "{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":3600,\"scope\":\"user:inference user:profile\"}"))
+        AuthNetControl.script(FakeReply.on("oauth/profile", 200, "{\"organization\":{\"organization_type\":\"claude_max\",\"rate_limit_tier\":\"default_claude_max_5x\"}}"))
+        let right = complete_profile_login(s.login_id, "https://platform.claude.com/oauth/code/callback?code=real-code&state=$state", g_cfg(), mut st)
+        assert right == .Ok("personal")
+        assert st.logins.pending_count() == 0
+        let req = AuthNetControl.requests()[0]
+        let body = js_parse_opt(req.body ?? "") ?? .Null
+        assert jg(body, "code") == .Some(.Str("real-code"))
+        assert jg(body, "redirect_uri") == .Some(.Str(OAUTH_REDIRECT_URI))
+        assert jg(body, "state") == .Some(.Str(state))
+        assert req.timeout_ms == 30000
+        // PF: what the login wrote, plan included, compact.
+        let store = g_cfg().store(.Some("/cfg/personal"))
+        assert CredentialMemoryControl.stored(store.refresh_key ?? "") == .Some("{\"claudeAiOauth\":{\"accessToken\":\"at\",\"refreshToken\":\"rt\",\"expiresAt\":1767229200000,\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\",\"rateLimitTier\":\"default_claude_max_5x\"}}")
+        assert profile_login_status(mut st.logins, s.login_id, AuthClockControl.slept().len().to_f64() + 1767225600000.0) == .Some(LoginStatusReport { status: "completed", profile_id: "personal" })
+    }
+}
+
+test "PL:266 a paste with no code keeps the login open" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory, std.sys.Host } {
+        let st = AuthState.new("/tmp/x")
+        let s = started(start_profile_login(g_params("personal"), g_cfg(), mut st.logins))
+        assert complete_profile_login(s.login_id, "   ", g_cfg(), mut st) is .Err(f) && f.code == "no_code" && f.retryable
+        assert st.logins.pending_count() == 1
+    }
+}
+
+test "PL:278 PL:297 upstream rejection and transport failure are not echoed and spend the login" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory, std.sys.Host } {
+        let st = AuthState.new("/tmp/x")
+        let s = started(start_profile_login(g_params("personal"), g_cfg(), mut st.logins))
+        AuthNetControl.script(FakeReply.json(400, "{\"error\":\"invalid_grant\",\"error_description\":\"code already redeemed\"}"))
+        let r = complete_profile_login(s.login_id, "expired-code", g_cfg(), mut st)
+        let .Err(f) = r else {
+            assert false
+            return
+        }
+        assert f.code == "exchange_failed" && f.status == 502 && !f.retryable
+        assert f.message == "Anthropic rejected the authorization code (HTTP 400). Codes expire quickly — start the login again."
+        assert st.logins.pending_count() == 0
+        let s2 = started(start_profile_login(g_params("work"), g_cfg(), mut st.logins))
+        AuthNetControl.script(FakeReply.fails("", "fetch failed"))
+        let r2 = complete_profile_login(s2.login_id, "code", g_cfg(), mut st)
+        assert r2 is .Err(f2) && f2.message == "Could not reach Anthropic to exchange the authorization code. Start the login again."
+        assert profile_login_status(mut st.logins, s2.login_id, 1767225600000.0) == .Some(LoginStatusReport { status: "failed", profile_id: "work", error: .Some("Could not reach Anthropic to exchange the authorization code. Start the login again."), code: .Some("exchange_failed") })
+    }
+}
+
+test "PL:423-444 resolveLoopbackRedirectUri" {
+    assert resolve_loopback_redirect_uri(.Some("localhost:3457")) == .Some("http://localhost:3457/callback")
+    assert resolve_loopback_redirect_uri(.Some("127.0.0.1:3457")) == .Some("http://localhost:3457/callback")
+    assert resolve_loopback_redirect_uri(.Some("localhost")) == .Some("http://localhost/callback")
+    assert resolve_loopback_redirect_uri(.Some("meridian.example.com")).is_none()
+    assert resolve_loopback_redirect_uri(.Some("192.168.1.5:3457")).is_none()
+    assert resolve_loopback_redirect_uri(.None).is_none()
+    assert resolve_loopback_redirect_uri(.Some("")).is_none()
+    assert resolve_loopback_redirect_uri(.Some("not a host")).is_none()
+    assert resolve_loopback_redirect_uri(.Some("localhost:999999")).is_none()
+    assert resolve_loopback_redirect_uri(.Some("[::1]:3457")).is_none()
+    assert resolve_loopback_redirect_uri(.Some("localhost:3457/evil?x=1")) == .Some("http://localhost:3457/callback")
+    assert resolve_loopback_redirect_uri(.Some("LOCALHOST:3457")) == .Some("http://localhost:3457/callback")
+}
+
+test "PL:453 PL:459 loopbackRedirectUriForPort" {
+    assert loopback_redirect_uri_for_port(.Some(3457.0)) == .Some("http://localhost:3457/callback")
+    assert loopback_redirect_uri_for_port(.Some(65535.0)) == .Some("http://localhost:65535/callback")
+    assert loopback_redirect_uri_for_port(.None).is_none()
+    assert loopback_redirect_uri_for_port(.Some(0.0)).is_none()
+    assert loopback_redirect_uri_for_port(.Some(-1.0)).is_none()
+    assert loopback_redirect_uri_for_port(.Some(65536.0)).is_none()
+    assert loopback_redirect_uri_for_port(.Some(3457.5)).is_none()
+    assert loopback_redirect_uri_for_port(.Some(std.f64.NAN)).is_none()
+}
+
+test "PL:470 PL:479 normalizeClientAddress" {
+    assert normalize_client_address("10.0.0.4:51234") == "10.0.0.4"
+    assert normalize_client_address("[fd7a:115c:a1e0::1]:51234") == "fd7a:115c:a1e0::1"
+    assert normalize_client_address("fe80::1%eth0") == "fe80::1"
+    assert normalize_client_address("::ffff:127.0.0.1") == "127.0.0.1"
+    assert normalize_client_address("  100.105.229.19  ") == "100.105.229.19"
+    assert normalize_client_address("") == ""
+    assert normalize_client_address("fd7a:115c:a1e0::9538:e513") == "fd7a:115c:a1e0::9538:e513"
+    assert normalize_client_address("::1") == "::1"
+}
+
+test "PL:486-503 clientIsOnThisHost" {
+    let own: Vec<str> = ["192.168.7.20"]
+    assert !client_is_on_this_host(.None, own)
+    assert !client_is_on_this_host(.Some(""), own)
+    assert !client_is_on_this_host(.Some("   "), own)
+    assert client_is_on_this_host(.Some("127.0.0.1"), own)
+    assert client_is_on_this_host(.Some("::1"), own)
+    assert client_is_on_this_host(.Some("::ffff:127.0.0.1"), own)
+    assert !client_is_on_this_host(.Some("203.0.113.7"), own)
+    assert !client_is_on_this_host(.Some("2001:db8::1"), own)
+    assert client_is_on_this_host(.Some("127.0.0.1, 10.0.0.1"), own)
+    assert !client_is_on_this_host(.Some("203.0.113.7, 127.0.0.1"), own)
+    assert client_is_on_this_host(.Some("192.168.7.20:51234"), own)
+}
+
+test "PL:518 PL:524 isLoopbackCallbackInput" {
+    assert is_loopback_callback_input("http://127.0.0.1:3457/callback?code=x&state=y")
+    assert is_loopback_callback_input("http://localhost:3457/callback?code=x")
+    assert is_loopback_callback_input("  http://127.0.0.1:3457/callback?code=x  ")
+    assert !is_loopback_callback_input("bare-authorization-code")
+    assert !is_loopback_callback_input("https://platform.claude.com/oauth/code/callback?code=x")
+    assert !is_loopback_callback_input("http://127.0.0.1:3457/profiles")
+    assert !is_loopback_callback_input("https://127.0.0.1:3457/callback?code=x")
+    assert !is_loopback_callback_input("http://meridian.example.com/callback?code=x")
+}
+
+test "PL:534 PL:545 PL:567 PL:587 redirect vs paste, from one challenge" {
+    provide { AuthClock.Test } {
+        let reg = LoginRegistry {}
+        let p = g_params("personal")
+        p.host_header = .Some("127.0.0.1:3457")
+        let r = started(start_profile_login(p, g_cfg(), mut reg))
+        assert r.mode == "redirect"
+        assert url_param(r.authorize_url, "redirect_uri") == .Some("http://localhost:3457/callback")
+        assert url_param(r.paste_authorize_url, "code_challenge") == url_param(r.authorize_url, "code_challenge")
+        assert url_param(r.paste_authorize_url, "state") == url_param(r.authorize_url, "state")
+        assert r.loopback_probe_url == .Some("http://localhost:3457/profiles/login/status?loginId=${r.login_id}")
+        let other = g_params("personal")
+        other.host_header = .Some("meridian.example.com")
+        other.server_port = .Some(3456.0)
+        let c = started(start_profile_login(other, g_cfg(), mut reg))
+        assert c.mode == "paste"
+        assert c.loopback_authorize_url.is_some()
+        let proxied = g_params("personal")
+        proxied.host_header = .Some("meridian.example.com")
+        proxied.forwarded_for = .Some("127.0.0.1")
+        proxied.server_port = .Some(3456.0)
+        assert started(start_profile_login(proxied, g_cfg(), mut reg)).mode == "redirect"
+        let no_port = g_params("personal")
+        no_port.host_header = .Some("meridian.example.com")
+        let n = started(start_profile_login(no_port, g_cfg(), mut reg))
+        assert n.loopback_authorize_url.is_none() && n.loopback_probe_url.is_none()
+    }
+}
+
+test "PL:735 PL:765 PL:777 PL:797 the /callback route" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory, std.sys.Host } {
+        let st = AuthState.new("/tmp/x")
+        assert complete_profile_login_from_callback(CallbackParams { state: .Some("nobody"), code: .Some("c") }, g_cfg(), mut st) is .Err(f) && f.code == "expired_login"
+        let p = g_params("personal")
+        p.host_header = .Some("127.0.0.1:3457")
+        let s = started(start_profile_login(p, g_cfg(), mut st.logins))
+        let state = url_param(s.authorize_url, "state")
+        let denied = complete_profile_login_from_callback(CallbackParams { state, error: .Some("access_denied"), error_description: .Some("no") }, g_cfg(), mut st)
+        assert denied is .Err(d) && d.message == "Claude did not authorize this login (access_denied: no)."
+        // A paste-only login cannot be finished by a redirect.
+        let paste = started(start_profile_login(g_params("work"), g_cfg(), mut st.logins))
+        let none = complete_profile_login_from_callback(CallbackParams { state: url_param(paste.authorize_url, "state"), code: .Some("c") }, g_cfg(), mut st)
+        assert none is .Err(n) && n.code == "no_code"
+        // Through IPv4, the exchange names the canonical localhost redirect.
+        let s3 = started(start_profile_login(p, g_cfg(), mut st.logins))
+        AuthNetControl.script(FakeReply.on("oauth/token", 200, "{\"access_token\":\"at\",\"refresh_token\":\"rt\"}"))
+        AuthNetControl.script(FakeReply.on("oauth/profile", 500, ""))
+        assert complete_profile_login_from_callback(CallbackParams { state: url_param(s3.authorize_url, "state"), code: .Some("c") }, g_cfg(), mut st) == .Ok("personal")
+        let body = js_parse_opt(AuthNetControl.requests()[0].body ?? "") ?? .Null
+        assert jg(body, "redirect_uri") == .Some(.Str("http://localhost:3457/callback"))
+        assert profile_login_status(mut st.logins, "never", 1767225600000.0).is_none()
+    }
+}
+
+test "PA parseAuthorizationCodeInput" {
+    assert parse_authorization_code_input("abc123") == .Some(ParsedAuthorizationCode { code: "abc123", state: .None })
+    assert parse_authorization_code_input("abc123#st") == .Some(ParsedAuthorizationCode { code: "abc123", state: .Some("st") })
+    assert parse_authorization_code_input("abc&state=s1") == .Some(ParsedAuthorizationCode { code: "abc", state: .Some("s1") })
+    assert parse_authorization_code_input("https://platform.claude.com/oauth/code/callback?code=a%2Bb&state=x") == .Some(ParsedAuthorizationCode { code: "a+b", state: .Some("x") })
+    assert parse_authorization_code_input("https://x.example/cb#code=h&state=s") == .Some(ParsedAuthorizationCode { code: "h", state: .Some("s") })
+    assert parse_authorization_code_input("https://x.example/cb?nocode=1").is_none()
+    assert parse_authorization_code_input("   ").is_none()
+    assert parse_authorization_code_input("#only").is_none()
+}
+
+test "PF buildLoginCredentials" {
+    let plan = PlanFields { subscription_type: .Some("team"), seat_tier: .Some(.Null) }
+    let c = build_login_credentials(js_parse_opt("{\"access_token\":\"a\",\"refresh_token\":\"r\",\"refresh_token_expires_in\":86400}") ?? .Null, plan, 1000.0)
+    assert serialize_credentials(c) == "{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\",\"expiresAt\":28801000,\"refreshTokenExpiresAt\":86401000,\"scopes\":[\"org:create_api_key\",\"user:profile\",\"user:inference\",\"user:sessions:claude_code\",\"user:mcp_servers\",\"user:file_upload\"],\"subscriptionType\":\"team\"}}"
+}
+
+test "createOAuthPkce draws the verifier then the state, as base64url" {
+    provide { AuthClock.Test } {
+        let p = create_oauth_pkce()
+        assert p.code_verifier == base64url(std.bytes.of_str("\u{1}\u{2}\u{3}\u{4}\u{5}\u{6}\u{7}\u{8}\u{9}\n\u{b}\u{c}\r\u{e}\u{f}\u{10}\u{11}\u{12}\u{13}\u{14}\u{15}\u{16}\u{17}\u{18}\u{19}\u{1a}\u{1b}\u{1c}\u{1d}\u{1e}\u{1f} "))
+        assert p.code_verifier.len() == 43 && p.state.len() == 43
+        assert p.code_challenge == base64url(std.crypto.sha256(std.bytes.of_str(p.code_verifier)))
+    }
+}

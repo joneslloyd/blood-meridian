@@ -1,0 +1,351 @@
+namespace blood_meridian.auth
+
+// Login history persistence (src/proxy/authLifecycle.ts:379-631): reading
+// auth-lifecycle.json, applying a transition under the cross-process writer
+// lock, the background write queue that request paths hand their writes
+// to, and the transitions the server logs. The pure transitions are P6a's
+// (profile_lifecycle.blood).
+
+/// `lifecycleFile()` (authLifecycle.ts:381).
+pub fn lifecycle_file(config_dir: str) -> str {
+    std.path.join(config_dir, "auth-lifecycle.json")
+}
+
+/// `authLifecycles()` (authLifecycle.ts:388): every record, for display; a
+/// missing or unreadable file is empty.
+pub fn auth_lifecycles(file: str) -> Vec<(str, blood_meridian.routing.AuthRecord)> needs { std.sys.Fs } {
+    let text = blood_meridian.routing.read_optional(file) catch {
+        std.sys.IoError { .. } => { return [] },
+        std.Malformed { .. } => { return [] },
+    }
+    blood_meridian.routing.auth_lifecycles_from(text)
+}
+
+/// `authLifecycleFor(key)` (authLifecycle.ts:398).
+pub fn auth_lifecycle_for(file: str, key: Option<str>) -> Option<blood_meridian.routing.AuthRecord> needs { std.sys.Fs } {
+    let .Some(k) = key else { return .None }
+    for r in auth_lifecycles(file) {
+        if r.0 == k {
+            return .Some(r.1.clone())
+        }
+    }
+    .None
+}
+
+/// One transition `update` can apply; `at` is fixed when it is built.
+@derive(Eq, Show)
+pub enum LifecycleApply {
+    Login { at: f64, deadline: Option<f64>, token_id: Option<str> }
+    RefreshSucceeded { at: f64, deadline: Option<f64>, token_id: Option<str> }
+    RefreshRejected { at: f64, detail: Option<str>, token_id: Option<str> }
+    Observation { at: f64, presence: blood_meridian.routing.Presence, deadline: Option<f64>, token_id: Option<str> }
+}
+
+pub fn LifecycleApply.run(a: LifecycleApply, prev: Option<blood_meridian.routing.AuthRecord>) -> blood_meridian.routing.AuthUpdate {
+    match a {
+        .Login { at, deadline, token_id } => blood_meridian.routing.apply_login(prev, at, deadline, token_id),
+        .RefreshSucceeded { at, deadline, token_id } => blood_meridian.routing.apply_refresh_succeeded(prev, at, deadline, token_id),
+        .RefreshRejected { at, detail, token_id } => blood_meridian.routing.apply_refresh_rejected(prev, at, detail, token_id),
+        .Observation { at, presence, deadline, token_id } => blood_meridian.routing.apply_observation(prev, at, presence, deadline, token_id),
+    }
+}
+
+/// `AuthLifecycleTransition` (authLifecycle.ts:412): what the server's
+/// listener logs (`Profile "<id>" <describeAuthLifecycleEvent>`).
+@derive(Eq, Show)
+pub struct LifecycleTransition {
+    pub key: str
+    pub event: blood_meridian.routing.Js
+    /// The record before the transition.
+    pub previous: Option<blood_meridian.routing.AuthRecord>
+    pub record: blood_meridian.routing.AuthRecord
+}
+
+/// A queued history write (`recordInBackground`): run in order by
+/// [[settle_lifecycle_writes]]. `RefreshRefused` is `noteRefreshRefused`,
+/// which re-reads the store before it records anything.
+@derive(Eq, Show)
+pub enum LifecycleWrite {
+    Apply { key: str, apply: LifecycleApply }
+    RefreshSucceeded { key: Option<str>, deadline: Option<f64>, refresh_token: Option<str> }
+    RefreshRefused { store: CredentialStore, sent_refresh_token: str, detail: str }
+    Observation { key: str, apply: LifecycleApply }
+}
+
+/// The module state of authLifecycle.ts: the write queue, the keys with an
+/// observation already queued, and the transitions not yet announced.
+@derive(Eq, Show)
+pub struct LifecycleState {
+    pub config_dir: str
+    priv queue: Vec<LifecycleWrite> = []
+    priv queued_observations: Vec<str> = []
+    priv transitions: Vec<LifecycleTransition> = []
+}
+
+pub fn LifecycleState.new(config_dir: str) -> LifecycleState {
+    LifecycleState { config_dir: config_dir.clone() }
+}
+
+pub fn LifecycleState.file(s: LifecycleState) -> str {
+    lifecycle_file(s.config_dir)
+}
+
+/// Transitions recorded since the last call, oldest first: the listener
+/// calls (`onAuthLifecycleTransition`) the server makes.
+pub fn LifecycleState.take_transitions(mut s: LifecycleState) -> Vec<LifecycleTransition> {
+    std.mem.take(mut s.transitions)
+}
+
+pub fn LifecycleState.pending(s: LifecycleState) -> u64 {
+    s.queue.len()
+}
+
+/// `warnUnwritten` (authLifecycle.ts:444).
+pub fn warn_unwritten(message: str) needs { AuthLog } {
+    AuthLog.err("[meridian] Login history not updated: $message")
+}
+
+priv fn locked_apply(file: str, key: str, apply: LifecycleApply) -> Result<(Option<blood_meridian.routing.AuthRecord>, blood_meridian.routing.AuthUpdate), str> needs { std.sys.Fs } {
+    let text = blood_meridian.routing.read_optional(file) catch {
+        std.sys.IoError { path, .. } => { return .Err("EACCES: permission denied, open '$path'") },
+        std.Malformed { .. } => { return .Err("The encoded data was not valid for encoding utf-8") },
+    }
+    let records = blood_meridian.routing.read_auth_lifecycles_for_update(text) catch {
+        blood_meridian.routing.JsonSyntaxError { message } => { return .Err(message.clone()) },
+    }
+    let previous: Option<blood_meridian.routing.AuthRecord> = .None
+    for r in records {
+        if r.0 == key {
+            previous = .Some(r.1.clone())
+        }
+    }
+    let next = apply.run(previous)
+    if next.changed {
+        let all = blood_meridian.routing.with_auth_record(records, key, next.record)
+        blood_meridian.routing.publish_file_snapshot(file, blood_meridian.routing.auth_lifecycle_text(all)) catch {
+            std.sys.IoError { path, .. } => { return .Err("EACCES: permission denied, open '$path'") },
+        }
+    }
+    .Ok((previous, next))
+}
+
+/// `update(key, apply)` (authLifecycle.ts:454): read, apply and publish
+/// under the writer lock. An observation that changes nothing takes no
+/// lock. A busy lock or an unreadable file leaves the file alone, warns,
+/// and answers the record as last read. Never fails.
+pub fn update_lifecycle(mut s: LifecycleState, key: Option<str>, apply: LifecycleApply) -> Option<blood_meridian.routing.AuthRecord> needs { std.sys.Fs, std.sys.Clock, AuthLog } {
+    let .Some(k) = key else { return .None }
+    let file = s.file()
+    let seen = auth_lifecycle_for(file, key)
+    if !apply.run(seen).changed {
+        return seen
+    }
+    blood_meridian.routing.acquire_file_lock(file, blood_meridian.routing.AUTH_LIFECYCLE_BUSY) catch {
+        blood_meridian.routing.FileBusy { message } => {
+            warn_unwritten(message)
+            return auth_lifecycle_for(file, key)
+        },
+        std.sys.IoError { path, .. } => {
+            warn_unwritten("EACCES: permission denied, open '$path.lock'")
+            return auth_lifecycle_for(file, key)
+        },
+    }
+    let outcome = locked_apply(file, k, apply)
+    blood_meridian.routing.release_file_lock(file) ?? ()
+    match outcome {
+        .Err(m) => {
+            warn_unwritten(m)
+            auth_lifecycle_for(file, key)
+        },
+        .Ok(done) => {
+            for e in done.1.events {
+                s.transitions.push(LifecycleTransition { key: k.clone(), event: e.clone(), previous: done.0.clone(), record: done.1.record.clone() })
+            }
+            .Some(done.1.record.clone())
+        },
+    }
+}
+
+/// `recordInBackground(write)` (authLifecycle.ts:499): queued, not awaited.
+pub fn record_in_background(mut s: LifecycleState, write: LifecycleWrite) {
+    s.queue.push(write.clone())
+}
+
+/// `noteAuthLogin` (authLifecycle.ts:503), run now.
+pub fn note_auth_login(mut s: LifecycleState, key: Option<str>, deadline: Option<f64>, refresh_token: Option<str>) -> Option<blood_meridian.routing.AuthRecord> needs { std.sys.Fs, std.sys.Clock, AuthLog, AuthClock } {
+    let apply = LifecycleApply.Login { at: AuthClock.now_ms(), deadline, token_id: blood_meridian.routing.refresh_token_id(refresh_token) }
+    update_lifecycle(mut s, key, apply)
+}
+
+/// `noteRefreshSucceeded` (authLifecycle.ts:514), run now.
+pub fn note_refresh_succeeded(mut s: LifecycleState, key: Option<str>, deadline: Option<f64>, refresh_token: Option<str>) -> Option<blood_meridian.routing.AuthRecord> needs { std.sys.Fs, std.sys.Clock, AuthLog, AuthClock } {
+    let apply = LifecycleApply.RefreshSucceeded { at: AuthClock.now_ms(), deadline, token_id: blood_meridian.routing.refresh_token_id(refresh_token) }
+    update_lifecycle(mut s, key, apply)
+}
+
+/// `noteRefreshRejected` (authLifecycle.ts:525), run now.
+pub fn note_refresh_rejected(mut s: LifecycleState, key: Option<str>, detail: Option<str>, refresh_token: Option<str>) -> Option<blood_meridian.routing.AuthRecord> needs { std.sys.Fs, std.sys.Clock, AuthLog, AuthClock } {
+    let apply = LifecycleApply.RefreshRejected { at: AuthClock.now_ms(), detail: detail.clone(), token_id: blood_meridian.routing.refresh_token_id(refresh_token) }
+    update_lifecycle(mut s, key, apply)
+}
+
+/// `ROTATION_SETTLE_MS` (tokenRefresh.ts:533).
+pub const ROTATION_SETTLE_MS: f64 = 750.0
+
+priv fn still_stored(store: CredentialStore, sent: str) -> Option<bool> needs { CredentialIo } {
+    let on_disk = CredentialIo.read(store)
+    let .Some(token) = oauth_str(on_disk, "refreshToken") else { return .None }
+    if token.is_empty() {
+        return .None
+    }
+    .Some(token == sent)
+}
+
+/// `noteRefreshRefused` (tokenRefresh.ts:544): an `invalid_grant` is a
+/// logout only while the refused refresh token is provably still the
+/// stored one, read twice `ROTATION_SETTLE_MS` apart.
+pub fn note_refresh_refused(mut s: LifecycleState, store: CredentialStore, sent: str, detail: str) needs { std.sys.Fs, std.sys.Clock, AuthLog, AuthClock, CredentialIo } {
+    let .Some(_) = store.refresh_key else { return }
+    if auth_lifecycle_for(s.file(), store.refresh_key) is .Some(r) && r.num("firstUnauthedAt").is_some() {
+        return
+    }
+    let verdict = still_stored(store, sent)
+    if verdict == .Some(true) {
+        AuthClock.sleep_ms(ROTATION_SETTLE_MS)
+        verdict = still_stored(store, sent)
+    }
+    if verdict == .Some(true) {
+        let _ = note_refresh_rejected(mut s, store.refresh_key, .Some(detail.clone()), .Some(sent.clone()))
+        return
+    }
+    let event = if verdict == .Some(false) { "token_refresh.rotated_elsewhere" } else { "token_refresh.refusal_unverified" }
+    claude_log(event, [("detail", .Str(detail.clone()))])
+}
+
+/// Runs one queued write. A queued observation releases its key afterwards.
+priv fn run_write(mut s: LifecycleState, w: LifecycleWrite) needs { std.sys.Fs, std.sys.Clock, AuthLog, AuthClock, CredentialIo } {
+    match w {
+        .Apply { key, apply } => {
+            let _ = update_lifecycle(mut s, .Some(key.clone()), apply)
+        },
+        .RefreshSucceeded { key, deadline, refresh_token } => {
+            let _ = note_refresh_succeeded(mut s, key, deadline, refresh_token)
+        },
+        .RefreshRefused { store, sent_refresh_token, detail } => note_refresh_refused(mut s, store, sent_refresh_token, detail),
+        .Observation { key, apply } => {
+            let _ = update_lifecycle(mut s, .Some(key.clone()), apply)
+            s.queued_observations.retain { k => k != key }
+        },
+    }
+}
+
+/// `settleAuthLifecycleWrites` (authLifecycle.ts:494): runs every queued
+/// history write, one at a time, in order. The server calls this off the
+/// request path; tests call it to wait for the queue.
+pub fn settle_lifecycle_writes(mut s: LifecycleState) needs { std.sys.Fs, std.sys.Clock, AuthLog, AuthClock, CredentialIo } {
+    while !s.queue.is_empty() {
+        let next = s.queue.remove(0) ?? { break }
+        run_write(mut s, next)
+    }
+}
+
+/// `noteCredentialObserved` (authLifecycle.ts:537), run now: the record as
+/// it stands after the observation.
+pub fn note_credential_observed(mut s: LifecycleState, key: Option<str>, snapshot: StoredCredentialSnapshot) -> Option<blood_meridian.routing.AuthRecord> needs { std.sys.Fs, std.sys.Clock, AuthLog, AuthClock } {
+    if snapshot.presence == .Unknown {
+        return auth_lifecycle_for(s.file(), key)
+    }
+    let apply = LifecycleApply.Observation { at: AuthClock.now_ms(), presence: snapshot.presence, deadline: snapshot.refresh_token_expires_at, token_id: snapshot.refresh_token_id.clone() }
+    update_lifecycle(mut s, key, apply)
+}
+
+/// `observeCredentialInBackground` (authLifecycle.ts:562): the record this
+/// observation leads to, without waiting for it to be written. Only one
+/// write per key is queued at a time.
+pub fn observe_credential_in_background(mut s: LifecycleState, key: Option<str>, snapshot: StoredCredentialSnapshot) -> Option<blood_meridian.routing.AuthRecord> needs { std.sys.Fs, AuthClock } {
+    let .Some(k) = key else { return .None }
+    let seen = auth_lifecycle_for(s.file(), key)
+    if snapshot.presence == .Unknown {
+        return seen
+    }
+    let apply = LifecycleApply.Observation { at: AuthClock.now_ms(), presence: snapshot.presence, deadline: snapshot.refresh_token_expires_at, token_id: snapshot.refresh_token_id.clone() }
+    let next = apply.run(seen)
+    if !next.changed {
+        return seen
+    }
+    let queued = false
+    for q in s.queued_observations {
+        if q == k {
+            queued = true
+        }
+    }
+    if !queued {
+        s.queued_observations.push(k.clone())
+        s.queue.push(LifecycleWrite.Observation { key: k.clone(), apply })
+    }
+    .Some(next.record.clone())
+}
+
+/// `renameAuthLifecycleKey` (authLifecycle.ts:593): carries a record across
+/// a rename that moved its credentials.
+pub fn rename_auth_lifecycle_key(config_dir: str, from: Option<str>, to: Option<str>) needs { std.sys.Fs, std.sys.Clock, AuthLog } {
+    let .Some(f) = from else { return }
+    let .Some(t) = to else { return }
+    if f.is_empty() || t.is_empty() || f == t {
+        return
+    }
+    let file = lifecycle_file(config_dir)
+    rewrite_locked(file) { records => blood_meridian.routing.rename_auth_record(records, f, t) }
+}
+
+/// `removeAuthLifecycleKeys` (authLifecycle.ts:615): forgets the records of
+/// credentials that no longer exist.
+pub fn remove_auth_lifecycle_keys(config_dir: str, keys: [Option<str>]) needs { std.sys.Fs, std.sys.Clock, AuthLog } {
+    let doomed: Vec<str> = []
+    for k in keys {
+        if k is .Some(v) && !v.is_empty() {
+            doomed.push(v.clone())
+        }
+    }
+    if doomed.is_empty() {
+        return
+    }
+    let file = lifecycle_file(config_dir)
+    if !(std.sys.Fs.exists(file) ?? false) {
+        return
+    }
+    rewrite_locked(file) { records => blood_meridian.routing.remove_auth_records(records, doomed) }
+}
+
+priv fn rewrite_locked(file: str, change: ([(str, blood_meridian.routing.AuthRecord)]) -> Option<Vec<(str, blood_meridian.routing.AuthRecord)>>) needs { std.sys.Fs, std.sys.Clock, AuthLog } {
+    blood_meridian.routing.acquire_file_lock(file, blood_meridian.routing.AUTH_LIFECYCLE_BUSY) catch {
+        blood_meridian.routing.FileBusy { message } => {
+            warn_unwritten(message)
+            return
+        },
+        std.sys.IoError { path, .. } => {
+            warn_unwritten("EACCES: permission denied, open '$path.lock'")
+            return
+        },
+    }
+    let failure: Option<str> = rewrite_held(file, change)
+    blood_meridian.routing.release_file_lock(file) ?? ()
+    if failure is .Some(m) {
+        warn_unwritten(m)
+    }
+}
+
+priv fn rewrite_held(file: str, change: ([(str, blood_meridian.routing.AuthRecord)]) -> Option<Vec<(str, blood_meridian.routing.AuthRecord)>>) -> Option<str> needs { std.sys.Fs } {
+    let text = blood_meridian.routing.read_optional(file) catch {
+        std.sys.IoError { path, .. } => { return .Some("EACCES: permission denied, open '$path'") },
+        std.Malformed { .. } => { return .Some("The encoded data was not valid for encoding utf-8") },
+    }
+    let records = blood_meridian.routing.read_auth_lifecycles_for_update(text) catch {
+        blood_meridian.routing.JsonSyntaxError { message } => { return .Some(message.clone()) },
+    }
+    let .Some(next) = change(records) else { return .None }
+    blood_meridian.routing.publish_file_snapshot(file, blood_meridian.routing.auth_lifecycle_text(next)) catch {
+        std.sys.IoError { path, .. } => { return .Some("EACCES: permission denied, open '$path'") },
+    }
+    .None
+}

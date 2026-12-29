@@ -1,0 +1,138 @@
+namespace blood_meridian.auth
+
+// The Blood half of the auth parity comparison (tools/goldens/auth/). It
+// runs only when compare.ts sets P6B_FAKE_ORIGIN and friends: every
+// scenario in test-fixtures/auth/scenarios.json goes through the real
+// network layer to the loopback fake server, and what was sent and
+// produced is written for compare.ts to diff against upstream. Without
+// those variables the test does nothing.
+
+priv fn env_or_empty(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+priv fn control(origin: str, method: str, path: str, body: Option<str>) -> str needs { AuthNet } {
+    let resp = AuthNet.send(NetRequest { method: method.clone(), url: "$origin$path", body: body.clone(), timeout_ms: 5000 }) catch {
+        NetError { .. } => { return "" },
+    }
+    resp.body.clone()
+}
+
+priv fn text_or_null(path: str) -> blood_meridian.routing.Js needs { std.sys.Fs } {
+    match blood_meridian.routing.read_optional(path) ?? .None {
+        .Some(t) => .Str(t),
+        .None => .Null,
+    }
+}
+
+priv fn exchange_js(r: ExchangeResult) -> blood_meridian.routing.Js {
+    match r {
+        .Ok => .Obj([("ok", .Bool(true))]),
+        .Failed { reason, status, detail } => {
+            let name: str = match reason {
+                .StateMismatch => "state_mismatch",
+                .RequestFailed => "request_failed",
+                .HttpError => "http_error",
+                .InvalidResponse => "invalid_response",
+                .MissingTokens => "missing_tokens",
+                .WriteFailed => "write_failed",
+            }
+            let fields: Vec<(str, blood_meridian.routing.Js)> = [("ok", .Bool(false)), ("reason", .Str(name))]
+            if status is .Some(s) {
+                fields.push(("status", .Num(s.to_f64())))
+            }
+            if detail is .Some(d) {
+                fields.push(("detail", .Str(d.clone())))
+            }
+            .Obj(fields)
+        },
+    }
+}
+
+test "auth parity scenarios against the fake server (compare.ts only)" {
+    provide { std.sys.Host } {
+        let origin = env_or_empty("P6B_FAKE_ORIGIN")
+        if origin.is_empty() {
+            return
+        }
+        let out_dir = env_or_empty("P6B_OUT")
+        let work = env_or_empty("P6B_WORK")
+        let config_dir = env_or_empty("P6B_CONFIG_DIR")
+        let version = env_or_empty("P6B_CLAUDE_VERSION")
+        let scenarios = js_parse_opt(std.sys.Fs.read_text(env_or_empty("P6B_SCENARIOS"))?) ?? .Arr([])
+        let cfg = AuthConfig {
+            endpoints: AuthEndpoints.at_origin(origin),
+            config_dir: config_dir.clone(),
+            platform: CredentialPlatform { darwin: false, home: std.path.join(work, "home"), cwd: work.clone(), keychain: KeychainAccess { account: "unused" } },
+            claude_code_version: if version.is_empty() { .None } else { .Some(version.clone()) },
+        }
+        std.sys.Fs.make_dir_all(out_dir)?
+        provide { AuthNet.Live(AuthNetConfig.loopback()), AuthClock.Live, AuthLog.Capture, CredentialIo.Live } {
+            let st = AuthState.new(config_dir)
+            st.organizations.enabled = true
+            let .Arr(items) = scenarios else { return }
+            for s in items {
+                let name = blood_meridian.routing.Js.str_of(jg(s, "name")) ?? ""
+                let action = blood_meridian.routing.Js.str_of(jg(s, "action")) ?? ""
+                let _ = control(origin, "POST", "/__fake/reset", .None)
+                let _ = control(origin, "POST", "/__fake/script", .Some(blood_meridian.routing.js_stringify(jg(s, "replies") ?? .Arr([]), 0)))
+                let claude_dir = std.path.join(std.path.join(work, "claude"), name)
+                std.sys.Fs.make_dir_all(claude_dir)?
+                let cred_file = std.path.join(claude_dir, ".credentials.json")
+                if jg(s, "credentials") is .Some(c) && !(c is .Null) {
+                    std.sys.write_text(cred_file, serialize_credentials(c))?
+                }
+                let store = cfg.store(.Some(claude_dir.clone()))
+                let lifecycle = lifecycle_file(config_dir)
+                let outcome: blood_meridian.routing.Js = .Obj([])
+                if action == "refresh" {
+                    let ok = refresh_oauth_token(store, cfg, mut st)
+                    settle_lifecycle_writes(mut st.lifecycle)
+                    outcome = .Obj([("ok", .Bool(ok)), ("credentials", text_or_null(cred_file)), ("lifecycle", text_or_null(lifecycle))])
+                } else if action == "usage" {
+                    let r = fetch_oauth_usage_result(UsageOptions { force: true, profile_id: .Some(name.clone()), claude_config_dir: .Some(claude_dir.clone()) }, cfg, mut st)
+                    let snapshot: blood_meridian.routing.Js = match r.snapshot {
+                        .Some(snap) => {
+                            let fields = obj_fields(.Some(snap.to_js()))
+                            blood_meridian.routing.js_delete(mut fields, "fetchedAt")
+                            .Obj(fields)
+                        },
+                        .None => .Null,
+                    }
+                    let error: blood_meridian.routing.Js = match r.error {
+                        .Some(e) => .Str(e.text()),
+                        .None => .Null,
+                    }
+                    outcome = .Obj([("snapshot", snapshot), ("error", error)])
+                } else if action == "organization" {
+                    let rec = refresh_organization_now(name, RefreshOrganizationOptions { store: .Some(store.clone()) }, cfg, mut st.organizations, 1)
+                    outcome = .Obj([("found", .Bool(rec.is_some())), ("organizations", text_or_null(organizations_file(config_dir)))])
+                } else if action == "exchange" {
+                    let r = exchange_authorization_code(ExchangeParams {
+                        code: "syn-code",
+                        returned_state: .Some("syn-state"),
+                        session_state: "syn-state",
+                        code_verifier: "syn-verifier",
+                        claude_config_dir: claude_dir.clone(),
+                    }, cfg, mut st)
+                    settle_lifecycle_writes(mut st.lifecycle)
+                    outcome = .Obj([("result", exchange_js(r)), ("credentials", text_or_null(cred_file)), ("lifecycle", text_or_null(lifecycle))])
+                } else if action == "reset" {
+                    let r = redeem_oauth_quota_reset(
+                        QuotaResetRequest { profile: name.clone(), grant_id: "launch-2610-fable", request_id: "req-1" },
+                        ResetOptions { claude_config_dir: .Some(claude_dir.clone()), profile_id: .Some(name.clone()) },
+                        cfg, mut st)
+                    outcome = .Obj([("result", r.to_js())])
+                }
+                // Upstream's queue drains in the background as soon as it can;
+                // the server does the same between requests.
+                settle_lifecycle_writes(mut st.lifecycle)
+                let requests = js_parse_opt(control(origin, "GET", "/__fake/requests", .None)) ?? .Null
+                let doc = blood_meridian.routing.js_stringify(.Obj([("outcome", outcome), ("requests", requests)]), 2)
+                doc.push("\n")
+                std.sys.write_text(std.path.join(out_dir, "$name.json"), doc)?
+            }
+        }
+        assert true
+    }
+}

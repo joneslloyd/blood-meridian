@@ -1,0 +1,1182 @@
+namespace blood_meridian.auth
+
+// The network half of src/proxy/oauthUsage.ts: the per-profile usage
+// fetch with its cache, last-good fallback, 401 refresh, 429 backoff and
+// token-rotation retry, banked resets (oauthResetGrants.ts), and the quota
+// reset redemption with its replay ledger. The snapshot itself is built by
+// P6a's `build_usage_snapshot`.
+
+/// `OAUTH_BETA_HEADER`, `OAUTH_USER_AGENT_FALLBACK_VERSION` (oauthUsage.ts:41-42).
+pub const OAUTH_BETA_HEADER: str = "oauth-2025-04-20"
+pub const OAUTH_USER_AGENT_FALLBACK_VERSION: str = "2.1.304"
+
+/// `DEFAULT_KEY` (oauthUsage.ts:279): the unscoped account's cache key.
+pub const USAGE_DEFAULT_KEY: str = "__default__"
+
+/// oauthUsage.ts:233-259.
+pub const CACHE_TTL_MS_DEFAULT: f64 = 30_000.0
+pub const CACHE_TTL_MS_MAX: f64 = 300_000.0
+pub const STALE_MAX_MS_DEFAULT: f64 = 900_000.0
+pub const RATE_LIMIT_BACKOFF_MS_DEFAULT: f64 = 60_000.0
+pub const EXPIRY_REFRESH_MARGIN_MS: f64 = 60_000.0
+pub const RATE_LIMIT_REFRESH_AFTER: u64 = 3
+pub const RATE_LIMIT_REFRESH_WINDOW_MS: f64 = 3_600_000.0
+pub const RATE_LIMIT_BACKOFF_MAX_MS: f64 = 900_000.0
+pub const OAUTH_USAGE_UPSTREAM_TIMEOUT_MS: f64 = 10_000.0
+
+/// `CLAUDE_CODE_VERSION_FORMAT` (oauthUsage.ts:43): `^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$`.
+pub fn is_claude_code_version(v: str) -> bool {
+    let i: u64 = 0
+    for part in 0..3 {
+        let start = i
+        while i < v.len() && v.byte(i) >= '0' && v.byte(i) <= '9' {
+            i += 1
+        }
+        if i == start {
+            return false
+        }
+        if part < 2 {
+            if i >= v.len() || v.byte(i) != '.' {
+                return false
+            }
+            i += 1
+        }
+    }
+    if i == v.len() {
+        return true
+    }
+    let sep = v.byte(i)
+    if sep != '-' && sep != '+' {
+        return false
+    }
+    i += 1
+    if i == v.len() {
+        return false
+    }
+    while i < v.len() {
+        let c = v.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '-'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// `oauthUserAgent()` (oauthUsage.ts:47).
+pub fn oauth_user_agent(bundled: Option<str>) -> str {
+    let version = match bundled {
+        .Some(b) if is_claude_code_version(b) => b.clone(),
+        _ => OAUTH_USER_AGENT_FALLBACK_VERSION,
+    }
+    "claude-cli/$version (external, cli)"
+}
+
+// --- Banked resets (oauthUsage.ts:314-360, oauthResetGrants.ts) ------------
+
+priv fn all_digits(s: str, from: u64, n: u64) -> bool {
+    if from + n > s.len() {
+        return false
+    }
+    for i in from..from + n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// `RESET_DATE_FORMAT` (oauthUsage.ts:314).
+pub fn is_reset_date(s: str) -> bool {
+    if !(all_digits(s, 0, 4) && s.len() >= 19 && s.byte(4) == '-' && all_digits(s, 5, 2) && s.byte(7) == '-' && all_digits(s, 8, 2)
+        && (s.byte(10) == 'T' || s.byte(10) == 't') && all_digits(s, 11, 2) && s.byte(13) == ':' && all_digits(s, 14, 2)
+        && s.byte(16) == ':' && all_digits(s, 17, 2)) {
+        return false
+    }
+    let i: u64 = 19
+    if i < s.len() && s.byte(i) == '.' {
+        let start = i + 1
+        i = start
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            i += 1
+        }
+        if i == start {
+            return false
+        }
+    }
+    if i == s.len() {
+        return true
+    }
+    if (s.byte(i) == 'Z' || s.byte(i) == 'z') && i + 1 == s.len() {
+        return true
+    }
+    if (s.byte(i) == '+' || s.byte(i) == '-') && i + 6 == s.len() && all_digits(s, i + 1, 2) && s.byte(i + 3) == ':' && all_digits(s, i + 4, 2) {
+        return true
+    }
+    false
+}
+
+priv fn has_timezone(s: str) -> bool {
+    let n = s.len()
+    if n >= 1 && (s.byte(n - 1) == 'Z' || s.byte(n - 1) == 'z') {
+        return true
+    }
+    n >= 6 && (s.byte(n - 6) == '+' || s.byte(n - 6) == '-') && s.byte(n - 3) == ':'
+}
+
+/// `parseResetDate` (oauthUsage.ts:317): an offset-less time is UTC.
+pub fn parse_reset_date(raw: Option<blood_meridian.routing.Js>) -> Option<f64> {
+    let .Some(s) = blood_meridian.routing.Js.str_of(raw) else { return .None }
+    if !is_reset_date(s) {
+        return .None
+    }
+    let text = if has_timezone(s) { s.clone() } else { "${s}Z" }
+    blood_meridian.routing.parse_iso_ms(text)
+}
+
+priv fn matches_charset(s: str, max: u64, extra: str) -> bool {
+    if s.is_empty() || blood_meridian.routing.utf16_len(s) > max {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || extra.contains(s[i..i + 1])
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// `GRANT_ID_FORMAT` (oauthUsage.ts:323): `^[a-z0-9_-]{1,40}$`.
+pub fn is_grant_id(s: str) -> bool {
+    matches_charset(s, 40, "_-")
+}
+
+priv fn js_bool_or_null(v: Option<blood_meridian.routing.Js>) -> blood_meridian.routing.Js {
+    match v {
+        .Some(.Bool(b)) => .Bool(b),
+        _ => .Null,
+    }
+}
+
+priv fn safe_integer(n: f64) -> bool {
+    n.is_finite() && n.floor() == n && n.abs() <= 9007199254740991.0
+}
+
+/// `FABLE_LAUNCH_GRANTS` (oauthResetGrants.ts:43).
+priv fn fable_launch_grant(id: str) -> bool {
+    id == "launch-2610-fable" || id == "launch-2610-fable-6mo" || id == "launch-2610-fable-12mo"
+}
+
+/// `parseResetGrantMetadata` (oauthResetGrants.ts:45): the grant's kind and
+/// the optional metadata fields, in key order.
+pub fn reset_grant_metadata(grant: blood_meridian.routing.Js, id: Option<str>) -> Vec<(str, blood_meridian.routing.Js)> {
+    let provider_type = blood_meridian.routing.Js.str_of(jg(grant, "type"))
+    let gives_back = blood_meridian.routing.Js.bool_of(jg(grant, "gives_back_weekly"))
+    let label = blood_meridian.routing.Js.str_of(jg(grant, "label"))
+    // `clears`: absent or null means the scope is missing; a non-empty
+    // string array is the scope; anything else is unreadable.
+    let clears: Option<Vec<str>> = .None
+    let scope_missing = false
+    match jg(grant, "clears") {
+        .None => scope_missing = true,
+        .Some(.Null) => scope_missing = true,
+        .Some(.Arr(items)) => {
+            let out: Vec<str> = []
+            let ok = true
+            for it in items {
+                if it is .Str(s) && !s.is_empty() {
+                    out.push(s.clone())
+                } else {
+                    ok = false
+                }
+            }
+            if ok {
+                clears = .Some(out)
+            }
+        },
+        _ => {},
+    }
+    let percent: Option<Vec<(str, blood_meridian.routing.Js)>> = match jg(grant, "percent_used") {
+        .Some(.Obj(fields)) => {
+            let out: Vec<(str, blood_meridian.routing.Js)> = []
+            for f in blood_meridian.routing.js_property_order(fields) {
+                if f.0.is_empty() {
+                    continue
+                }
+                if f.1 is .Num(n) && n >= 0.0 && n <= 100.0 {
+                    out.push((f.0.clone(), .Num(n)))
+                }
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+    let has_seven_day = match clears {
+        .Some(cs) => cs.contains("seven_day"),
+        .None => false,
+    }
+    let kind: str = "unknown"
+    if has_seven_day || (scope_missing && id == .Some("full-reset-2611") && gives_back != .Some(true)) {
+        kind = "full"
+    } else if id is .Some(i) && fable_launch_grant(i) && gives_back != .Some(false) {
+        let only_fable_windows = match clears {
+            .Some(cs) => {
+                let all = true
+                for w in cs {
+                    if w != "seven_day_overage_included" && w != "five_hour" {
+                        all = false
+                    }
+                }
+                cs.contains("seven_day_overage_included") && all
+            },
+            .None => false,
+        }
+        if scope_missing || only_fable_windows {
+            kind = "fable"
+        }
+    }
+    let out: Vec<(str, blood_meridian.routing.Js)> = [("kind", .Str(kind))]
+    if provider_type is .Some(t) {
+        out.push(("providerType", .Str(t.clone())))
+    }
+    if clears is .Some(cs) {
+        out.push(("clears", str_array(cs)))
+    }
+    if gives_back is .Some(g) {
+        out.push(("givesBackWeekly", .Bool(g)))
+    }
+    if label is .Some(l) {
+        out.push(("description", .Str(l.clone())))
+    }
+    if percent is .Some(p) {
+        out.push(("percentUsed", .Obj(p)))
+    }
+    out
+}
+
+/// `INELIGIBLE_REASON_FORMAT` (oauthUsage.ts:324): `^[a-z0-9_]{1,64}$`.
+priv fn is_ineligible_reason(s: str) -> bool {
+    matches_charset(s, 64, "_")
+}
+
+/// `parseBankedResets` (oauthUsage.ts:331): the `cedar_ember` member as the
+/// snapshot's `bankedResets`, or `.None`.
+pub fn parse_banked_resets(raw: Option<blood_meridian.routing.Js>) -> Option<blood_meridian.routing.Js> {
+    let .Some(r) = raw else { return .None }
+    let .Obj(_) = r else { return .None }
+    let .Some(eligible) = blood_meridian.routing.Js.bool_of(blood_meridian.routing.Js.get(r, "eligible")) else { return .None }
+    let .Some(.Arr(raw_grants)) = blood_meridian.routing.Js.get(r, "grants") else { return .None }
+    let grants: Vec<blood_meridian.routing.Js> = []
+    let ids: Vec<str> = []
+    for g in raw_grants {
+        let .Obj(_) = g else { continue }
+        let .Some(left) = blood_meridian.routing.Js.num_of(blood_meridian.routing.Js.get(g, "resets_left")) else { continue }
+        if !safe_integer(left) || left < 0.0 {
+            continue
+        }
+        let id = blood_meridian.routing.Js.str_of(blood_meridian.routing.Js.get(g, "id"))
+        if id is .Some(i) {
+            ids.push(i.clone())
+        }
+        let fields: Vec<(str, blood_meridian.routing.Js)> = [
+            ("id", blood_meridian.routing.js_str_or_null(id)),
+            ("resetsLeft", .Num(left)),
+            ("expiresAt", blood_meridian.routing.js_num_or_null(parse_reset_date(blood_meridian.routing.Js.get(g, "ends_at")))),
+            ("startsAt", blood_meridian.routing.js_num_or_null(parse_reset_date(blood_meridian.routing.Js.get(g, "starts_at")))),
+            ("paused", js_bool_or_null(blood_meridian.routing.Js.get(g, "paused"))),
+            ("usableNow", js_bool_or_null(blood_meridian.routing.Js.get(g, "usable_now"))),
+        ]
+        for m in reset_grant_metadata(g, id) {
+            fields.push(m.clone())
+        }
+        grants.push(.Obj(fields))
+    }
+    let next = blood_meridian.routing.Js.str_of(blood_meridian.routing.Js.get(r, "next_grant_id"))
+    let reason = blood_meridian.routing.Js.str_of(blood_meridian.routing.Js.get(r, "ineligible_reason"))
+    let next_ok: Option<str> = match next {
+        .Some(n) if is_grant_id(n) && ids.contains(n) => .Some(n.clone()),
+        _ => .None,
+    }
+    let reason_ok: Option<str> = match reason {
+        .Some(x) if is_ineligible_reason(x) => .Some(x.clone()),
+        _ => .None,
+    }
+    .Some(.Obj([
+        ("eligible", .Bool(eligible)),
+        ("ineligibleReason", blood_meridian.routing.js_str_or_null(reason_ok)),
+        ("nextGrantId", blood_meridian.routing.js_str_or_null(next_ok)),
+        ("grants", .Arr(grants)),
+    ]))
+}
+
+// --- Snapshots ---------------------------------------------------------------
+
+/// `OAuthUsageSnapshot` (oauthUsage.ts:125): P6a's snapshot plus banked resets.
+@derive(Eq, Show)
+pub struct OAuthUsageSnapshot {
+    pub usage: blood_meridian.routing.UsageSnapshot
+    pub banked_resets: Option<blood_meridian.routing.Js> = .None
+}
+
+pub fn OAuthUsageSnapshot.fetched_at(s: OAuthUsageSnapshot) -> f64 {
+    s.usage.fetched_at
+}
+
+pub fn OAuthUsageSnapshot.stale(s: OAuthUsageSnapshot) -> bool {
+    s.usage.stale
+}
+
+/// `{ ...snapshot, stale: true }`.
+pub fn OAuthUsageSnapshot.as_stale(s: OAuthUsageSnapshot) -> OAuthUsageSnapshot {
+    let out = s.clone()
+    out.usage.stale = true
+    out
+}
+
+/// `buildSnapshot` (oauthUsage.ts:394), stamped `fetched_at`.
+pub fn build_oauth_usage_snapshot(raw: blood_meridian.routing.Js, fetched_at: f64) -> OAuthUsageSnapshot {
+    OAuthUsageSnapshot {
+        usage: blood_meridian.routing.build_usage_snapshot(raw, fetched_at),
+        banked_resets: parse_banked_resets(blood_meridian.routing.Js.get(raw, "cedar_ember")),
+    }
+}
+
+pub fn usage_windows_js(windows: [blood_meridian.routing.UsageWindow]) -> blood_meridian.routing.Js {
+    let out: Vec<blood_meridian.routing.Js> = []
+    for w in windows {
+        out.push(.Obj([
+            ("type", .Str(w.window_type.clone())),
+            ("utilization", blood_meridian.routing.js_num_or_null(w.utilization)),
+            ("resetsAt", blood_meridian.routing.js_num_or_null(w.resets_at)),
+        ]))
+    }
+    .Arr(out)
+}
+
+pub fn extra_usage_js(e: Option<blood_meridian.routing.ExtraUsageInfo>) -> blood_meridian.routing.Js {
+    let .Some(x) = e else { return .Null }
+    .Obj([
+        ("isEnabled", .Bool(x.is_enabled)),
+        ("monthlyLimit", .Num(x.monthly_limit)),
+        ("usedCredits", .Num(x.used_credits)),
+        ("utilization", blood_meridian.routing.js_num_or_null(x.utilization)),
+        ("currency", .Str(x.currency.clone())),
+        ("exponent", .Num(x.exponent)),
+    ])
+}
+
+/// The snapshot as JSON, in upstream's key order (`stale` only when set).
+pub fn OAuthUsageSnapshot.to_js(s: OAuthUsageSnapshot) -> blood_meridian.routing.Js {
+    let fields: Vec<(str, blood_meridian.routing.Js)> = [
+        ("windows", usage_windows_js(s.usage.windows)),
+        ("extraUsage", extra_usage_js(s.usage.extra_usage)),
+        ("bankedResets", s.banked_resets.clone() ?? .Null),
+        ("fetchedAt", .Num(s.usage.fetched_at)),
+    ]
+    if s.usage.stale {
+        fields.push(("stale", .Bool(true)))
+    }
+    .Obj(fields)
+}
+
+/// `OAuthUsageError` (oauthUsage.ts:150).
+@derive(Copy, Eq, Show)
+pub enum UsageError {
+    NoToken
+    RateLimited
+    UpstreamError
+}
+
+pub fn UsageError.text(e: UsageError) -> str {
+    match e {
+        .NoToken => "no_token",
+        .RateLimited => "rate_limited",
+        .UpstreamError => "upstream_error",
+    }
+}
+
+/// `OAuthUsageFailure` (oauthUsage.ts:169).
+@derive(Eq, Show)
+pub struct UsageFailure {
+    pub reason: UsageError
+    pub consecutive_failures: u64
+    pub last_failure_at: f64
+}
+
+pub fn UsageFailure.to_js(f: UsageFailure) -> blood_meridian.routing.Js {
+    .Obj([
+        ("reason", .Str(f.reason.text())),
+        ("consecutiveFailures", .Num(f.consecutive_failures.to_f64())),
+        ("lastFailureAt", .Num(f.last_failure_at)),
+    ])
+}
+
+/// `OAuthUsageResult` (oauthUsage.ts:177). `fresh_observed_at` is set when
+/// this fetch obtained a genuinely new, non-stale reading: the
+/// `onFreshSnapshot(snapshot, observedAt)` call upstream makes.
+@derive(Eq, Show)
+pub struct UsageResult {
+    pub snapshot: Option<OAuthUsageSnapshot>
+    pub error: Option<UsageError>
+    pub failure: Option<UsageFailure> = .None
+    pub last_good: Option<OAuthUsageSnapshot> = .None
+    pub fresh_observed_at: Option<f64> = .None
+}
+
+/// `toUsageEntry` (oauthUsage.ts:215): the per-profile shape the quota
+/// routes serve.
+pub fn UsageResult.to_entry_fields(r: UsageResult) -> Vec<(str, blood_meridian.routing.Js)> {
+    let shown: Option<OAuthUsageSnapshot> = match r.snapshot {
+        .Some(s) => .Some(s.clone()),
+        .None => r.last_good.clone(),
+    }
+    let stale = shown.is_some() && (match r.snapshot {
+        .None => true,
+        .Some(s) => s.usage.stale,
+    })
+    let (windows, extra, banked, fetched): (blood_meridian.routing.Js, blood_meridian.routing.Js, blood_meridian.routing.Js, blood_meridian.routing.Js) = match shown {
+        .Some(s) => (usage_windows_js(s.usage.windows), extra_usage_js(s.usage.extra_usage), s.banked_resets.clone() ?? .Null, .Num(s.usage.fetched_at)),
+        .None => (.Arr([]), .Null, .Null, .Null),
+    }
+    [
+        ("windows", windows),
+        ("extraUsage", extra),
+        ("bankedResets", banked),
+        ("fetchedAt", fetched),
+        ("stale", .Bool(stale)),
+        ("error", match r.error {
+            .Some(e) => .Str(e.text()),
+            .None => .Null,
+        }),
+        ("failure", match r.failure {
+            .Some(f) => f.to_js(),
+            .None => .Null,
+        }),
+    ]
+}
+
+// --- Per-profile state -------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct RateLimitRun {
+    pub token_hash: str
+    pub count: u64
+}
+
+@derive(Eq, Show)
+pub struct ResetLedgerEntry {
+    pub grant_id: str
+    pub result: ResetResult
+    pub settled_at: f64
+}
+
+/// The module maps of oauthUsage.ts:270-278, 727-729. Requests run one at a
+/// time here, so there is no in-flight table to share.
+@derive(Eq, Show)
+pub struct UsageState {
+    priv cache: Vec<(str, OAuthUsageSnapshot)> = []
+    priv rate_limited_until: Vec<(str, f64)> = []
+    priv backoff: Vec<(str, f64)> = []
+    priv failures: Vec<(str, UsageFailure)> = []
+    priv runs: Vec<(str, RateLimitRun)> = []
+    priv last_refresh_429: Vec<(str, f64)> = []
+    priv reset_inflight: Vec<(str, (str, str))> = []
+    priv reset_ledger: Vec<(str, ResetLedgerEntry)> = []
+}
+
+pub fn kv_get<T: std.Clone>(xs: [(str, T)], k: str) -> Option<T> {
+    for x in xs {
+        if x.0 == k {
+            return .Some(x.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn kv_put<T: std.Clone>(mut xs: Vec<(str, T)>, k: str, move v: T) {
+    for x in mut xs {
+        if x.0 == k {
+            x.1 = v
+            return
+        }
+    }
+    xs.push((k.clone(), v))
+}
+
+pub fn kv_del<T>(mut xs: Vec<(str, T)>, k: str) {
+    xs.retain { x => x.0 != k }
+}
+
+/// `peekOAuthUsage` (oauthUsage.ts:1056): the last reading, stale or not.
+pub fn peek_oauth_usage(st: UsageState, profile_id: Option<str>) -> Option<OAuthUsageSnapshot> {
+    kv_get(st.cache, profile_id.clone() ?? USAGE_DEFAULT_KEY)
+}
+
+/// `clearOAuthUsageForProfile` (oauthUsage.ts:1061).
+pub fn clear_oauth_usage_for_profile(mut st: UsageState, profile_id: Option<str>) {
+    let k = profile_id.clone() ?? USAGE_DEFAULT_KEY
+    kv_del(mut st.cache, k)
+    kv_del(mut st.rate_limited_until, k)
+    kv_del(mut st.backoff, k)
+    kv_del(mut st.failures, k)
+    kv_del(mut st.runs, k)
+    kv_del(mut st.last_refresh_429, k)
+}
+
+/// `resetOAuthUsageCache` (oauthUsage.ts:1073).
+pub fn reset_oauth_usage_cache(mut st: UsageState) {
+    st = UsageState {}
+}
+
+/// Seeds a reading, as an earlier fetch would have left it.
+pub fn remember_usage_snapshot(mut st: UsageState, profile_id: Option<str>, snapshot: OAuthUsageSnapshot) {
+    kv_put(mut st.cache, profile_id.clone() ?? USAGE_DEFAULT_KEY, snapshot.clone())
+}
+
+priv fn record_failure(mut st: UsageState, key: str, reason: UsageError, now: f64) {
+    let prev = kv_get(st.failures, key)
+    let n: u64 = match prev {
+        .Some(p) => p.consecutive_failures,
+        .None => 0,
+    }
+    kv_put(mut st.failures, key, UsageFailure { reason, consecutive_failures: n + 1, last_failure_at: now })
+}
+
+priv fn with_provenance(st: UsageState, key: str, move raw: UsageResult) -> UsageResult {
+    let out = raw
+    out.failure = kv_get(st.failures, key)
+    out.last_good = kv_get(st.cache, key)
+    out
+}
+
+/// What [[fetch_oauth_usage_result]] is asked to do (`FetchOAuthUsageOpts`).
+@derive(Eq, Show)
+pub struct UsageOptions {
+    pub ttl_ms: Option<f64> = .None
+    pub stale_max_ms: Option<f64> = .None
+    pub rate_limit_backoff_ms: Option<f64> = .None
+    pub force: bool = false
+    pub store: Option<CredentialStore> = .None
+    pub profile_id: Option<str> = .None
+    pub claude_config_dir: Option<str> = .None
+    /// `followedUsageSnapshot(profileId ?? "default")`, when following.
+    pub followed: Option<OAuthUsageSnapshot> = .None
+}
+
+priv fn non_negative_finite(v: Option<f64>, fallback: f64) -> f64 {
+    match v {
+        .Some(x) if x.is_finite() && x >= 0.0 => x,
+        _ => fallback,
+    }
+}
+
+/// `staleOr` (oauthUsage.ts:889): the last-good reading inside the stale
+/// bound, else the error. `attempted` counts a failure.
+priv fn stale_or(mut st: UsageState, key: str, reason: str, error: UsageError, attempted: bool, stale_max_ms: f64) -> UsageResult needs { AuthClock, AuthLog } {
+    if attempted {
+        record_failure(mut st, key, error, AuthClock.now_ms())
+    }
+    if kv_get(st.cache, key) is .Some(last) {
+        let age = AuthClock.now_ms() - last.usage.fetched_at
+        if age < stale_max_ms {
+            claude_log("oauth_usage.serving_stale", [("profile", .Str(key.clone())), ("reason", .Str(reason.clone())), ("ageMs", .Num(age))])
+            return UsageResult { snapshot: .Some(last.as_stale()), error: .None }
+        }
+    }
+    UsageResult { snapshot: .None, error: .Some(error) }
+}
+
+/// `readAccessToken`: `creds?.claudeAiOauth?.accessToken ?? null`, as text.
+priv fn read_access_token(store: CredentialStore) -> Option<str> needs { CredentialIo } {
+    let v = present_value(oauth_field(CredentialIo.read(store), "accessToken"))
+    token_text(v)
+}
+
+priv fn present_value(v: Option<blood_meridian.routing.Js>) -> Option<blood_meridian.routing.Js> {
+    match v {
+        .Some(.Null) => .None,
+        other => other.clone(),
+    }
+}
+
+/// A token as it would be interpolated into `Bearer ${token}`; `.None` for a falsy one.
+priv fn token_text(v: Option<blood_meridian.routing.Js>) -> Option<str> {
+    let .Some(j) = v else { return .None }
+    if !j.truthy() {
+        return .None
+    }
+    match j {
+        .Str(s) => .Some(s.clone()),
+        .Num(n) => .Some(blood_meridian.config.js_number_string(n)),
+        .Bool(b) => .Some(if b { "true" } else { "false" }),
+        .Arr(_) => .Some(blood_meridian.routing.js_stringify(j, 0)),
+        _ => .Some("[object Object]"),
+    }
+}
+
+/// `refreshAndRead` (oauthUsage.ts:442).
+priv fn refresh_and_read(store: CredentialStore, key: str, trigger: str, cfg: AuthConfig, mut st: AuthState) -> Option<str> needs { AuthNet, AuthLog, AuthClock, CredentialIo } {
+    if refresh_oauth_token(store, cfg, mut st) {
+        if read_access_token(store) is .Some(t) {
+            return .Some(t)
+        }
+    }
+    claude_log("oauth_usage.refresh_failed", [("profile", .Str(key.clone())), ("trigger", .Str(trigger.clone()))])
+    .None
+}
+
+/// `tokenForCall` (oauthUsage.ts:459): the stored token, renewed first when
+/// it is within a minute of expiry (except under read-only).
+priv fn token_for_call(store: CredentialStore, key: str, cfg: AuthConfig, mut st: AuthState) -> Option<str> needs { AuthNet, AuthLog, AuthClock, CredentialIo } {
+    let credentials = CredentialIo.read(store)
+    let token = token_text(present_value(oauth_field(credentials, "accessToken")))
+    let .Some(t) = token else { return .None }
+    let .Some(expires_at) = oauth_num(credentials, "expiresAt") else { return .Some(t) }
+    if expires_at - AuthClock.now_ms() > EXPIRY_REFRESH_MARGIN_MS {
+        return .Some(t)
+    }
+    if cfg.read_only {
+        return .Some(t)
+    }
+    claude_log("oauth_usage.refresh_on_expiry", [("profile", .Str(key.clone()))])
+    blood_meridian.config.first_some(refresh_and_read(store, key, "expiry", cfg, mut st), .Some(t))
+}
+
+/// A usage call's outcome: the parsed body, or a status with its Retry-After.
+@derive(Eq, Show)
+priv enum UsageCall {
+    Body(blood_meridian.routing.Js)
+    Status { status: u64, retry_after_ms: Option<f64> }
+}
+
+/// The usage request (oauthUsage.ts:497).
+pub fn usage_request(token: str, cfg: AuthConfig) -> NetRequest {
+    NetRequest {
+        method: "GET",
+        url: cfg.endpoints.usage_url.clone(),
+        headers: [
+            ("Authorization", "Bearer $token"),
+            ("anthropic-beta", OAUTH_BETA_HEADER),
+            ("Accept", "application/json"),
+            ("User-Agent", oauth_user_agent(cfg.claude_code_version)),
+        ],
+        timeout_ms: 10_000,
+    }
+}
+
+/// `callAnthropic` (oauthUsage.ts:492). `Err` is the message of a request
+/// that threw (no response, or a body that is not JSON).
+priv fn call_anthropic(token: str, cfg: AuthConfig) -> Result<UsageCall, str> needs { AuthNet, AuthClock } {
+    let resp = AuthNet.send(usage_request(token, cfg)) catch {
+        NetError { message } => { return .Err(message.clone()) },
+    }
+    if !resp.ok() {
+        let retry = blood_meridian.errors.parse_retry_after_ms(resp.header("retry-after"), AuthClock.now_ms().to_i64())
+        return .Ok(.Status { status: resp.status, retry_after_ms: retry })
+    }
+    let body = blood_meridian.routing.js_parse(resp.body) catch {
+        blood_meridian.routing.JsonSyntaxError { message } => { return .Err(message.clone()) },
+    }
+    .Ok(.Body(body))
+}
+
+priv fn count_rate_limited(mut st: UsageState, key: str, token: str) -> u64 {
+    let hash = blood_meridian.session.sha256_hex(token)
+    let count: u64 = match kv_get(st.runs, key) {
+        .Some(r) if r.token_hash == hash => r.count + 1,
+        _ => 1,
+    }
+    kv_put(mut st.runs, key, RateLimitRun { token_hash: hash, count })
+    count
+}
+
+priv fn claim_rate_limit_refresh(mut st: UsageState, key: str, run_length: u64, read_only: bool, now: f64) -> bool {
+    if run_length < RATE_LIMIT_REFRESH_AFTER || read_only {
+        return false
+    }
+    if kv_get(st.last_refresh_429, key) is .Some(last) && now - last < RATE_LIMIT_REFRESH_WINDOW_MS {
+        return false
+    }
+    kv_put(mut st.last_refresh_429, key, now)
+    true
+}
+
+/// `Math.round`.
+pub fn js_round(x: f64) -> f64 {
+    (x + 0.5).floor()
+}
+
+/// `fetchOAuthUsageResult` (oauthUsage.ts:844, 866).
+pub fn fetch_oauth_usage_result(opts: UsageOptions, cfg: AuthConfig, mut st: AuthState) -> UsageResult needs { AuthNet, AuthLog, AuthClock, CredentialIo } {
+    let key = opts.profile_id.clone() ?? USAGE_DEFAULT_KEY
+    let raw = fetch_usage_raw(opts, key, cfg, mut st)
+    with_provenance(st.usage, key, raw)
+}
+
+priv fn fetch_usage_raw(opts: UsageOptions, key: str, cfg: AuthConfig, mut st: AuthState) -> UsageResult needs { AuthNet, AuthLog, AuthClock, CredentialIo } {
+    let env_ttl: f64 = match cfg.usage_cache_ttl_env {
+        .Some(v) => v.to_f64(),
+        .None => 0.0,
+    }
+    let ttl = opts.ttl_ms ?? CACHE_TTL_MS_MAX.min(CACHE_TTL_MS_DEFAULT.max(env_ttl))
+    let stale_max = non_negative_finite(opts.stale_max_ms, STALE_MAX_MS_DEFAULT)
+    let request_started_at = AuthClock.now_ms()
+
+    if !opts.force {
+        if kv_get(st.usage.cache, key) is .Some(cached) && AuthClock.now_ms() - cached.usage.fetched_at < ttl {
+            return UsageResult { snapshot: .Some(cached), error: .None }
+        }
+    }
+
+    // A followed instance's figures cost the rate limit nothing, so they
+    // come before the credential read and the cooldown.
+    if !opts.force {
+        if opts.followed is .Some(followed) {
+            let local = kv_get(st.usage.cache, key)
+            if local is .Some(l) && l.usage.fetched_at > followed.usage.fetched_at {
+                return UsageResult { snapshot: .Some(l.clone()), error: .None }
+            }
+            let is_new = !followed.usage.stale && (match local {
+                .None => true,
+                .Some(l) => followed.usage.fetched_at > l.usage.fetched_at,
+            })
+            kv_put(mut st.usage.cache, key, followed.clone())
+            kv_del(mut st.usage.failures, key)
+            let observed: Option<f64> = if is_new {
+                .Some(request_started_at.min(followed.usage.fetched_at) - OAUTH_USAGE_UPSTREAM_TIMEOUT_MS)
+            } else {
+                .None
+            }
+            return UsageResult { snapshot: .Some(followed.clone()), error: .None, fresh_observed_at: observed }
+        }
+    }
+
+    if kv_get(st.usage.rate_limited_until, key) is .Some(until) {
+        if AuthClock.now_ms() < until {
+            return stale_or(mut st.usage, key, "rate_limited", .RateLimited, false, stale_max)
+        }
+        kv_del(mut st.usage.rate_limited_until, key)
+    }
+
+    let store = opts.store.clone() ?? cfg.store(opts.claude_config_dir)
+    let backoff_ms = non_negative_finite(opts.rate_limit_backoff_ms, RATE_LIMIT_BACKOFF_MS_DEFAULT)
+
+    let .Some(first_token) = token_for_call(store, key, cfg, mut st) else {
+        claude_log("oauth_usage.no_token", [("profile", .Str(key.clone()))])
+        return stale_or(mut st.usage, key, "no_token", .NoToken, true, stale_max)
+    }
+    let token = first_token
+    let started_at = AuthClock.now_ms()
+    let result = call_anthropic(token, cfg)
+    if is_status(result, 401) {
+        claude_log("oauth_usage.token_refresh_attempt", [("profile", .Str(key.clone()))])
+        if !refresh_oauth_token(store, cfg, mut st) {
+            claude_log("oauth_usage.refresh_failed", [("profile", .Str(key.clone()))])
+            return stale_or(mut st.usage, key, "refresh_failed", .UpstreamError, true, stale_max)
+        }
+        let .Some(new_token) = read_access_token(store) else {
+            return stale_or(mut st.usage, key, "no_token_after_refresh", .NoToken, true, stale_max)
+        }
+        token = new_token
+        started_at = AuthClock.now_ms()
+        result = call_anthropic(token, cfg)
+    }
+    if is_status(result, 429) {
+        // After RATE_LIMIT_REFRESH_AFTER 429s on one token, renew once
+        // (per hour) and retry with the new token's bucket.
+        let run = count_rate_limited(mut st.usage, key, token)
+        if claim_rate_limit_refresh(mut st.usage, key, run, cfg.read_only, AuthClock.now_ms()) {
+            claude_log("oauth_usage.refresh_on_429", [("profile", .Str(key.clone())), ("runLength", .Num(run.to_f64()))])
+            if refresh_and_read(store, key, "rate_limited", cfg, mut st) is .Some(new_token) {
+                let retried = call_anthropic(new_token, cfg)
+                if is_status(retried, 429) {
+                    let _ = count_rate_limited(mut st.usage, key, new_token)
+                } else {
+                    kv_del(mut st.usage.runs, key)
+                }
+                result = retried
+            }
+        }
+    } else {
+        kv_del(mut st.usage.runs, key)
+    }
+    match result {
+        .Err(message) => {
+            claude_log("oauth_usage.fetch_failed", [("profile", .Str(key.clone())), ("error", .Str(message.clone()))])
+            stale_or(mut st.usage, key, "exception", .UpstreamError, true, stale_max)
+        },
+        .Ok(.Status { status, retry_after_ms }) => {
+            if status == 429 {
+                let floor = RATE_LIMIT_BACKOFF_MAX_MS.min(backoff_ms)
+                let cap = RATE_LIMIT_BACKOFF_MAX_MS.min(stale_max.max(floor))
+                let retry: f64 = match retry_after_ms {
+                    .Some(r) if r.is_finite() && r > 0.0 => cap.min(floor.max(r)),
+                    _ => {
+                        let previous = kv_get(st.usage.backoff, key)
+                        let nominal = cap.min(floor.max(match previous {
+                            .Some(p) => p * 2.0,
+                            .None => floor,
+                        }))
+                        kv_put(mut st.usage.backoff, key, nominal)
+                        cap.min(floor.max(js_round(nominal * (0.8 + AuthClock.random_unit() * 0.4))))
+                    },
+                }
+                kv_put(mut st.usage.rate_limited_until, key, AuthClock.now_ms() + retry)
+            }
+            claude_log("oauth_usage.upstream_error", [("profile", .Str(key.clone())), ("status", .Num(status.to_f64()))])
+            let error: UsageError = if status == 429 { .RateLimited } else { .UpstreamError }
+            stale_or(mut st.usage, key, "upstream_$status", error, true, stale_max)
+        },
+        .Ok(.Body(body)) => {
+            kv_del(mut st.usage.rate_limited_until, key)
+            kv_del(mut st.usage.backoff, key)
+            kv_del(mut st.usage.failures, key)
+            let snapshot = build_oauth_usage_snapshot(body, AuthClock.now_ms())
+            kv_put(mut st.usage.cache, key, snapshot.clone())
+            let observed = started_at.min(snapshot.usage.fetched_at)
+            UsageResult { snapshot: .Some(snapshot), error: .None, fresh_observed_at: .Some(observed) }
+        },
+    }
+}
+
+priv fn is_status(r: Result<UsageCall, str>, code: u64) -> bool {
+    match r {
+        .Ok(.Status { status, .. }) => status == code,
+        _ => false,
+    }
+}
+
+/// `fetchOAuthUsage` (oauthUsage.ts:828): the snapshot alone.
+pub fn fetch_oauth_usage(opts: UsageOptions, cfg: AuthConfig, mut st: AuthState) -> Option<OAuthUsageSnapshot> needs { AuthNet, AuthLog, AuthClock, CredentialIo } {
+    fetch_oauth_usage_result(opts, cfg, mut st).snapshot
+}
+
+// --- Quota reset redemption (oauthUsage.ts:590-782) --------------------------
+
+/// `OAuthQuotaResetRequest`.
+@derive(Eq, Show)
+pub struct QuotaResetRequest {
+    pub profile: str
+    pub grant_id: str
+    pub request_id: str
+}
+
+/// `^[A-Za-z0-9_-]{1,64}$`.
+priv fn is_request_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// `quotaResetBody.safeParse` (oauthUsage.ts:590): a strict object with a
+/// non-empty `profile`, a grant id and a request id.
+pub fn parse_quota_reset_body(body: blood_meridian.routing.Js) -> Option<QuotaResetRequest> {
+    let .Obj(fields) = body else { return .None }
+    for f in fields {
+        if f.0 != "profile" && f.0 != "grantId" && f.0 != "requestId" {
+            return .None
+        }
+    }
+    let .Some(profile) = blood_meridian.routing.Js.str_of(blood_meridian.routing.Js.get(body, "profile")) else { return .None }
+    let .Some(grant) = blood_meridian.routing.Js.str_of(blood_meridian.routing.Js.get(body, "grantId")) else { return .None }
+    let .Some(request) = blood_meridian.routing.Js.str_of(blood_meridian.routing.Js.get(body, "requestId")) else { return .None }
+    if blood_meridian.routing.utf16_len(profile) < 1 || !is_grant_id(grant) || !is_request_id(request) {
+        return .None
+    }
+    .Some(QuotaResetRequest { profile, grant_id: grant, request_id: request })
+}
+
+/// zod's `uuid()` (zod/v4/core/regexes.js:22): RFC 9562 versions 1-8, plus
+/// the nil and max UUIDs.
+pub fn is_zod_uuid(s: str) -> bool {
+    if s == "00000000-0000-0000-0000-000000000000" || s == "ffffffff-ffff-ffff-ffff-ffffffffffff" {
+        return true
+    }
+    if s.len() != 36 {
+        return false
+    }
+    for i in 0..36 {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' {
+                return false
+            }
+            continue
+        }
+        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !hex {
+            return false
+        }
+    }
+    let v = s.byte(14)
+    let variant = s.byte(19)
+    v >= '1' && v <= '8' && (variant == '8' || variant == '9' || variant == 'a' || variant == 'b' || variant == 'A' || variant == 'B')
+}
+
+/// The result of one redemption (`OAuthResetResult`).
+@derive(Eq, Show)
+pub enum ResetResult {
+    Failed { status: u64, code: str, message: str, indeterminate: bool, dispatched: bool }
+    Done { result: str, reason: Option<str>, resets_left: Option<f64>, cleared: Vec<str>, weekly_resets_at: Option<f64>, cooldown_until: Option<f64> }
+}
+
+pub fn ResetResult.ok(r: ResetResult) -> bool {
+    r is .Done { .. }
+}
+
+pub fn ResetResult.dispatched(r: ResetResult) -> bool {
+    match r {
+        .Failed { dispatched, .. } => dispatched,
+        .Done { .. } => false,
+    }
+}
+
+pub fn ResetResult.to_js(r: ResetResult) -> blood_meridian.routing.Js {
+    match r {
+        .Failed { status, code, message, indeterminate, dispatched } => .Obj([
+            ("ok", .Bool(false)),
+            ("status", .Num(status.to_f64())),
+            ("code", .Str(code.clone())),
+            ("message", .Str(message.clone())),
+            ("indeterminate", .Bool(indeterminate)),
+            ("dispatched", .Bool(dispatched)),
+        ]),
+        .Done { result, reason, resets_left, cleared, weekly_resets_at, cooldown_until } => .Obj([
+            ("ok", .Bool(true)),
+            ("outcome", .Obj([
+                ("result", .Str(result.clone())),
+                ("reason", blood_meridian.routing.js_str_or_null(reason)),
+                ("resetsLeft", blood_meridian.routing.js_num_or_null(resets_left)),
+                ("cleared", str_array(cleared)),
+                ("weeklyResetsAt", blood_meridian.routing.js_num_or_null(weekly_resets_at)),
+                ("cooldownUntil", blood_meridian.routing.js_num_or_null(cooldown_until)),
+            ])),
+        ]),
+    }
+}
+
+priv fn reset_fail(status: u64, code: str, message: str, indeterminate: bool) -> ResetResult {
+    ResetResult.Failed { status, code: code.clone(), message: message.clone(), indeterminate, dispatched: false }
+}
+
+priv fn after_dispatch(r: ResetResult) -> ResetResult {
+    match r {
+        .Failed { status, code, message, indeterminate, .. } => .Failed { status, code: code.clone(), message: message.clone(), indeterminate, dispatched: true },
+        other => other.clone(),
+    }
+}
+
+/// `httpFailure` (oauthUsage.ts:646).
+priv fn http_failure(status: u64) -> ResetResult {
+    if status == 401 || status == 403 {
+        return reset_fail(502, "upstream_auth", "Upstream rejected OAuth credentials", false)
+    }
+    if status == 429 {
+        return reset_fail(429, "rate_limited", "Upstream rate limited the request", false)
+    }
+    reset_fail(502, "upstream_error", "Upstream request failed", false)
+}
+
+/// `invalidateResetUsage` (oauthUsage.ts:633).
+priv fn invalidate_reset_usage(mut st: UsageState, profile_id: Option<str>) {
+    clear_oauth_usage_for_profile(mut st, profile_id)
+    if profile_id.is_none() {
+        clear_oauth_usage_for_profile(mut st, .Some("default"))
+    }
+}
+
+/// Where a redemption reads its credential and how it names its profile.
+@derive(Eq, Show)
+pub struct ResetOptions {
+    pub store: Option<CredentialStore> = .None
+    pub profile_id: Option<str> = .None
+    pub claude_config_dir: Option<str> = .None
+}
+
+priv fn reset_headers(token: str, cfg: AuthConfig) -> Vec<(str, str)> {
+    [
+        ("Authorization", "Bearer $token"),
+        ("anthropic-beta", OAUTH_BETA_HEADER),
+        ("User-Agent", oauth_user_agent(cfg.claude_code_version)),
+        ("Content-Type", "application/json"),
+    ]
+}
+
+/// The reset POST's body (oauthUsage.ts:687).
+pub fn reset_body(grant_id: str, request_id: str) -> str {
+    blood_meridian.routing.js_stringify(.Obj([
+        ("program", .Str("cedar_ember")),
+        ("grant_id", .Str(grant_id.clone())),
+        ("request_id", .Str(request_id.clone())),
+    ]), 0)
+}
+
+priv fn outcome_result(v: Option<blood_meridian.routing.Js>) -> Option<str> {
+    let .Some(s) = blood_meridian.routing.Js.str_of(v) else { return .None }
+    if s == "reset" || s == "already_used" || s == "not_limited" || s == "cooldown" || s == "ineligible" || s == "unavailable" {
+        return .Some(s)
+    }
+    .None
+}
+
+/// `redeemOAuthQuotaReset` (oauthUsage.ts:653): one explicit mutation.
+pub fn redeem_oauth_quota_reset(input: QuotaResetRequest, opts: ResetOptions, cfg: AuthConfig, mut st: AuthState) -> ResetResult needs { AuthNet, AuthLog, AuthClock, CredentialIo } {
+    let store = opts.store.clone() ?? cfg.store(opts.claude_config_dir)
+    let key = opts.profile_id.clone() ?? USAGE_DEFAULT_KEY
+    let .Some(token) = token_for_call(store, key, cfg, mut st) else {
+        return reset_fail(503, "no_token", "No OAuth access token available", false)
+    }
+    let headers = reset_headers(token, cfg)
+    let identity = AuthNet.send(NetRequest { method: "GET", url: cfg.endpoints.profile_url.clone(), headers: headers.clone(), timeout_ms: 25_000, redirect_error: true }) catch {
+        NetError { .. } => { return reset_fail(502, "upstream_error", "Could not read OAuth organization", false) },
+    }
+    if !identity.ok() {
+        return http_failure(identity.status)
+    }
+    let .Some(profile) = js_parse_opt(identity.body) else {
+        return reset_fail(502, "upstream_error", "Could not read OAuth organization", false)
+    }
+    let org_uuid: Option<str> = match blood_meridian.routing.Js.get(profile, "organization") {
+        .Some(o) if o is .Obj(_) => blood_meridian.routing.Js.str_of(blood_meridian.routing.Js.get(o, "uuid")),
+        _ => .None,
+    }
+    let .Some(organization) = org_uuid else {
+        return reset_fail(502, "no_organization", "OAuth identity did not include a valid organization", false)
+    }
+    if !(profile is .Obj(_)) || !is_zod_uuid(organization) {
+        return reset_fail(502, "no_organization", "OAuth identity did not include a valid organization", false)
+    }
+    let response = AuthNet.send(NetRequest {
+        method: "POST",
+        url: "${cfg.endpoints.api_origin}/api/organizations/$organization/reset_rate_limits",
+        headers,
+        body: .Some(reset_body(input.grant_id, input.request_id)),
+        timeout_ms: 25_000,
+        redirect_error: true,
+    }) catch {
+        NetError { .. } => {
+            invalidate_reset_usage(mut st.usage, opts.profile_id)
+            return after_dispatch(reset_fail(502, "reset_indeterminate", "Reset outcome is unknown; do not automatically retry", true))
+        },
+    }
+    if !response.ok() {
+        if response.status >= 500 {
+            invalidate_reset_usage(mut st.usage, opts.profile_id)
+            return after_dispatch(reset_fail(502, "reset_indeterminate", "Reset outcome is unknown; do not automatically retry", true))
+        }
+        return after_dispatch(http_failure(response.status))
+    }
+    let invalid = reset_fail(502, "invalid_response", "Reset response was invalid; outcome is unknown", true)
+    let .Some(body) = js_parse_opt(response.body) else {
+        invalidate_reset_usage(mut st.usage, opts.profile_id)
+        return after_dispatch(invalid)
+    }
+    let .Obj(_) = body else {
+        invalidate_reset_usage(mut st.usage, opts.profile_id)
+        return after_dispatch(invalid)
+    }
+    let .Some(result) = outcome_result(blood_meridian.routing.Js.get(body, "result")) else {
+        invalidate_reset_usage(mut st.usage, opts.profile_id)
+        return after_dispatch(invalid)
+    }
+    if result == "reset" || result == "already_used" {
+        invalidate_reset_usage(mut st.usage, opts.profile_id)
+    }
+    let cleared: Vec<str> = []
+    if blood_meridian.routing.Js.get(body, "cleared") is .Some(.Arr(items)) {
+        for it in items {
+            if it is .Str(s) {
+                cleared.push(s.clone())
+            }
+        }
+    }
+    let left: Option<f64> = match blood_meridian.routing.Js.num_of(blood_meridian.routing.Js.get(body, "resets_left")) {
+        .Some(n) if safe_integer(n) && n >= 0.0 => .Some(n),
+        _ => .None,
+    }
+    ResetResult.Done {
+        result,
+        reason: blood_meridian.routing.Js.str_of(blood_meridian.routing.Js.get(body, "reason")),
+        resets_left: left,
+        cleared,
+        weekly_resets_at: parse_reset_date(blood_meridian.routing.Js.get(body, "weekly_resets_at")),
+        cooldown_until: parse_reset_date(blood_meridian.routing.Js.get(body, "cooldown_until")),
+    }
+}
+
+/// oauthUsage.ts:724-725.
+pub const RESET_LEDGER_MAX_ENTRIES: u64 = 256
+pub const RESET_LEDGER_TTL_MS: f64 = 900_000.0
+
+/// `OAuthResetAttempt` (oauthUsage.ts:742).
+@derive(Eq, Show)
+pub enum ResetAttempt {
+    Settled { result: ResetResult, replayed: bool }
+    InProgress
+    RequestIdConflict
+}
+
+priv fn prune_reset_ledger(mut st: UsageState, now: f64) {
+    loop {
+        let .Some(first) = st.reset_ledger.get_view(0) else { break }
+        if now - first.1.settled_at < RESET_LEDGER_TTL_MS && st.reset_ledger.len() <= RESET_LEDGER_MAX_ENTRIES {
+            break
+        }
+        let _ = try st.reset_ledger.remove(0)
+    }
+}
+
+/// Marks a redemption as running for its profile (the route holds it while
+/// `redeem_oauth_quota_reset` runs), or answers why it cannot start.
+pub fn begin_quota_reset(input: QuotaResetRequest, mut st: UsageState, now: f64) -> Option<ResetAttempt> {
+    let key = "${input.profile}\u{0}${input.request_id}"
+    prune_reset_ledger(mut st, now)
+    if kv_get(st.reset_ledger, key) is .Some(settled) {
+        if settled.grant_id == input.grant_id {
+            return .Some(.Settled { result: settled.result.clone(), replayed: true })
+        }
+        return .Some(.RequestIdConflict)
+    }
+    if kv_get(st.reset_inflight, input.profile) is .Some(running) {
+        if running.0 == input.request_id && running.1 != input.grant_id {
+            return .Some(.RequestIdConflict)
+        }
+        return .Some(.InProgress)
+    }
+    kv_put(mut st.reset_inflight, input.profile, (input.request_id.clone(), input.grant_id.clone()))
+    .None
+}
+
+/// Records a finished redemption: dispatched or successful ones are
+/// remembered for replay, and the profile is free again.
+pub fn finish_quota_reset(input: QuotaResetRequest, result: ResetResult, mut st: UsageState, now: f64) -> ResetAttempt {
+    let key = "${input.profile}\u{0}${input.request_id}"
+    if result.ok() || result.dispatched() {
+        kv_put(mut st.reset_ledger, key, ResetLedgerEntry { grant_id: input.grant_id.clone(), result: result.clone(), settled_at: now })
+        prune_reset_ledger(mut st, now)
+    }
+    kv_del(mut st.reset_inflight, input.profile)
+    .Settled { result: result.clone(), replayed: false }
+}
+
+/// `redeemOAuthQuotaResetOnce` (oauthUsage.ts:752): at most one redemption
+/// per profile, and a dispatched request id replays its outcome.
+pub fn redeem_oauth_quota_reset_once(input: QuotaResetRequest, opts: ResetOptions, cfg: AuthConfig, mut st: AuthState) -> ResetAttempt needs { AuthNet, AuthLog, AuthClock, CredentialIo } {
+    if begin_quota_reset(input, mut st.usage, AuthClock.now_ms()) is .Some(early) {
+        return early
+    }
+    let result = redeem_oauth_quota_reset(input, opts, cfg, mut st)
+    finish_quota_reset(input, result, mut st.usage, AuthClock.now_ms())
+}

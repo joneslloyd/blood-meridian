@@ -1,0 +1,104 @@
+[
+  {
+    "name": "refresh-success",
+    "action": "refresh",
+    "credentials": {"claudeAiOauth": {"accessToken": "syn-at-1", "refreshToken": "syn-rt-1", "expiresAt": 1000, "scopes": ["user:inference"], "subscriptionType": "max", "rateLimitTier": "default_claude_max_5x", "planCheckedAt": 4102444800000}, "extraField": "keep-me"},
+    "replies": [
+      {"match": "POST /v1/oauth/token", "bodyJson": {"access_token": "syn-at-2", "refresh_token": "syn-rt-2", "expires_at": 1893456000000, "refresh_token_expires_at": 4102444800000}}
+    ]
+  },
+  {
+    "name": "refresh-with-plan",
+    "action": "refresh",
+    "credentials": {"claudeAiOauth": {"accessToken": "syn-at-1", "refreshToken": "syn-rt-1", "expiresAt": 1000, "seatTier": "old-seat"}},
+    "replies": [
+      {"match": "POST /v1/oauth/token", "bodyJson": {"access_token": "syn-at-3", "expires_at": 1893456000000}},
+      {"match": "GET /api/oauth/profile", "bodyJson": {"organization": {"organization_type": "claude_team", "rate_limit_tier": "default_raven", "seat_tier": null, "uuid": "00000000-0000-4000-8000-000000000001"}}}
+    ]
+  },
+  {
+    "name": "refresh-invalid-grant",
+    "action": "refresh",
+    "credentials": {"claudeAiOauth": {"accessToken": "syn-at-1", "refreshToken": "syn-rt-1", "expiresAt": 1000, "subscriptionType": "max", "rateLimitTier": "t", "planCheckedAt": 4102444800000}},
+    "replies": [
+      {"match": "POST /v1/oauth/token", "status": 400, "bodyJson": {"error": "invalid_grant", "error_description": "Refresh token expired"}}
+    ]
+  },
+  {
+    "name": "refresh-server-error",
+    "action": "refresh",
+    "credentials": {"claudeAiOauth": {"accessToken": "syn-at-1", "refreshToken": "syn-rt-1", "expiresAt": 1000, "subscriptionType": "max", "rateLimitTier": "t", "planCheckedAt": 4102444800000}},
+    "replies": [
+      {"match": "POST /v1/oauth/token", "status": 503, "body": "overloaded"}
+    ]
+  },
+  {
+    "name": "usage-sample",
+    "action": "usage",
+    "credentials": {"claudeAiOauth": {"accessToken": "syn-at-1", "refreshToken": "syn-rt-1", "expiresAt": 4102444800000}},
+    "replies": [
+      {"match": "GET /api/oauth/usage", "bodyJson": {"five_hour": {"utilization": 36.0, "resets_at": "2026-04-26T22:30:00.221857+00:00"}, "seven_day": {"utilization": 5.0, "resets_at": "2026-05-03T17:00:00.221872+00:00"}, "seven_day_sonnet": {"utilization": 0.0, "resets_at": null}, "limits": [{"kind": "weekly_scoped", "percent": 12, "resets_at": "2026-05-03T17:00:00Z", "scope": {"model": {"display_name": "Claude Fable 5"}}}], "cedar_ember": {"eligible": true, "next_grant_id": "launch-2610-fable", "grants": [{"id": "launch-2610-fable", "resets_left": 1, "ends_at": "2026-11-01T00:00:00", "clears": ["seven_day_overage_included"], "percent_used": {"seven_day": 40}}]}, "extra_usage": {"is_enabled": true, "monthly_limit": 5000, "used_credits": 23630.0, "utilization": 100, "currency": "USD", "decimal_places": 2}}}
+    ]
+  },
+  {
+    "name": "usage-401-refresh",
+    "action": "usage",
+    "credentials": {"claudeAiOauth": {"accessToken": "syn-at-1", "refreshToken": "syn-rt-1", "expiresAt": 4102444800000, "subscriptionType": "max", "rateLimitTier": "t", "planCheckedAt": 4102444800000}},
+    "replies": [
+      {"match": "GET /api/oauth/usage", "status": 401, "body": ""},
+      {"match": "POST /v1/oauth/token", "bodyJson": {"access_token": "syn-at-9", "expires_at": 4102444800000}},
+      {"match": "GET /api/oauth/usage", "bodyJson": {"five_hour": {"utilization": 1, "resets_at": null}}}
+    ]
+  },
+  {
+    "name": "usage-429",
+    "action": "usage",
+    "credentials": {"claudeAiOauth": {"accessToken": "syn-at-1", "refreshToken": "syn-rt-1", "expiresAt": 4102444800000}},
+    "replies": [
+      {"match": "GET /api/oauth/usage", "status": 429, "headers": {"retry-after": "120"}, "body": "slow down"}
+    ]
+  },
+  {
+    "name": "organization",
+    "action": "organization",
+    "credentials": {"claudeAiOauth": {"accessToken": "syn-at-1", "refreshToken": "syn-rt-1", "expiresAt": 4102444800000}},
+    "replies": [
+      {"match": "GET /api/oauth/profile", "bodyJson": {"account": {"uuid": "00000000-0000-4000-8000-0000000000aa", "email": "person@example.test"}, "organization": {"uuid": "00000000-0000-4000-8000-0000000000bb", "name": "  Synthetic Org  "}}}
+    ]
+  },
+  {
+    "name": "exchange",
+    "action": "exchange",
+    "credentials": null,
+    "replies": [
+      {"match": "POST /v1/oauth/token", "bodyJson": {"access_token": "syn-at-new", "refresh_token": "syn-rt-new", "expires_at": 1893456000000, "refresh_token_expires_at": 4102444800000, "scope": "user:inference user:profile"}},
+      {"match": "GET /api/oauth/profile", "bodyJson": {"organization": {"organization_type": "claude_max", "rate_limit_tier": "default_claude_max_20x", "seat_tier": null}}}
+    ]
+  },
+  {
+    "name": "exchange-rejected",
+    "action": "exchange",
+    "credentials": null,
+    "replies": [
+      {"match": "POST /v1/oauth/token", "status": 400, "bodyJson": {"error": "invalid_grant"}}
+    ]
+  },
+  {
+    "name": "quota-reset",
+    "action": "reset",
+    "credentials": {"claudeAiOauth": {"accessToken": "syn-at-1", "refreshToken": "syn-rt-1", "expiresAt": 4102444800000}},
+    "replies": [
+      {"match": "GET /api/oauth/profile", "bodyJson": {"organization": {"uuid": "00000000-0000-4000-8000-0000000000bb"}}},
+      {"match": "POST /api/organizations/", "bodyJson": {"result": "already_used", "reason": "used", "resets_left": 0, "cleared": ["five_hour"], "cooldown_until": "2026-01-02T00:00:00"}}
+    ]
+  },
+  {
+    "name": "quota-reset-indeterminate",
+    "action": "reset",
+    "credentials": {"claudeAiOauth": {"accessToken": "syn-at-1", "refreshToken": "syn-rt-1", "expiresAt": 4102444800000}},
+    "replies": [
+      {"match": "GET /api/oauth/profile", "bodyJson": {"organization": {"uuid": "00000000-0000-4000-8000-0000000000bb"}}},
+      {"match": "POST /api/organizations/", "status": 502, "body": "bad gateway"}
+    ]
+  }
+]

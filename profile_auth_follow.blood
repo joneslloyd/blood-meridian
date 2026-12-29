@@ -1,0 +1,234 @@
+namespace blood_meridian.auth
+
+// The follow-mode polls (src/proxy/followActive.ts:419-470 and
+// src/proxy/followUsage.ts): reading the followed instance's active
+// profile and roster, and its per-profile usage figures. The decisions
+// over what they read are P6a's (profile_follow.blood).
+
+/// One poll of the followed instance's active profile, with the
+/// "error already reported" flag that keeps a dead link to one line.
+@derive(Eq, Show)
+pub struct FollowPoll {
+    pub state: blood_meridian.routing.FollowState = blood_meridian.routing.FollowState {}
+    pub error_logged: bool = false
+}
+
+priv fn read_active(url: str) -> Result<blood_meridian.routing.Js, str> needs { AuthNet } {
+    let resp = AuthNet.send(NetRequest {
+        method: "GET",
+        url: "$url/profiles/list",
+        headers: [("accept", "application/json")],
+        timeout_ms: blood_meridian.routing.FOLLOW_FETCH_TIMEOUT_MS.to_u64(),
+    }) catch {
+        NetError { message } => { return .Err(message.clone()) },
+    }
+    if !resp.ok() {
+        return .Err("HTTP ${resp.status}")
+    }
+    let body = blood_meridian.routing.js_parse(resp.body) catch {
+        blood_meridian.routing.JsonSyntaxError { message } => { return .Err(message.clone()) },
+    }
+    .Ok(body)
+}
+
+/// `pollFollowedActiveProfile` (followActive.ts:419): never fails, and a
+/// failed poll keeps the last good value. Transitions only are logged.
+pub fn poll_followed_active_profile(url: str, mut poll: FollowPoll) needs { AuthNet, AuthClock, AuthLog } {
+    let now = AuthClock.now_ms()
+    let outcome: Result<(str, blood_meridian.routing.Js), str> = match read_active(url) {
+        .Err(m) => .Err(m.clone()),
+        .Ok(body) => match blood_meridian.routing.read_active_profile(body) {
+            .Some(v) => .Ok((v, body.clone())),
+            .None => .Err("response carried no usable activeProfile"),
+        },
+    }
+    match outcome {
+        .Ok(found) => {
+            let value = found.0.clone()
+            let previous: Option<str> = match poll.state.last_good {
+                .Some(g) => .Some(g.0.clone()),
+                .None => .None,
+            }
+            let roster = blood_meridian.routing.read_followed_roster(found.1)
+            let previous_roster: Option<blood_meridian.routing.FollowedRoster> = match poll.state.last_roster {
+                .Some(r) => .Some(r.0.clone()),
+                .None => .None,
+            }
+            let last_roster: Option<(blood_meridian.routing.FollowedRoster, f64)> = match roster {
+                .Some(r) => .Some((r.clone(), now)),
+                .None => poll.state.last_roster.clone(),
+            }
+            poll.state = blood_meridian.routing.FollowState { last_good: .Some((value.clone(), now)), last_roster, last_poll_at: .Some(now) }
+            if roster is .Some(r) && Option.Some(r.clone()) != previous_roster {
+                for line in blood_meridian.routing.roster_change_lines(previous_roster, r, url) {
+                    AuthLog.err(line)
+                }
+            }
+            if previous != .Some(value.clone()) {
+                let was: str = match previous {
+                    .Some(p) => " (was \"$p\")",
+                    .None => "",
+                }
+                AuthLog.err("[PROXY] Active profile now following \"$value\" from $url$was")
+            } else if poll.error_logged {
+                AuthLog.err("[PROXY] Recovered contact with $url; still following \"$value\".")
+            }
+            poll.error_logged = false
+        },
+        .Err(message) => {
+            poll.state.last_poll_at = .Some(now)
+            poll.state.last_error = .Some((message.clone(), now))
+            if !poll.error_logged {
+                poll.error_logged = true
+                let tail: str = match poll.state.last_good {
+                    .Some(g) => "Continuing on the last known value \"${g.0}\".",
+                    .None => "No value has ever been read; using this instance's own active profile.",
+                }
+                AuthLog.err("[PROXY] Could not read the active profile from $url ($message). $tail")
+            }
+        },
+    }
+}
+
+// --- Followed usage (followUsage.ts) ----------------------------------------
+
+/// followUsage.ts:22-33.
+pub const FOLLOW_USAGE_POLL_INTERVAL_MS: f64 = 120_000.0
+pub const FOLLOW_USAGE_FETCH_TIMEOUT_MS: f64 = 8_000.0
+pub const FOLLOW_USAGE_MAX_AGE_MS: f64 = 600_000.0
+pub const FOLLOW_USAGE_STALE_AFTER_MS: f64 = 300_000.0
+
+priv fn finite_or_none(v: Option<blood_meridian.routing.Js>) -> Option<f64> {
+    match v {
+        .Some(.Num(n)) if n.is_finite() => .Some(n),
+        _ => .None,
+    }
+}
+
+/// `readExtraUsage` (followUsage.ts:39): a peer from before `exponent`
+/// served minor units, which are scaled here.
+pub fn read_followed_extra_usage(raw: Option<blood_meridian.routing.Js>) -> Option<blood_meridian.routing.ExtraUsageInfo> {
+    let .Some(r) = raw else { return .None }
+    let .Some(enabled) = blood_meridian.routing.Js.bool_of(jg(r, "isEnabled")) else { return .None }
+    let exponent = blood_meridian.routing.Js.num_of(jg(r, "exponent"))
+    let scale: f64 = if exponent.is_some() { 1.0 } else { 100.0 }
+    .Some(blood_meridian.routing.ExtraUsageInfo {
+        is_enabled: enabled,
+        monthly_limit: (finite_or_none(jg(r, "monthlyLimit")) ?? 0.0) / scale,
+        used_credits: (finite_or_none(jg(r, "usedCredits")) ?? 0.0) / scale,
+        utilization: finite_or_none(jg(r, "utilization")),
+        currency: blood_meridian.routing.Js.str_of(jg(r, "currency")) ?? "USD",
+        exponent: exponent ?? 2.0,
+    })
+}
+
+/// `readBankedResets` (followUsage.ts:100): passed through when it has the shape.
+priv fn read_followed_banked(raw: Option<blood_meridian.routing.Js>) -> Option<blood_meridian.routing.Js> {
+    let .Some(r) = raw else { return .None }
+    let .Obj(_) = r else { return .None }
+    if blood_meridian.routing.Js.bool_of(jg(r, "eligible")).is_none() {
+        return .None
+    }
+    if !(jg(r, "grants") is .Some(.Arr(_))) {
+        return .None
+    }
+    .Some(r.clone())
+}
+
+/// `readFollowedUsage` (followUsage.ts:117): the usable snapshots in a
+/// `/v1/usage/quota/all` body. Entries with an error or no windows are dropped.
+pub fn read_followed_usage(body: blood_meridian.routing.Js, now: f64) -> Vec<(str, OAuthUsageSnapshot)> {
+    let out: Vec<(str, OAuthUsageSnapshot)> = []
+    let .Some(.Arr(profiles)) = jg(body, "profiles") else { return out }
+    for raw in profiles {
+        let .Obj(_) = raw else { continue }
+        let .Some(id) = blood_meridian.routing.Js.str_of(jg(raw, "id")) else { continue }
+        if id.is_empty() {
+            continue
+        }
+        let has_error = match jg(raw, "error") {
+            .None | .Some(.Null) | .Some(.Str("")) => false,
+            _ => true,
+        }
+        if has_error {
+            continue
+        }
+        let .Some(.Arr(raw_windows)) = jg(raw, "windows") else { continue }
+        let windows: Vec<blood_meridian.routing.UsageWindow> = []
+        for w in raw_windows {
+            let .Obj(_) = w else { continue }
+            let .Some(t) = blood_meridian.routing.Js.str_of(jg(w, "type")) else { continue }
+            windows.push(blood_meridian.routing.UsageWindow { window_type: t, utilization: finite_or_none(jg(w, "utilization")), resets_at: finite_or_none(jg(w, "resetsAt")) })
+        }
+        if windows.is_empty() {
+            continue
+        }
+        let snapshot = OAuthUsageSnapshot {
+            usage: blood_meridian.routing.UsageSnapshot {
+                windows,
+                extra_usage: read_followed_extra_usage(jg(raw, "extraUsage")),
+                fetched_at: finite_or_none(jg(raw, "fetchedAt")) ?? now,
+                stale: jg(raw, "stale") == .Some(.Bool(true)),
+            },
+            banked_resets: read_followed_banked(jg(raw, "bankedResets")),
+        }
+        kv_put(mut out, id, snapshot)
+    }
+    out
+}
+
+/// What the usage poll last read from the followed instance.
+@derive(Eq, Show)
+pub struct FollowedUsage {
+    pub by_profile: Vec<(str, OAuthUsageSnapshot)>
+    pub fetched_at: f64
+}
+
+/// `followedUsageSnapshot` (followUsage.ts:169): a fresh enough reading for
+/// one profile, marked stale past five minutes and dropped past ten.
+pub fn followed_usage_snapshot(followed: Option<FollowedUsage>, profile_id: str, now: f64) -> Option<OAuthUsageSnapshot> {
+    let .Some(f) = followed else { return .None }
+    let age = now - f.fetched_at
+    if age > FOLLOW_USAGE_MAX_AGE_MS {
+        return .None
+    }
+    let .Some(s) = kv_get(f.by_profile, profile_id) else { return .None }
+    if s.usage.stale || age <= FOLLOW_USAGE_STALE_AFTER_MS {
+        return .Some(s)
+    }
+    .Some(s.as_stale())
+}
+
+/// `pollFollowedUsage` (followUsage.ts:179): never fails; a failed or
+/// empty poll keeps what was there.
+pub fn poll_followed_usage(url: str, mut followed: Option<FollowedUsage>) needs { AuthNet, AuthClock, AuthLog } {
+    let resp = AuthNet.send(NetRequest {
+        method: "GET",
+        url: "$url/v1/usage/quota/all",
+        headers: [("Accept", "application/json")],
+        timeout_ms: FOLLOW_USAGE_FETCH_TIMEOUT_MS.to_u64(),
+    }) catch {
+        NetError { message } => {
+            claude_log("follow_usage.fetch_failed", [("url", .Str(url.clone())), ("error", .Str(message.clone()))])
+            return
+        },
+    }
+    if !resp.ok() {
+        claude_log("follow_usage.upstream_error", [("url", .Str(url.clone())), ("status", .Num(resp.status.to_f64()))])
+        return
+    }
+    let body = blood_meridian.routing.js_parse(resp.body) catch {
+        blood_meridian.routing.JsonSyntaxError { message } => {
+            claude_log("follow_usage.fetch_failed", [("url", .Str(url.clone())), ("error", .Str(message.clone()))])
+            return
+        },
+    }
+    let by_profile = read_followed_usage(body, AuthClock.now_ms())
+    if by_profile.is_empty() {
+        claude_log("follow_usage.empty", [("url", .Str(url.clone()))])
+        return
+    }
+    let n = by_profile.len()
+    followed = .Some(FollowedUsage { by_profile, fetched_at: AuthClock.now_ms() })
+    claude_log("follow_usage.updated", [("url", .Str(url.clone())), ("profiles", .Num(n.to_f64()))])
+}

@@ -1,0 +1,199 @@
+namespace blood_meridian.auth
+
+// Ported from upstream/src/__tests__/profile-add-unit.test.ts (PA),
+// profile-login-plan.test.ts (PP), profile-list-executable-resolution.test.ts
+// (PLX) and profiles-unit.test.ts (PU). The `claude` binary and the prompts
+// are fakes; files live in a temporary config directory.
+
+priv fn c_ctx(dir: str) -> CliContext {
+    CliContext { cfg: AuthConfig { config_dir: dir.clone(), platform: CredentialPlatform { darwin: false, home: "$dir/home", cwd: dir.clone(), keychain: KeychainAccess { account: "tester" } } } }
+}
+
+priv fn c_out() -> Vec<str> needs { AuthLogControl } {
+    let out: Vec<str> = []
+    for l in AuthLogControl.lines() {
+        if l.stream != "debug" {
+            out.push("${l.stream}: ${l.text}")
+        }
+    }
+    out
+}
+
+test "PA invalid ids and duplicates are refused" {
+    provide { std.sys.Host, AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory, CliPrompt.Fake, ClaudeCli.Fake } {
+        let t = std.test.TempDir.with_prefix("p6b-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let st = AuthState.new(t.path())
+        assert profile_add(c_ctx(t.path()), "../evil", false, mut st) == 1
+        assert c_out() == ["err: \u{1b}[31m✗ Invalid profile ID.\u{1b}[0m Use only letters, numbers, hyphens, underscores."]
+        std.sys.write_text(std.path.join(t.path(), "profiles.json"), "[{\"id\":\"work\"}]")?
+        AuthLogControl.clear_lines()
+        assert profile_add_oauth_token(c_ctx(t.path()), "work", .Some("tok")) == 1
+        assert c_out() == ["err: \u{1b}[31m✗ Profile \"work\" already exists.\u{1b}[0m", "err:   Run: meridian profile list"]
+    }
+}
+
+test "PA an oauth-token profile is written and reclaims an alias" {
+    provide { std.sys.Host, AuthLog.Capture, CliPrompt.Fake } {
+        let t = std.test.TempDir.with_prefix("p6b-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "profiles.json")
+        std.sys.write_text(file, "[{\"id\":\"old\",\"aliases\":[\"ci\"]}]")?
+        assert profile_add_oauth_token(c_ctx(t.path()), "ci", .Some("  sk-ant-oat01-x  ")) == 0
+        assert std.sys.Fs.read_text(file)? == "[\n  {\n    \"id\": \"old\"\n  },\n  {\n    \"id\": \"ci\",\n    \"type\": \"oauth-token\",\n    \"oauthToken\": \"sk-ant-oat01-x\"\n  }\n]\n"
+        assert c_out() == [
+            "out: \u{1b}[32m✓ Profile \"ci\" added (OAuth token).\u{1b}[0m",
+            "out: \u{1b}[90mConfig: $file\u{1b}[0m",
+            "out: \u{1b}[90mProfiles are picked up automatically — no restart needed.\u{1b}[0m",
+        ]
+    }
+}
+
+test "PA an empty prompted token aborts" {
+    provide { std.sys.Host, AuthLog.Capture, CliPrompt.Fake } {
+        let t = std.test.TempDir.with_prefix("p6b-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        assert profile_add_oauth_token(c_ctx(t.path()), "ci", .None) == 1
+        assert CliPromptControl.asked() == ["Paste OAuth token for \"ci\" (input hidden):"]
+        let out = c_out()
+        assert out[out.len() - 1] == "err: \u{1b}[31m✗ Empty token. Aborted.\u{1b}[0m"
+    }
+}
+
+test "PA a browser login creates the slot once claude reports it logged in" {
+    provide { std.sys.Host, AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory, CliPrompt.Fake, ClaudeCli.Fake } {
+        let t = std.test.TempDir.with_prefix("p6b-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ctx = c_ctx(t.path())
+        let dir = profile_config_dir_for(t.path(), "work")
+        ClaudeCliControl.set_status(dir, .Some((0, "{\"loggedIn\":true,\"email\":\"w@example.test\",\"subscriptionType\":\"max\"}", "")))
+        // The first status check (before login) reads the same answer:
+        // "Already authenticated".
+        let st = AuthState.new(t.path())
+        assert profile_add(ctx, "work", false, mut st) == 0
+        assert c_out().contains("out: \u{1b}[32m✓ Already authenticated as w@example.test\u{1b}[0m")
+        assert std.sys.Fs.read_text(ctx.profiles_file())? == "[\n  {\n    \"id\": \"work\",\n    \"claudeConfigDir\": \"$dir\"\n  }\n]\n"
+    }
+}
+
+test "PA headless add exchanges a pasted code and writes the credential" {
+    provide { std.sys.Host, AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory, CliPrompt.Fake, ClaudeCli.Fake } {
+        let t = std.test.TempDir.with_prefix("p6b-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ctx = c_ctx(t.path())
+        let dir = profile_config_dir_for(t.path(), "work")
+        CliPromptControl.answer("the-code")
+        AuthNetControl.script(FakeReply.on("oauth/token", 200, "{\"access_token\":\"at\",\"refresh_token\":\"rt\"}"))
+        AuthNetControl.script(FakeReply.on("oauth/profile", 200, "{}"))
+        // After the login, claude reads the new credential.
+        let st = AuthState.new(t.path())
+        ClaudeCliControl.set_status(dir, .Some((1, "{\"loggedIn\":false}", "")))
+        let code = profile_add(ctx, "work", true, mut st)
+        // The fake still reports logged out, so the add ends as upstream does.
+        assert code == 1
+        let out = c_out()
+        assert out.contains("out: \u{1b}[33m⚠ Headless OAuth login: open this URL in a browser:\u{1b}[0m")
+        assert out[out.len() - 1] == "err: \u{1b}[31m✗ Login did not complete. Try again: meridian profile add work\u{1b}[0m"
+        assert CredentialMemoryControl.stored(ctx.cfg.store(.Some(dir.clone())).refresh_key ?? "").is_some()
+        assert CliPromptControl.asked() == ["Paste code:"]
+        // The login itself is in the history.
+        assert auth_lifecycle_for(st.lifecycle.file(), ctx.cfg.store(.Some(dir)).refresh_key) is .Some(r) && r.text("authObtainedVia") == .Some("login")
+    }
+}
+
+test "PP planProfileLogin" {
+    let ps: Vec<blood_meridian.routing.ProfileConfig> = []
+    for text in ["{\"id\":\"work\",\"claudeConfigDir\":\"/x\"}", "{\"id\":\"ci\",\"oauthToken\":\"t\"}", "{\"id\":\"bad id\"}"] {
+        if blood_meridian.routing.ProfileConfig.from_js(js_parse_opt(text) ?? .Null) is .Some(p) {
+            ps.push(p)
+        }
+    }
+    assert plan_profile_login("new", ps) == .Create
+    assert plan_profile_login("../x", ps) == .RejectInvalidId
+    assert plan_profile_login("ci", ps) == .RejectOauthToken
+    assert plan_profile_login("work", ps) is .Login(_)
+    assert plan_profile_login("bad id", ps) is .Login(_)
+}
+
+test "PLX list resolves claude once and reports each profile" {
+    provide { std.sys.Host, AuthLog.Capture, ClaudeCli.Fake } {
+        let t = std.test.TempDir.with_prefix("p6b-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ctx = c_ctx(t.path())
+        std.sys.write_text(ctx.profiles_file(), "[{\"id\":\"work\",\"claudeConfigDir\":\"/w\",\"aliases\":[\"old\"]},{\"id\":\"ci\",\"type\":\"oauth-token\"},{\"id\":\"home\",\"claudeConfigDir\":\"/h\"}]")?
+        ClaudeCliControl.set_status("/w", .Some((0, "{\"loggedIn\":true,\"email\":\"w@example.test\"}", "")))
+        ClaudeCliControl.set_status("/h", .Some((2, "boom", "")))
+        assert profile_list(ctx) == 0
+        assert c_out() == [
+            "out: Profiles:\n",
+            "out:   work                 \u{1b}[32m✓ w@example.test (unknown)\u{1b}[0m",
+            "out:                        \u{1b}[90malso answers to: old\u{1b}[0m",
+            "out:   ci                   \u{1b}[32m✓ OAuth token\u{1b}[0m",
+            "out:   home                 \u{1b}[33m⚠ could not verify auth status (`claude auth status` exited with code 2)\u{1b}[0m",
+            "out: ",
+            "out: \u{1b}[90mConfig: ${ctx.profiles_file()}\u{1b}[0m",
+            "out: \u{1b}[90mProfiles are picked up automatically — no restart needed.\u{1b}[0m",
+        ]
+        ClaudeCliControl.set_path(.None)
+        AuthLogControl.clear_lines()
+        let _ = profile_list(ctx)
+        assert c_out()[1] == "out:   work                 \u{1b}[33m⚠ could not verify auth status (no Claude executable; set MERIDIAN_CLAUDE_PATH or install @anthropic-ai/claude-code)\u{1b}[0m"
+    }
+}
+
+test "PU an empty list says how to add one" {
+    provide { std.sys.Host, AuthLog.Capture, ClaudeCli.Fake } {
+        let t = std.test.TempDir.with_prefix("p6b-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        assert profile_list(c_ctx(t.path())) == 0
+        assert c_out() == ["out: No profiles configured.", "out:   Add one: meridian profile add <name>"]
+    }
+}
+
+test "switch posts to the running instance and keeps the choice in settings.json" {
+    provide { std.sys.Host, AuthNet.Fake, AuthLog.Capture } {
+        let t = std.test.TempDir.with_prefix("p6b-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ctx = c_ctx(t.path())
+        std.sys.write_text(std.path.join(t.path(), "settings.json"), "{\"keep\":1}")?
+        AuthNetControl.script(FakeReply.json(200, "{\"success\":true}"))
+        assert profile_switch(ctx, "work") == 0
+        let r = AuthNetControl.requests()[0]
+        assert r.url == "http://127.0.0.1:3456/profiles/active" && r.body == .Some("{\"profile\":\"work\"}") && r.timeout_ms == 5000
+        assert std.sys.Fs.read_text(std.path.join(t.path(), "settings.json"))? == "{\n  \"keep\": 1,\n  \"activeProfile\": \"work\"\n}\n"
+        AuthNetControl.script(FakeReply.json(400, "{\"success\":false,\"error\":\"Unknown profile: x\"}"))
+        assert profile_switch(ctx, "x") == 1
+        AuthNetControl.script(FakeReply.fails("", "fetch failed"))
+        assert profile_switch(ctx, "x") == 1
+        let out = c_out()
+        assert out == ["out: \u{1b}[32m✓ Switched to profile: work\u{1b}[0m", "err: \u{1b}[31m✗ Unknown profile: x\u{1b}[0m", "err: \u{1b}[31m✗ Could not connect to Meridian. Is it running?\u{1b}[0m"]
+    }
+}
+
+test "login refusals and the create path" {
+    provide { std.sys.Host, AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory, CliPrompt.Fake, ClaudeCli.Fake } {
+        let t = std.test.TempDir.with_prefix("p6b-cli")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ctx = c_ctx(t.path())
+        std.sys.write_text(ctx.profiles_file(), "[{\"id\":\"ci\",\"type\":\"oauth-token\",\"oauthToken\":\"t\"}]")?
+        let st = AuthState.new(t.path())
+        assert profile_login(ctx, "ci", false, mut st) == 1
+        assert c_out() == ["err: \u{1b}[31m✗ Profile \"ci\" uses an OAuth token; `claude auth login` does not apply.\u{1b}[0m", "err:   To replace the token: meridian profile remove ci && meridian profile add ci --oauth-token"]
+        AuthLogControl.clear_lines()
+        ClaudeCliControl.set_login_exit(.Some(1))
+        assert profile_login(ctx, "fresh", false, mut st) == 1
+        let out = c_out()
+        assert out[0] == "out: ⚠ Profile \"fresh\" does not exist yet — adding it first."
+        assert out[out.len() - 1] == "err: \u{1b}[31m✗ Login failed.\u{1b}[0m"
+        assert yellow("x", true) == "\u{1b}[33mx\u{1b}[0m"
+    }
+}
+
+test "help text" {
+    provide { AuthLog.Capture } {
+        profile_help()
+        let lines = AuthLogControl.lines()
+        assert lines[0].text.starts_with("meridian profile — manage Claude account profiles and ChatGPT seats\n\nCommands:\n")
+        assert lines[0].text.ends_with("  meridian profile list                             # Show all profiles")
+    }
+}

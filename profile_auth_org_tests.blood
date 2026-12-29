@@ -1,0 +1,146 @@
+namespace blood_meridian.auth
+
+// Ported from upstream/src/__tests__/organization-name.test.ts (ON), the
+// network and file cases (the pure ones are P6a's), and follow-mode poll
+// cases from follow-active.test.ts and follow-usage.test.ts (FA, FU).
+
+priv fn o_cfg(dir: str) -> AuthConfig {
+    AuthConfig { config_dir: dir.clone(), platform: CredentialPlatform { darwin: false, home: "/home/test", cwd: "/work", keychain: KeychainAccess { account: "tester" } } }
+}
+
+priv fn o_store() -> CredentialStore {
+    file_store("/mem/org/.credentials.json", "/")
+}
+
+priv fn o_seed(token: str, expires_at: f64) needs { CredentialMemoryControl } {
+    CredentialMemoryControl.put(o_store().refresh_key ?? "", .Some("{\"claudeAiOauth\":{\"accessToken\":\"$token\",\"expiresAt\":${blood_meridian.config.js_number_string(expires_at)}}}"))
+}
+
+priv const BODY: str = "{\"account\":{\"uuid\":\"acc-1\",\"email\":\"someone@example.test\"},\"organization\":{\"uuid\":\"org-1\",\"name\":\"  Acme  \"}}"
+
+test "ON:160 ON:166 returns the name and sends the bearer token" {
+    provide { AuthNet.Fake, AuthLog.Capture, CredentialIo.Memory } {
+        o_seed("tok", 5.0)
+        AuthNetControl.script(FakeReply.json(200, BODY))
+        let mark: Option<Option<f64>> = .None
+        let f = fetch_organization(o_store(), AuthEndpoints {}, mut mark)
+        assert f is .Some(x) && x.lookup.name == .Some("Acme") && x.credential_mark == .Some(5.0)
+        assert mark == .Some(.Some(5.0))
+        let r = AuthNetControl.requests()[0]
+        assert r.url == "https://api.anthropic.com/api/oauth/profile"
+        assert r.headers == [("Authorization", "Bearer tok"), ("Accept", "application/json"), ("Cache-Control", "no-cache")]
+        assert r.timeout_ms == 10000
+    }
+}
+
+test "ON:177-197 no token, upstream errors, network failures and bad JSON yield nothing" {
+    provide { AuthNet.Fake, AuthLog.Capture, CredentialIo.Memory } {
+        let mark: Option<Option<f64>> = .None
+        assert fetch_organization(o_store(), AuthEndpoints {}, mut mark).is_none()
+        assert AuthNetControl.requests().is_empty()
+        o_seed("tok", 5.0)
+        AuthNetControl.script(FakeReply { status: 500 })
+        AuthNetControl.script(FakeReply.fails("", "fetch failed"))
+        AuthNetControl.script(FakeReply { body: "nope" })
+        for _ in 0..3 {
+            assert fetch_organization(o_store(), AuthEndpoints {}, mut mark).is_none()
+        }
+        assert captured_events() == ["organization.bad_response", "organization.lookup_failed", "organization.lookup_failed"]
+    }
+}
+
+test "ON:227 ON:232 ON:240 ON:365 remembered names survive, others are kept, owner-only, no temporary left" {
+    provide { std.sys.Host, AuthClock.Test, AuthLog.Capture } {
+        let t = std.test.TempDir.with_prefix("p6b-org")?
+        defer std.test.TempDir.close_quiet(move t)
+        let lookup = blood_meridian.routing.OrganizationLookup { name: .Some("Acme"), account_uuid: .Some("a"), organization_uuid: .None, email: .None }
+        remember_organization(t.path(), "work", lookup, .Some(7.0), 4242)
+        remember_organization(t.path(), "home", lookup, .None, 4242)
+        let names = organization_names(t.path())
+        assert names.len() == 2
+        assert kv_get(names, "work") is .Some(r) && r.name == .Some("Acme")
+        let file = organizations_file(t.path())
+        assert std.sys.Fs.stat(file)?.mode & 0o777 == 0o600
+        assert !std.sys.Fs.exists(organizations_temp_file(file, 4242, 1767225600000.0))?
+        assert std.sys.Fs.read_text(file)?.starts_with("{\n  \"work\": {\n    \"name\": \"Acme\",\n    \"fetchedAt\": 1767225600000,\n    \"accountUuid\": \"a\",")
+    }
+}
+
+test "ON:245 corrupt JSON reads as empty" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("p6b-org")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.write_text(organizations_file(t.path()), "{nope")?
+        assert organization_names(t.path()).is_empty()
+    }
+}
+
+test "ON:258 ON:278 ON:291 ON:330 background refresh, retry floor per profile, new credentials" {
+    provide { std.sys.Host, AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let t = std.test.TempDir.with_prefix("p6b-org")?
+        defer std.test.TempDir.close_quiet(move t)
+        let st = OrganizationLookupState {}
+        o_seed("tok", 5.0)
+        let opts = RefreshOrganizationOptions { store: .Some(o_store()) }
+        assert refresh_organization_name_soon("work", opts, mut st, 1767225600000.0)
+        AuthNetControl.script(FakeReply.json(200, BODY))
+        run_due_organization_lookups(o_cfg(t.path()), mut st, 1)
+        assert kv_get(organization_names(t.path()), "work") is .Some(r) && r.account_uuid == .Value("acc-1")
+        // Inside the floor: no attempt; another profile is not held back.
+        assert !refresh_organization_name_soon("work", opts, mut st, 1767225600000.0 + 1000.0)
+        assert refresh_organization_name_soon("home", opts, mut st, 1767225600000.0 + 1000.0)
+        // A new credential mark is read at once.
+        let renewed = RefreshOrganizationOptions { store: .Some(o_store()), credential_mark: .Some(.Some(9.0)) }
+        assert refresh_organization_name_soon("work", renewed, mut st, 1767225600000.0 + 2000.0)
+        assert !refresh_organization_name_soon("work", renewed, mut st, 1767225600000.0 + 3000.0)
+    }
+}
+
+test "ON:303 ON:359 disarmed without a store until enabled" {
+    provide { std.sys.Host, AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let st = OrganizationLookupState {}
+        assert !refresh_organization_name_soon("work", RefreshOrganizationOptions {}, mut st, 0.0)
+        assert refresh_organization_now("work", RefreshOrganizationOptions {}, o_cfg("/tmp/none"), mut st, 1).is_none()
+        assert AuthNetControl.requests().is_empty()
+    }
+}
+
+test "FA a poll follows, logs transitions only, and keeps the last value on failure" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture } {
+        let poll = FollowPoll {}
+        AuthNetControl.script(FakeReply.json(200, "{\"activeProfile\":\"work\",\"profiles\":[]}"))
+        poll_followed_active_profile("http://127.0.0.1:3456", mut poll)
+        AuthNetControl.script(FakeReply.json(200, "{\"activeProfile\":\"work\",\"profiles\":[]}"))
+        poll_followed_active_profile("http://127.0.0.1:3456", mut poll)
+        AuthNetControl.script(FakeReply { status: 503 })
+        poll_followed_active_profile("http://127.0.0.1:3456", mut poll)
+        AuthNetControl.script(FakeReply { status: 503 })
+        poll_followed_active_profile("http://127.0.0.1:3456", mut poll)
+        AuthNetControl.script(FakeReply.json(200, "{\"activeProfile\":\"work\",\"profiles\":[]}"))
+        poll_followed_active_profile("http://127.0.0.1:3456", mut poll)
+        let texts: Vec<str> = []
+        for l in AuthLogControl.lines() {
+            texts.push(l.text.clone())
+        }
+        assert texts == [
+            "[PROXY] Active profile now following \"work\" from http://127.0.0.1:3456",
+            "[PROXY] Could not read the active profile from http://127.0.0.1:3456 (HTTP 503). Continuing on the last known value \"work\".",
+            "[PROXY] Recovered contact with http://127.0.0.1:3456; still following \"work\".",
+        ]
+        let r = AuthNetControl.requests()[0]
+        assert r.url == "http://127.0.0.1:3456/profiles/list" && r.headers == [("accept", "application/json")] && r.timeout_ms == 2000
+    }
+}
+
+test "FU usage poll keeps usable entries and marks age" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture } {
+        let followed: Option<FollowedUsage> = .None
+        AuthNetControl.script(FakeReply.json(200, "{\"profiles\":[{\"id\":\"a\",\"windows\":[{\"type\":\"five_hour\",\"utilization\":0.5,\"resetsAt\":null}],\"fetchedAt\":1767225500000},{\"id\":\"b\",\"error\":\"rate_limited\",\"windows\":[]},{\"id\":\"c\",\"windows\":[]}]}"))
+        poll_followed_usage("http://peer", mut followed)
+        assert followed is .Some(f) && f.by_profile.len() == 1
+        let now = 1767225600000.0
+        assert followed_usage_snapshot(followed, "a", now) is .Some(s) && !s.usage.stale
+        assert followed_usage_snapshot(followed, "a", now + FOLLOW_USAGE_STALE_AFTER_MS + 1.0) is .Some(s2) && s2.usage.stale
+        assert followed_usage_snapshot(followed, "a", now + FOLLOW_USAGE_MAX_AGE_MS + 1.0).is_none()
+    }
+}

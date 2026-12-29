@@ -1,0 +1,576 @@
+namespace blood_meridian.auth
+
+// OAuth token refresh and the plan reading that rides along with it
+// (src/proxy/tokenRefresh.ts:339-610, 815-949, oauthPlan.ts, planRecheck.ts,
+// authDiscovery.ts).
+
+/// What the auth code reads from the environment and the host, resolved
+/// once by the caller.
+@derive(Eq, Show)
+pub struct AuthConfig {
+    pub endpoints: AuthEndpoints = AuthEndpoints {}
+    /// `MERIDIAN_CREDENTIALS_READONLY` (credentialsMode.ts:42).
+    pub read_only: bool = false
+    /// `configPath()`'s directory: auth-lifecycle.json, organizations.json, profiles.json.
+    pub config_dir: str
+    pub platform: CredentialPlatform
+    /// `envIntValue("USAGE_CACHE_TTL_MS")` (oauthUsage.ts:867).
+    pub usage_cache_ttl_env: Option<i64> = .None
+    /// `bundledClaudeCodeVersion()` (models.ts:1303), for the usage User-Agent.
+    pub claude_code_version: Option<str> = .None
+}
+
+/// The module-level state of the auth code, held by its owner (the server,
+/// or one CLI command) and passed in.
+@derive(Eq, Show)
+pub struct AuthState {
+    pub facts: FactsCache = FactsCache {}
+    /// `attemptedByKey` (planRecheck.ts:17): when a plan lookup was last tried.
+    pub plan_attempted: Vec<(str, f64)> = []
+    pub lifecycle: LifecycleState
+    pub usage: UsageState = UsageState {}
+    pub organizations: OrganizationLookupState = OrganizationLookupState {}
+    pub logins: LoginRegistry = LoginRegistry {}
+}
+
+pub fn AuthState.new(config_dir: str) -> AuthState {
+    AuthState { lifecycle: LifecycleState.new(config_dir) }
+}
+
+/// The store `createPlatformCredentialStore(opts)` builds for this config.
+pub fn AuthConfig.store(cfg: AuthConfig, claude_config_dir: Option<str>) -> CredentialStore {
+    platform_credential_store(cfg.platform, claude_config_dir)
+}
+
+// --- authDiscovery.ts ------------------------------------------------------
+
+/// `SAFE_AUTH_STRING_KEYS` (authDiscovery.ts:36).
+priv fn safe_auth_string_key(k: str) -> bool {
+    k == "token_type" || k == "expires_at" || k == "expires_in" || k == "refresh_token_expires_at"
+        || k == "refresh_token_expires_in" || k == "scope" || k == "scopes" || k == "organization_type"
+        || k == "rate_limit_tier" || k == "billing_type" || k == "subscriptionType" || k == "rateLimitTier"
+        || k == "seat_tier" || k == "seatTier"
+}
+
+priv fn describe_value(key: str, v: blood_meridian.routing.Js) -> blood_meridian.routing.Js {
+    match v {
+        .Str(s) => if safe_auth_string_key(key) { .Str(s.clone()) } else { .Str("[string len=${blood_meridian.routing.utf16_len(s)}]") },
+        .Arr(items) => {
+            let out: Vec<blood_meridian.routing.Js> = []
+            for i in items {
+                out.push(describe_value(key, i))
+            }
+            .Arr(out)
+        },
+        .Obj(fields) => {
+            let out: Vec<(str, blood_meridian.routing.Js)> = []
+            for f in fields {
+                out.push((f.0.clone(), describe_value(f.0, f.1)))
+            }
+            .Obj(out)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// `describeAuthFields` (authDiscovery.ts:81): every string reduced to its
+/// length unless its key is known to carry no secret.
+pub fn describe_auth_fields(payload: blood_meridian.routing.Js) -> blood_meridian.routing.Js {
+    describe_value("", payload)
+}
+
+/// `authFieldPaths` (authDiscovery.ts:94): every key, nested ones as dotted paths.
+pub fn auth_field_paths(payload: blood_meridian.routing.Js) -> Vec<str> {
+    let out: Vec<str> = []
+    push_paths(mut out, payload, "")
+    out
+}
+
+priv fn push_paths(mut out: Vec<str>, v: blood_meridian.routing.Js, prefix: str) {
+    let .Obj(fields) = v else { return }
+    for f in blood_meridian.routing.js_property_order(fields) {
+        let path = if prefix.is_empty() { f.0.clone() } else { "$prefix.${f.0}" }
+        out.push(path.clone())
+        push_paths(mut out, f.1, path)
+    }
+}
+
+pub fn str_array(xs: [str]) -> blood_meridian.routing.Js {
+    let out: Vec<blood_meridian.routing.Js> = []
+    for x in xs {
+        out.push(.Str(x.clone()))
+    }
+    .Arr(out)
+}
+
+// --- oauthPlan.ts ----------------------------------------------------------
+
+/// `OAuthPlanFields` (oauthPlan.ts:37), in key order. `seat_tier` is
+/// `.Some(.Null)` when Anthropic answered null, which clears a stored seat.
+@derive(Eq, Show)
+pub struct PlanFields {
+    pub subscription_type: Option<str> = .None
+    pub rate_limit_tier: Option<blood_meridian.routing.Js> = .None
+    pub seat_tier: Option<blood_meridian.routing.Js> = .None
+}
+
+pub fn PlanFields.is_empty(p: PlanFields) -> bool {
+    p.subscription_type.is_none() && p.rate_limit_tier.is_none() && p.seat_tier.is_none()
+}
+
+pub fn PlanFields.keys(p: PlanFields) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in p.fields() {
+        out.push(f.0.clone())
+    }
+    out
+}
+
+pub fn PlanFields.fields(p: PlanFields) -> Vec<(str, blood_meridian.routing.Js)> {
+    let out: Vec<(str, blood_meridian.routing.Js)> = []
+    if p.subscription_type is .Some(s) {
+        out.push(("subscriptionType", .Str(s.clone())))
+    }
+    if p.rate_limit_tier is .Some(r) {
+        out.push(("rateLimitTier", r.clone()))
+    }
+    if p.seat_tier is .Some(t) {
+        out.push(("seatTier", t.clone()))
+    }
+    out
+}
+
+pub fn PlanFields.to_js(p: PlanFields) -> blood_meridian.routing.Js {
+    .Obj(p.fields())
+}
+
+/// `subscriptionTypeFromOrganizationType` (oauthPlan.ts:64).
+pub fn subscription_type_from_organization_type(t: Option<str>) -> Option<str> {
+    match t {
+        .Some("claude_max") => .Some("max"),
+        .Some("claude_pro") => .Some("pro"),
+        .Some("claude_team") => .Some("team"),
+        .Some("claude_enterprise") => .Some("enterprise"),
+        _ => .None,
+    }
+}
+
+/// `extractPlanFields` (oauthPlan.ts:76).
+pub fn extract_plan_fields(profile: Option<blood_meridian.routing.Js>) -> PlanFields {
+    let org: Option<blood_meridian.routing.Js> = match profile {
+        .Some(p) => blood_meridian.routing.Js.get(p, "organization"),
+        .None => .None,
+    }
+    let subscription = subscription_type_from_organization_type(blood_meridian.routing.Js.str_of(jg_opt(org, "organization_type")))
+    let rate = jg_opt(org, "rate_limit_tier")
+    let seat = jg_opt(org, "seat_tier")
+    PlanFields {
+        subscription_type: subscription,
+        rate_limit_tier: if rate is .Some(r) && r.truthy() { .Some(r.clone()) } else { .None },
+        seat_tier: if seat is .Some(s) && (s.truthy() || s is .Null) { .Some(s.clone()) } else { .None },
+    }
+}
+
+/// `planFieldsMissing` (oauthPlan.ts:93), over any object carrying the
+/// stored keys (a credential's `claudeAiOauth`, or a reading).
+pub fn plan_fields_missing(fields: Option<blood_meridian.routing.Js>) -> bool {
+    let .Some(f) = fields else { return true }
+    let sub = jg(f, "subscriptionType")
+    if !truthy_js(sub) {
+        return true
+    }
+    if sub == .Some(.Str("team")) {
+        return !truthy_js(jg(f, "seatTier"))
+    }
+    !truthy_js(jg(f, "rateLimitTier")) && !truthy_js(jg(f, "seatTier"))
+}
+
+/// `fetchOAuthPlanFields` (oauthPlan.ts:104): one authenticated GET of
+/// the profile endpoint. Never fails; a failure is an empty reading.
+pub fn fetch_oauth_plan_fields(access_token: str, endpoints: AuthEndpoints) -> PlanFields needs { AuthNet, AuthLog } {
+    let req = NetRequest {
+        method: "GET",
+        url: endpoints.profile_url.clone(),
+        headers: [("Authorization", "Bearer $access_token"), ("Content-Type", "application/json"), ("Cache-Control", "no-cache")],
+        timeout_ms: 10_000,
+    }
+    let resp = AuthNet.send(req) catch {
+        NetError { message } => {
+            claude_log("auth.profile_request_failed", [("error", .Str("TypeError: $message"))])
+            AuthLog.err("[meridian] Could not read the account plan: $message")
+            return PlanFields {}
+        },
+    }
+    if !resp.ok() {
+        claude_log("auth.profile_bad_response", [("status", .Num(resp.status.to_f64()))])
+        AuthLog.err("[meridian] Could not read the account plan (${resp.status}).")
+        return PlanFields {}
+    }
+    let profile = blood_meridian.routing.js_parse(resp.body) catch {
+        blood_meridian.routing.JsonSyntaxError { message } => {
+            claude_log("auth.profile_parse_failed", [("error", .Str("SyntaxError: $message"))])
+            AuthLog.err("[meridian] Account plan response was not valid JSON: $message")
+            return PlanFields {}
+        },
+    }
+    let plan = extract_plan_fields(.Some(profile.clone()))
+    claude_log("auth.profile_discovered", [
+        ("fields", str_array(auth_field_paths(profile))),
+        ("payload", describe_auth_fields(profile)),
+        ("plan", plan.to_js()),
+    ])
+    plan
+}
+
+// --- planRecheck.ts --------------------------------------------------------
+
+/// `PLAN_RECHECK_MS`, `PLAN_RETRY_MS` (planRecheck.ts:4-5).
+pub const PLAN_RECHECK_MS: f64 = 21_600_000.0
+pub const PLAN_RETRY_MS: f64 = 300_000.0
+
+priv fn store_key_text(store: CredentialStore) -> str {
+    // A store without a refreshKey is tracked by identity upstream; here its
+    // backend stands in for that identity.
+    store.refresh_key.clone() ?? "store:${std.text.show(store.backend)}"
+}
+
+/// `planReadingDue` (planRecheck.ts:48).
+pub fn plan_reading_due(state: Option<blood_meridian.routing.Js>, store: CredentialStore, attempted: [(str, f64)], now: f64) -> bool {
+    let checked: Option<f64> = match state {
+        .Some(s) => blood_meridian.routing.Js.num_of(blood_meridian.routing.Js.get(s, "planCheckedAt")),
+        .None => .None,
+    }
+    let dated = checked is .Some(c) && c.is_finite()
+    if !plan_fields_missing(state) && dated && now - (checked ?? 0.0) < PLAN_RECHECK_MS {
+        return false
+    }
+    let key = store_key_text(store)
+    for a in attempted {
+        if a.0 == key {
+            return now - a.1 >= PLAN_RETRY_MS
+        }
+    }
+    true
+}
+
+/// A due plan reading: its fields and when it was taken.
+@derive(Eq, Show)
+pub struct PlanUpdate {
+    pub fields: PlanFields
+    pub checked_at: f64
+}
+
+/// `readPlanUpdate` (planRecheck.ts:59): `.None` when no reading is due or
+/// the lookup said nothing.
+pub fn read_plan_update(state: blood_meridian.routing.Js, store: CredentialStore, cfg: AuthConfig, mut st: AuthState) -> Option<PlanUpdate> needs { AuthNet, AuthLog, AuthClock } {
+    let now = AuthClock.now_ms()
+    if !plan_reading_due(.Some(state.clone()), store, st.plan_attempted, now) {
+        return .None
+    }
+    let key = store_key_text(store)
+    st.plan_attempted.retain { a => a.0 != key }
+    st.plan_attempted.push((key, now))
+    let token = blood_meridian.routing.Js.str_of(blood_meridian.routing.Js.get(state, "accessToken")) ?? ""
+    let fields = fetch_oauth_plan_fields(token, cfg.endpoints)
+    if fields.is_empty() {
+        return .None
+    }
+    .Some(PlanUpdate { fields, checked_at: AuthClock.now_ms() })
+}
+
+/// `{ ...oauth, ...update.fields, planCheckedAt }`, then a null seat deleted.
+pub fn apply_plan_update(oauth: blood_meridian.routing.Js, update: PlanUpdate) -> blood_meridian.routing.Js {
+    let fields = obj_fields(.Some(oauth.clone()))
+    for f in update.fields.fields() {
+        blood_meridian.routing.js_set(mut fields, f.0, f.1.clone())
+    }
+    blood_meridian.routing.js_set(mut fields, "planCheckedAt", .Num(update.checked_at))
+    if update.fields.seat_tier == .Some(.Null) {
+        blood_meridian.routing.js_delete(mut fields, "seatTier")
+    }
+    .Obj(fields)
+}
+
+// --- Writing through the guard ---------------------------------------------
+
+/// `guardCredentialWrites(store).write` (tokenRefresh.ts:118): refused and
+/// logged under `MERIDIAN_CREDENTIALS_READONLY`; a write that lands
+/// invalidates the cached facts.
+pub fn guarded_write(store: CredentialStore, credentials: blood_meridian.routing.Js, cfg: AuthConfig, mut st: AuthState) -> bool needs { CredentialIo, AuthLog } {
+    if cfg.read_only {
+        return refuse_credential_write("credential-store", store.refresh_key.clone() ?? "unknown-store")
+    }
+    let written = CredentialIo.write(store, credentials)
+    if written {
+        st.facts.invalidate(store.refresh_key)
+    }
+    written
+}
+
+// --- tokenRefresh.ts -------------------------------------------------------
+
+/// `Number(v)` for a parsed JSON value.
+pub fn js_to_number(v: blood_meridian.routing.Js) -> f64 {
+    match v {
+        .Num(n) => n,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Null => 0.0,
+        .Str(s) => blood_meridian.config.js_number(s) ?? std.f64.NAN,
+        _ => std.f64.NAN,
+    }
+}
+
+priv fn present(v: Option<blood_meridian.routing.Js>) -> Option<blood_meridian.routing.Js> {
+    match v {
+        .Some(.Null) => .None,
+        other => other.clone(),
+    }
+}
+
+priv fn truthy_js(v: Option<blood_meridian.routing.Js>) -> bool {
+    v is .Some(x) && x.truthy()
+}
+
+/// `oauthErrorCode` (tokenRefresh.ts:517): the RFC 6749 `error` code of a
+/// refused token request, in either the OAuth or the API shape.
+pub fn oauth_error_code(body: str) -> Option<str> {
+    let .Some(parsed) = js_parse_opt(body) else { return .None }
+    let .Obj(_) = parsed else { return .None }
+    let error = blood_meridian.routing.Js.get(parsed, "error")
+    let code: Option<str> = match error {
+        .Some(.Str(s)) => .Some(s.clone()),
+        .Some(.Obj(_)) => blood_meridian.routing.Js.str_of(blood_meridian.routing.Js.get(error ?? .Null, "type")),
+        _ => .None,
+    }
+    let .Some(c) = code else { return .None }
+    if c.is_empty() || c.len() > 40 {
+        return .None
+    }
+    for i in 0..c.len() {
+        let b = c.byte(i)
+        if !((b >= 'a' && b <= 'z') || b == '_') {
+            return .None
+        }
+    }
+    .Some(c)
+}
+
+/// The body of a `refresh_token` grant (tokenRefresh.ts:416).
+pub fn refresh_grant_body(refresh_token: str) -> str {
+    blood_meridian.routing.js_stringify(.Obj([
+        ("grant_type", .Str("refresh_token")),
+        ("client_id", .Str(OAUTH_CLIENT_ID)),
+        ("refresh_token", .Str(refresh_token.clone())),
+    ]), 0)
+}
+
+/// The renewed `claudeAiOauth` of a successful refresh (tokenRefresh.ts:454-482),
+/// and the refresh deadline it was given (when the response offered a
+/// future one).
+pub fn renewed_oauth(oauth: blood_meridian.routing.Js, token_data: blood_meridian.routing.Js, now: f64) -> (blood_meridian.routing.Js, Option<blood_meridian.routing.Js>) {
+    let expires_at: blood_meridian.routing.Js = match present(jg(token_data, "expires_at")) {
+        .Some(v) => v,
+        .None => {
+            let expires_in = jg(token_data, "expires_in")
+            if truthy_js(expires_in) {
+                .Num(now + js_to_number(expires_in ?? .Null) * 1000.0)
+            } else {
+                .Num(now + 28_800_000.0)
+            }
+        },
+    }
+    let raw: Option<blood_meridian.routing.Js> = match present(jg(token_data, "refresh_token_expires_at")) {
+        .Some(v) => .Some(v),
+        .None => {
+            let rin = jg(token_data, "refresh_token_expires_in")
+            if truthy_js(rin) { .Some(.Num(now + js_to_number(rin ?? .Null) * 1000.0)) } else { .None }
+        },
+    }
+    let deadline: Option<blood_meridian.routing.Js> = if raw is .Some(r) && r.truthy() && js_to_number(r) > now { raw } else { .None }
+    let fields = obj_fields(.Some(oauth.clone()))
+    let old_refresh = blood_meridian.routing.Js.get(oauth, "refreshToken")
+    match jg(token_data, "access_token") {
+        .Some(a) => blood_meridian.routing.js_set(mut fields, "accessToken", a.clone()),
+        .None => blood_meridian.routing.js_delete(mut fields, "accessToken"),
+    }
+    match present(jg(token_data, "refresh_token")) {
+        .Some(r) => blood_meridian.routing.js_set(mut fields, "refreshToken", r.clone()),
+        .None => match old_refresh {
+            .Some(r) => blood_meridian.routing.js_set(mut fields, "refreshToken", r.clone()),
+            .None => blood_meridian.routing.js_delete(mut fields, "refreshToken"),
+        },
+    }
+    blood_meridian.routing.js_set(mut fields, "expiresAt", expires_at)
+    if deadline is .Some(d) {
+        blood_meridian.routing.js_set(mut fields, "refreshTokenExpiresAt", d.clone())
+    }
+    (.Obj(fields), deadline)
+}
+
+/// `refreshOAuthToken` (tokenRefresh.ts:354): under
+/// `MERIDIAN_CREDENTIALS_READONLY` the grant is never even sent, because a
+/// rotation this instance cannot persist would strand the other one.
+pub fn refresh_oauth_token(store: CredentialStore, cfg: AuthConfig, mut st: AuthState) -> bool needs { AuthNet, AuthLog, AuthClock, CredentialIo } {
+    if cfg.read_only {
+        return refuse_credential_write("oauth-refresh", store.refresh_key.clone() ?? "unknown-store")
+    }
+    do_refresh(store, cfg, mut st)
+}
+
+/// `doRefresh` (tokenRefresh.ts:398).
+pub fn do_refresh(store: CredentialStore, cfg: AuthConfig, mut st: AuthState) -> bool needs { AuthNet, AuthLog, AuthClock, CredentialIo } {
+    let .Some(credentials) = CredentialIo.read(store) else {
+        claude_log("token_refresh.no_credentials", [])
+        return false
+    }
+    let oauth = oauth_of(.Some(credentials.clone())) ?? .Obj([])
+    let refresh_value = blood_meridian.routing.Js.get(oauth, "refreshToken")
+    if !truthy_js(refresh_value) {
+        claude_log("token_refresh.no_refresh_token", [])
+        return false
+    }
+    let refresh_token = blood_meridian.routing.Js.str_of(refresh_value) ?? ""
+    let req = NetRequest {
+        method: "POST",
+        url: cfg.endpoints.token_url.clone(),
+        headers: [("Content-Type", "application/json")],
+        body: .Some(refresh_grant_body(refresh_token)),
+        timeout_ms: 15_000,
+    }
+    let resp = AuthNet.send(req) catch {
+        NetError { message } => {
+            claude_log("token_refresh.request_failed", [("error", .Str("TypeError: $message"))])
+            return false
+        },
+    }
+    if !resp.ok() {
+        claude_log("token_refresh.bad_response", [("status", .Num(resp.status.to_f64())), ("body", .Str(resp.body.clone()))])
+        // Only `invalid_grant` says the refresh token itself is no good.
+        if oauth_error_code(resp.body) == .Some("invalid_grant") {
+            record_in_background(mut st.lifecycle, LifecycleWrite.RefreshRefused { store: store.clone(), sent_refresh_token: refresh_token.clone(), detail: "invalid_grant" })
+        }
+        return false
+    }
+    let token_data = blood_meridian.routing.js_parse(resp.body) catch {
+        blood_meridian.routing.JsonSyntaxError { message } => {
+            claude_log("token_refresh.parse_failed", [("error", .Str("SyntaxError: $message"))])
+            return false
+        },
+    }
+    let now = AuthClock.now_ms()
+    let renewed = renewed_oauth(oauth, token_data, now)
+    let next_oauth = renewed.0.clone()
+    let plan = read_plan_update(next_oauth, store, cfg, mut st)
+    if plan is .Some(p) {
+        next_oauth = apply_plan_update(next_oauth, p)
+    }
+    let next = with_oauth(credentials, next_oauth)
+    if !guarded_write(store, next, cfg, mut st) {
+        return false
+    }
+    st.facts.invalidate(store.refresh_key)
+    let backfilled: Vec<str> = match plan {
+        .Some(p) => p.fields.keys(),
+        .None => [],
+    }
+    let success: Vec<(str, blood_meridian.routing.Js)> = [("expiresAt", blood_meridian.routing.Js.get(next_oauth, "expiresAt") ?? .Null)]
+    if renewed.1 is .Some(d) {
+        success.push(("refreshTokenExpiresAt", d.clone()))
+    }
+    success.push(("backfilledPlan", str_array(backfilled)))
+    AuthLog.debug("token_refresh.success", .Obj(success))
+    let deadline: Option<f64> = blood_meridian.routing.Js.num_of(blood_meridian.routing.Js.get(next_oauth, "refreshTokenExpiresAt"))
+    record_in_background(mut st.lifecycle, LifecycleWrite.RefreshSucceeded {
+        key: store.refresh_key.clone(),
+        deadline,
+        refresh_token: blood_meridian.routing.Js.str_of(blood_meridian.routing.Js.get(next_oauth, "refreshToken")),
+    })
+    true
+}
+
+/// `recheckStoredPlan` (tokenRefresh.ts:378): writes only the plan fields,
+/// and only while the token the plan was read with is still the stored one.
+pub fn recheck_stored_plan(store: CredentialStore, cfg: AuthConfig, mut st: AuthState) -> bool needs { AuthNet, AuthLog, AuthClock, CredentialIo } {
+    let credentials = CredentialIo.read(store)
+    let .Some(oauth) = oauth_of(credentials) else { return false }
+    let access = blood_meridian.routing.Js.get(oauth, "accessToken")
+    if !truthy_js(access) {
+        return false
+    }
+    let .Some(update) = read_plan_update(oauth, store, cfg, mut st) else { return true }
+    let current = CredentialIo.read(store)
+    let .Some(current_creds) = current else { return true }
+    let .Some(current_oauth) = oauth_of(current) else { return true }
+    if blood_meridian.routing.Js.get(current_oauth, "accessToken") != access {
+        return true
+    }
+    let next = with_oauth(current_creds, apply_plan_update(current_oauth, update))
+    if !guarded_write(store, next, cfg, mut st) {
+        return false
+    }
+    st.facts.invalidate(store.refresh_key)
+    claude_log("auth.plan_rechecked", [("fields", update.fields.to_js()), ("checkedAt", .Num(update.checked_at))])
+    true
+}
+
+/// `ensureFreshToken` (tokenRefresh.ts:586): refreshes when the access
+/// token is within `buffer_ms` of expiry. `recheck_plan` (the maintenance
+/// loop only) also re-reads a due plan for a token that is still valid.
+pub fn ensure_fresh_token(store: CredentialStore, buffer_ms: f64, recheck_plan: bool, cfg: AuthConfig, mut st: AuthState) -> bool needs { AuthNet, AuthLog, AuthClock, CredentialIo } {
+    let credentials = CredentialIo.read(store)
+    let expires = oauth_field(credentials, "expiresAt")
+    if !truthy_js(expires) {
+        return false
+    }
+    let expires_at = js_to_number(expires ?? .Null)
+    if expires_at - AuthClock.now_ms() > buffer_ms {
+        if recheck_plan && !cfg.read_only && plan_reading_due(oauth_of(credentials), store, st.plan_attempted, AuthClock.now_ms()) {
+            let _ = recheck_stored_plan(store, cfg, mut st)
+        }
+        return true
+    }
+    if cfg.read_only {
+        return false
+    }
+    refresh_oauth_token(store, cfg, mut st)
+}
+
+/// The default `bufferMs` and `failureRetryMs` (tokenRefresh.ts:588, 853-854).
+pub const REFRESH_BUFFER_MS: f64 = 300_000.0
+pub const REFRESH_FAILURE_RETRY_MS: f64 = 300_000.0
+
+/// `MAX_TIMEOUT_MS` (tokenRefresh.ts:911): a delay above it is capped, and
+/// the next tick recomputes what is left.
+pub const MAX_TIMEOUT_MS: f64 = 2_147_483_647.0
+
+/// `startBackgroundRefresh` arms nothing under `MERIDIAN_CREDENTIALS_READONLY`.
+pub fn background_refresh_allowed(cfg: AuthConfig) -> bool {
+    !cfg.read_only
+}
+
+/// One `scheduleNext` tick (tokenRefresh.ts:875): reads the store, refreshes
+/// when due, and answers the delay before the next tick (capped as
+/// `armTimer` caps it). The owner sleeps that long and calls it again,
+/// stopping when it is told to.
+pub fn schedule_next(store: CredentialStore, buffer_ms: f64, failure_retry_ms: f64, cfg: AuthConfig, mut st: AuthState) -> f64 needs { AuthNet, AuthLog, AuthClock, CredentialIo } {
+    let credentials = CredentialIo.read(store)
+    let expires = oauth_field(credentials, "expiresAt")
+    if !truthy_js(expires) {
+        return arm_delay(failure_retry_ms)
+    }
+    let due_in = js_to_number(expires ?? .Null) - AuthClock.now_ms() - buffer_ms
+    if due_in <= 0.0 {
+        let ok = refresh_oauth_token(store, cfg, mut st)
+        claude_log("token_refresh.scheduled", [("ok", .Bool(ok)), ("immediate", .Bool(true))])
+        return arm_delay(if ok { 0.0 } else { failure_retry_ms })
+    }
+    arm_delay(due_in)
+}
+
+/// `armTimer`'s cap. A NaN delay fires at once, as `setTimeout` treats it.
+pub fn arm_delay(delay_ms: f64) -> f64 {
+    if delay_ms.is_nan() || delay_ms < 1.0 {
+        return 0.0
+    }
+    if delay_ms > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { delay_ms }
+}

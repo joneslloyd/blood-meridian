@@ -1,0 +1,630 @@
+namespace blood_meridian.auth
+
+// The outside world of the auth subsystem as services, so every network
+// endpoint, clock, random source, credential store and log line can be
+// swapped in tests. Upstream reaches these directly: `fetch`, `Date.now()`,
+// `randomBytes`, `Math.random()`, `setTimeout`, `/usr/bin/security`,
+// `readFileSync`, and `claudeLog` (src/logger.ts).
+
+/// One HTTP request as upstream hands it to `fetch`: the method, the full
+/// URL, the headers it sets explicitly (in order), the body, and the
+/// `AbortSignal.timeout` it carries.
+@derive(Eq, Show)
+pub struct NetRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub body: Option<str> = .None
+    pub timeout_ms: u64
+    /// `redirect: "error"`: a redirect fails the request instead of being followed.
+    pub redirect_error: bool = false
+}
+
+/// A response with its body read in full.
+@derive(Eq, Show)
+pub struct NetResponse {
+    pub status: u64
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+}
+
+/// `fetch` rejected: no response (connection, DNS, TLS, timeout, redirect
+/// refused). `message` is what Node's `fetch` would say (`err.message`);
+/// `detail` is the Blood client's own account of it.
+@derive(Eq, Show)
+pub struct NetError {
+    pub message: str
+    pub detail: str = ""
+}
+
+/// `AbortSignal.timeout`'s rejection message in Node.
+pub const FETCH_TIMEOUT_MESSAGE: str = "The operation was aborted due to timeout"
+
+/// undici's message for every other network failure.
+pub const FETCH_FAILED_MESSAGE: str = "fetch failed"
+
+/// `response.ok`.
+pub fn NetResponse.ok(r: NetResponse) -> bool {
+    r.status >= 200 && r.status < 300
+}
+
+/// `response.headers.get(name)` (ASCII case-insensitive, first value).
+pub fn NetResponse.header(r: NetResponse, name: str) -> Option<str> {
+    let want = name.lower()
+    for h in r.headers {
+        if h.0.lower() == want {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+/// `fetch`.
+pub service AuthNet {
+    fn send(req: NetRequest) -> NetResponse fails { NetError };
+}
+
+/// Where the auth code sends its requests. Production uses Anthropic's
+/// hosts; tests point every one at a loopback fake.
+@derive(Eq, Show)
+pub struct AuthEndpoints {
+    /// `OAUTH_TOKEN_URL` (tokenRefresh.ts:30, profileCli.ts:42).
+    pub token_url: str = "https://platform.claude.com/v1/oauth/token"
+    /// `OAUTH_AUTHORIZE_URL` (profileCli.ts:41).
+    pub authorize_url: str = "https://claude.com/cai/oauth/authorize"
+    /// `OAUTH_PROFILE_URL` (oauthPlan.ts:27, organizationName.ts:32).
+    pub profile_url: str = "https://api.anthropic.com/api/oauth/profile"
+    /// `OAUTH_USAGE_URL` (oauthUsage.ts:40).
+    pub usage_url: str = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
+    /// The origin of `/api/organizations/<uuid>/reset_rate_limits` (oauthUsage.ts:685).
+    pub api_origin: str = "https://api.anthropic.com"
+}
+
+pub fn AuthEndpoints.production() -> AuthEndpoints {
+    AuthEndpoints {}
+}
+
+/// Every endpoint on one origin, for a loopback fake server.
+pub fn AuthEndpoints.at_origin(origin: str) -> AuthEndpoints {
+    AuthEndpoints {
+        token_url: "$origin/v1/oauth/token",
+        authorize_url: "$origin/cai/oauth/authorize",
+        profile_url: "$origin/api/oauth/profile",
+        usage_url: "$origin/api/oauth/usage?cedar_ember=1",
+        api_origin: origin.clone(),
+    }
+}
+
+/// How [[AuthNet.Live]] behaves.
+@derive(Eq, Show)
+pub struct AuthNetConfig {
+    /// Permit `http://` (loopback fakes). Production leaves it off.
+    pub allow_http: bool = false
+    /// Permit private and loopback addresses (loopback fakes).
+    pub allow_private_ips: bool = false
+    /// Send the headers Node's `fetch` (undici) adds when the caller does
+    /// not: `accept: */*`, `accept-language: *`, `sec-fetch-mode: cors`,
+    /// `user-agent: node`. Meridian runs on Node, so this is what Anthropic
+    /// sees from it. `accept-encoding` is not emulated: Blood's client does
+    /// not decode compressed bodies here, and leaving it out asks for identity.
+    pub node_default_headers: bool = true
+}
+
+pub fn AuthNetConfig.production() -> AuthNetConfig {
+    AuthNetConfig {}
+}
+
+pub fn AuthNetConfig.loopback() -> AuthNetConfig {
+    AuthNetConfig { allow_http: true, allow_private_ips: true }
+}
+
+priv fn has_header(headers: [(str, str)], name: str) -> bool {
+    let want = name.lower()
+    for h in headers {
+        if h.0.lower() == want {
+            return true
+        }
+    }
+    false
+}
+
+/// The header list sent on the wire: the caller's, then Node's defaults
+/// for any it left out.
+pub fn wire_headers(req: NetRequest, node_defaults: bool) -> Vec<(str, str)> {
+    let out = req.headers.clone()
+    if node_defaults {
+        let defaults: Vec<(str, str)> = [
+            ("accept", "*/*"),
+            ("accept-language", "*"),
+            ("sec-fetch-mode", "cors"),
+            ("user-agent", "node"),
+        ]
+        for d in defaults {
+            if !has_header(req.headers, d.0) {
+                out.push(d.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn client_method(m: str) -> http.Method {
+    match m.upper() {
+        "POST" => http.Method.Post,
+        "PUT" => http.Method.Put,
+        "DELETE" => http.Method.Delete,
+        "PATCH" => http.Method.Patch,
+        "HEAD" => http.Method.Head,
+        _ => http.Method.Get,
+    }
+}
+
+priv fn client_request(req: NetRequest, node_defaults: bool) -> http.ClientRequest fails { NetError } {
+    let r = http.ClientRequest.new(client_method(req.method), req.url)
+    for h in wire_headers(req, node_defaults) {
+        r = r.with_added_header(h.0, h.1) catch {
+            _ => { fail NetError { message: FETCH_FAILED_MESSAGE, detail: "invalid header ${h.0}" } },
+        }
+    }
+    if req.body is .Some(b) {
+        r.body = http.ClientBody.Bytes { data: std.bytes.of_str(b) }
+    }
+    let t = req.timeout_ms
+    r.timeout = http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t }
+    r
+}
+
+priv fn net_error(e: http.ClientError) -> NetError {
+    let timed_out = match e {
+        .Request { kind, .. } => kind is .Timeout { .. },
+        _ => false,
+    }
+    NetError { message: if timed_out { FETCH_TIMEOUT_MESSAGE } else { FETCH_FAILED_MESSAGE }, detail: e.describe() }
+}
+
+priv fn response_of(resp: http.ClientResponse) -> NetResponse {
+    let headers: Vec<(str, str)> = []
+    for h in resp.headers.entries() {
+        headers.push((h.name.clone(), std.text.from_utf8_lossy(h.value.view_of())))
+    }
+    NetResponse {
+        status: resp.status.to_u64(),
+        headers,
+        body: std.text.from_utf8_lossy(resp.body.view_of()),
+    }
+}
+
+/// `redirect: "follow"` (fetch's default) follows at most this many hops.
+priv const MAX_REDIRECTS: u64 = 20
+
+priv fn is_redirect(status: u64) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// Resolves a `Location` against the request URL (absolute, or an
+/// absolute path on the same origin).
+priv fn resolve_location(base: str, location: str) -> str {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.clone()
+    }
+    let scheme_end = base.find("://") ?? 0
+    let after = scheme_end + 3
+    let path_at = base.find_from("/", after) ?? base.len()
+    let origin: view str = base[0..path_at]
+    if location.starts_with("/") {
+        return "$origin$location"
+    }
+    "$origin/$location"
+}
+
+/// One `fetch` through Blood's `http.ClientFetch` (single hop per
+/// request; redirects are followed here as `fetch` does, or refused when
+/// the request says `redirect: "error"`).
+pub fn live_send(req: NetRequest, config: AuthNetConfig) -> NetResponse needs { http.Client } fails { NetError } {
+    loop (current: NetRequest = req.clone(), hops: u64 = 0) {
+        let creq = client_request(current, config.node_default_headers)?
+        let resp = http.Client.execute(creq) catch {
+            e => { fail net_error(e) },
+        }
+        let out = response_of(resp)
+        if !is_redirect(out.status) {
+            break out
+        }
+        let .Some(location) = out.header("location") else { break out }
+        if current.redirect_error {
+            fail NetError { message: FETCH_FAILED_MESSAGE, detail: "unexpected redirect" }
+        }
+        if hops >= MAX_REDIRECTS {
+            fail NetError { message: FETCH_FAILED_MESSAGE, detail: "redirect count exceeded" }
+        }
+        // 303, and 301/302 after a POST, become a bodiless GET (fetch spec).
+        let next = current.clone()
+        next.url = resolve_location(current.url, location)
+        if out.status == 303 || ((out.status == 301 || out.status == 302) && current.method.upper() == "POST") {
+            next.method = "GET"
+            next.body = .None
+            let kept: Vec<(str, str)> = []
+            for h in next.headers {
+                if h.0.lower() != "content-type" {
+                    kept.push(h.clone())
+                }
+            }
+            next.headers = kept
+        }
+        continue(next, hops + 1)
+    }
+}
+
+/// The host network, through `http.ClientFetch` with system DNS and TLS roots.
+pub layer AuthNet.Live(config: AuthNetConfig): AuthNet needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    fn send(req: NetRequest) -> NetResponse fails { NetError } {
+        let cfg = http.ClientFetchConfig { allow_http: config.allow_http, allow_private_ips: config.allow_private_ips }
+        provide { http.ClientFetch(cfg), http.DnsLookup } {
+            live_send(req, config)?
+        }
+    }
+}
+
+// --- A scripted network for tests -----------------------------------------
+
+/// One scripted answer: used by the first request whose `METHOD url`
+/// contains `matches` (empty matches anything). `error` makes `fetch` reject.
+@derive(Eq, Show)
+pub struct FakeReply {
+    pub matches: str = ""
+    pub status: u64 = 200
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+    pub error: Option<str> = .None
+}
+
+pub fn FakeReply.json(status: u64, body: str) -> FakeReply {
+    FakeReply { status, headers: [("content-type", "application/json")], body: body.clone() }
+}
+
+pub fn FakeReply.on(matches: str, status: u64, body: str) -> FakeReply {
+    FakeReply { matches: matches.clone(), status, headers: [("content-type", "application/json")], body: body.clone() }
+}
+
+pub fn FakeReply.fails(matches: str, message: str) -> FakeReply {
+    FakeReply { matches: matches.clone(), error: .Some(message.clone()) }
+}
+
+/// Steers [[AuthNet.Fake]].
+pub service AuthNetControl {
+    fn script(reply: FakeReply);
+    fn requests() -> Vec<NetRequest>;
+    fn clear();
+}
+
+priv struct FakeNetState {
+    replies: Vec<FakeReply>
+    seen: Vec<NetRequest>
+}
+
+priv fn fake_net_send(s: view std.sync.Shared<std.sync.Mutex<FakeNetState>>, req: NetRequest) -> Result<NetResponse, NetError> {
+    std.sync.Shared.with_mutex(s) { st =>
+        st.seen.push(req.clone())
+        let line = "${req.method} ${req.url}"
+        let found: Option<u64> = .None
+        for i in 0..st.replies.len() {
+            if found.is_none() && (st.replies[i].matches.is_empty() || line.contains(st.replies[i].matches)) {
+                found = .Some(i)
+            }
+        }
+        match found {
+            .None => .Err(NetError { message: "fetch failed: no scripted reply for $line" }),
+            .Some(i) => {
+                let r = st.replies.remove(i) ?? FakeReply {}
+                if r.error is .Some(m) {
+                    .Err(NetError { message: m.clone() })
+                } else {
+                    .Ok(NetResponse { status: r.status, headers: r.headers.clone(), body: r.body.clone() })
+                }
+            },
+        }
+    }
+}
+
+/// A network that answers from a script and records every request.
+pub layer AuthNet.Fake: AuthNet, AuthNetControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeNetState>> =
+        std.sync.Shared.new_mutex<FakeNetState>(FakeNetState { replies: [], seen: [] })
+    fn send(req: NetRequest) -> NetResponse fails { NetError } {
+        match fake_net_send(state, req) {
+            .Ok(r) => r,
+            .Err(e) => fail e,
+        }
+    }
+    fn script(reply: FakeReply) {
+        std.sync.Shared.with_mutex(state) { st => st.replies.push(reply.clone()) }
+    }
+    fn requests() -> Vec<NetRequest> {
+        std.sync.Shared.with_mutex(state) { st => st.seen.clone() }
+    }
+    fn clear() {
+        std.sync.Shared.with_mutex(state) { st =>
+            st.replies.clear()
+            st.seen.clear()
+        }
+    }
+}
+
+// --- Time and randomness ---------------------------------------------------
+
+/// `Date.now()`, `crypto.randomBytes`, `Math.random()`, and an awaited
+/// `setTimeout`.
+pub service AuthClock {
+    fn now_ms() -> f64;
+    fn random_bytes(n: u64) -> Vec<u8>;
+    fn random_unit() -> f64;
+    fn sleep_ms(ms: f64);
+}
+
+pub layer AuthClock.Live: AuthClock needs { std.sys.Clock, std.sys.Random } {
+    fn now_ms() -> f64 {
+        (std.sys.Clock.wall().ns / 1_000_000).to_f64()
+    }
+    fn random_bytes(n: u64) -> Vec<u8> {
+        std.sys.Random.bytes(n) ?? Vec.filled<u8>(n, 0)
+    }
+    fn random_unit() -> f64 {
+        let b = std.sys.Random.bytes(7) ?? Vec.filled<u8>(7, 0)
+        let v: u64 = 0
+        for x in b {
+            v = v * 256 + x.to_u64()
+        }
+        // 53 random bits over [0, 1).
+        (v >> 3).to_f64() / 9007199254740992.0
+    }
+    fn sleep_ms(ms: f64) {
+        if ms > 0.0 {
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        }
+    }
+}
+
+/// Steers [[AuthClock.Test]].
+pub service AuthClockControl {
+    fn set_now(ms: f64);
+    fn advance(ms: f64);
+    fn set_random_unit(v: f64);
+    fn slept() -> Vec<f64>;
+}
+
+priv struct ClockTestState {
+    now: f64
+    unit: f64
+    counter: u64
+    slept: Vec<f64>
+}
+
+/// A deterministic clock: reads 1767225600000 (2026-01-01T00:00:00Z) until
+/// set, sleeping advances it, random bytes count up from 1, and
+/// `Math.random()` answers 0.5 until set.
+pub layer AuthClock.Test: AuthClock, AuthClockControl {
+    let state: std.sync.Shared<std.sync.Mutex<ClockTestState>> =
+        std.sync.Shared.new_mutex<ClockTestState>(ClockTestState { now: 1767225600000.0, unit: 0.5, counter: 0, slept: [] })
+    fn now_ms() -> f64 {
+        std.sync.Shared.with_mutex(state) { st => st.now }
+    }
+    fn random_bytes(n: u64) -> Vec<u8> {
+        std.sync.Shared.with_mutex(state) { st =>
+            let out: Vec<u8> = []
+            for _ in 0..n {
+                st.counter += 1
+                out.push((st.counter % 256).to_u8())
+            }
+            out
+        }
+    }
+    fn random_unit() -> f64 {
+        std.sync.Shared.with_mutex(state) { st => st.unit }
+    }
+    fn sleep_ms(ms: f64) {
+        std.sync.Shared.with_mutex(state) { st =>
+            st.slept.push(ms)
+            if ms > 0.0 {
+                st.now += ms
+            }
+        }
+    }
+    fn set_now(ms: f64) {
+        std.sync.Shared.with_mutex(state) { st => st.now = ms }
+    }
+    fn advance(ms: f64) {
+        std.sync.Shared.with_mutex(state) { st => st.now += ms }
+    }
+    fn set_random_unit(v: f64) {
+        std.sync.Shared.with_mutex(state) { st => st.unit = v }
+    }
+    fn slept() -> Vec<f64> {
+        std.sync.Shared.with_mutex(state) { st => st.slept.clone() }
+    }
+}
+
+// --- Logging ---------------------------------------------------------------
+
+/// `claudeLog(event, fields)` (src/logger.ts), `console.warn`/`console.error`
+/// (stderr) and `console.log` (stdout).
+pub service AuthLog {
+    fn debug(event: str, fields: blood_meridian.routing.Js);
+    fn out(line: str);
+    fn err(line: str);
+}
+
+/// One line a [[AuthLog.Capture]] saw: `"debug"`, `"out"` or `"err"`, and its text
+/// (for `debug`, the event name and the sanitised fields as JSON).
+@derive(Eq, Show)
+pub struct LogLine {
+    pub stream: str
+    pub text: str
+}
+
+/// `REDACTED_KEYS` (logger.ts:14).
+priv fn redacted_key(k: str) -> bool {
+    k == "authorization" || k == "cookie" || k == "x-api-key" || k == "apiKey" || k == "apikey"
+        || k == "prompt" || k == "messages" || k == "content"
+}
+
+/// `sanitize` (logger.ts:25): long strings truncated at 512 UTF-16 units,
+/// secret-bearing keys replaced by their length.
+pub fn sanitize_log_value(v: blood_meridian.routing.Js) -> blood_meridian.routing.Js {
+    match v {
+        .Str(s) => {
+            let n = blood_meridian.routing.utf16_len(s)
+            if n > 512 {
+                .Str("${utf16_prefix(s, 512)}... [truncated=$n]")
+            } else {
+                .Str(s.clone())
+            }
+        },
+        .Arr(items) => {
+            let out: Vec<blood_meridian.routing.Js> = []
+            for i in items {
+                out.push(sanitize_log_value(i))
+            }
+            .Arr(out)
+        },
+        .Obj(fields) => {
+            let out: Vec<(str, blood_meridian.routing.Js)> = []
+            for f in fields {
+                if redacted_key(f.0) {
+                    let r: str = match f.1 {
+                        .Str(s) => "[redacted len=${blood_meridian.routing.utf16_len(s)}]",
+                        .Arr(items) => "[redacted array len=${items.len()}]",
+                        _ => "[redacted]",
+                    }
+                    out.push((f.0.clone(), .Str(r)))
+                } else {
+                    out.push((f.0.clone(), sanitize_log_value(f.1)))
+                }
+            }
+            .Obj(out)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// The first `n` UTF-16 code units of `s` (a split surrogate pair keeps
+/// the whole character, as a lone surrogate cannot be written as UTF-8).
+priv fn utf16_prefix(s: str, n: u64) -> str {
+    let units: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        if units >= n {
+            break
+        }
+        units += if c >= 0x10000 { 2 } else { 1 }
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    s[0..at].clone()
+}
+
+/// The text `claudeLog` prints, after `[opencode-claude-code-provider] `.
+pub fn claude_log_payload(ts_ms: f64, event: str, fields: blood_meridian.routing.Js) -> str {
+    let all: Vec<(str, blood_meridian.routing.Js)> = [
+        ("ts", .Str(blood_meridian.routing.iso_string(ts_ms))),
+        ("event", .Str(event.clone())),
+    ]
+    if fields is .Obj(fs) {
+        for f in fs {
+            blood_meridian.routing.js_set(mut all, f.0, f.1.clone())
+        }
+    }
+    blood_meridian.routing.js_stringify(sanitize_log_value(.Obj(all)), 0)
+}
+
+/// `isVerboseStreamEvent` (logger.ts:9).
+priv fn verbose_stream_event(event: str) -> bool {
+    event.starts_with("stream.") || event == "response.empty_stream"
+}
+
+/// The process's stdout and stderr; `debug` prints only when
+/// `OPENCODE_CLAUDE_PROVIDER_DEBUG` is set (and stream events only with
+/// `OPENCODE_CLAUDE_PROVIDER_STREAM_DEBUG`), as `console.debug` (stdout).
+pub layer AuthLog.Live(debug_enabled: bool, stream_debug: bool): AuthLog needs { std.sys.Stdio, std.sys.Clock } {
+    fn debug(event: str, fields: blood_meridian.routing.Js) {
+        if !debug_enabled || (verbose_stream_event(event) && !stream_debug) {
+            return
+        }
+        let ts = (std.sys.Clock.wall().ns / 1_000_000).to_f64()
+        let line = "[opencode-claude-code-provider] ${claude_log_payload(ts, event, fields)}\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(line)) ?? ()
+    }
+    fn out(line: str) {
+        std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? ()
+    }
+    fn err(line: str) {
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+/// Reads what [[AuthLog.Capture]] recorded.
+pub service AuthLogControl {
+    fn lines() -> Vec<LogLine>;
+    fn clear_lines();
+}
+
+priv struct LogCaptureState {
+    lines: Vec<LogLine>
+}
+
+priv fn capture_push(s: view std.sync.Shared<std.sync.Mutex<LogCaptureState>>, stream: str, text: str) {
+    std.sync.Shared.with_mutex(s) { st => st.lines.push(LogLine { stream: stream.clone(), text: text.clone() }) }
+}
+
+/// Records every line instead of printing it.
+pub layer AuthLog.Capture: AuthLog, AuthLogControl {
+    let state: std.sync.Shared<std.sync.Mutex<LogCaptureState>> =
+        std.sync.Shared.new_mutex<LogCaptureState>(LogCaptureState { lines: [] })
+    fn debug(event: str, fields: blood_meridian.routing.Js) {
+        capture_push(state, "debug", "$event ${blood_meridian.routing.js_stringify(sanitize_log_value(fields), 0)}")
+    }
+    fn out(line: str) {
+        capture_push(state, "out", line)
+    }
+    fn err(line: str) {
+        capture_push(state, "err", line)
+    }
+    fn lines() -> Vec<LogLine> {
+        std.sync.Shared.with_mutex(state) { st => st.lines.clone() }
+    }
+    fn clear_lines() {
+        std.sync.Shared.with_mutex(state) { st => st.lines.clear() }
+    }
+}
+
+/// `claudeLog(event, fields)`.
+pub fn claude_log(event: str, fields: [(str, blood_meridian.routing.Js)]) needs { AuthLog } {
+    let fs: Vec<(str, blood_meridian.routing.Js)> = []
+    for f in fields {
+        fs.push(f.clone())
+    }
+    AuthLog.debug(event, .Obj(fs))
+}
+
+/// `v[key]` (`.None` for `undefined`).
+pub fn jg(v: blood_meridian.routing.Js, key: str) -> Option<blood_meridian.routing.Js> {
+    blood_meridian.routing.Js.get(v, key)
+}
+
+/// `v?.[key]`.
+pub fn jg_opt(v: Option<blood_meridian.routing.Js>, key: str) -> Option<blood_meridian.routing.Js> {
+    match v {
+        .Some(x) => blood_meridian.routing.Js.get(x, key),
+        .None => .None,
+    }
+}
+
+/// Debug events a [[AuthLog.Capture]] recorded, by name.
+pub fn captured_events() -> Vec<str> needs { AuthLogControl } {
+    let out: Vec<str> = []
+    for l in AuthLogControl.lines() {
+        if l.stream == "debug" {
+            let sp = l.text.find(" ") ?? l.text.len()
+            out.push(l.text[0..sp].clone())
+        }
+    }
+    out
+}

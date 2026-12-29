@@ -1,0 +1,445 @@
+namespace blood_meridian.auth
+
+// Ported from upstream/src/__tests__/oauth-usage.test.ts (OU),
+// oauth-usage-429.test.ts (OU429) and oauth-quota-reset.test.ts (QR).
+
+priv const UNOW: f64 = 1767225600000.0
+
+priv fn u_cfg() -> AuthConfig {
+    AuthConfig {
+        config_dir: "/tmp/meridian-auth-test-unused",
+        platform: CredentialPlatform { darwin: false, home: "/home/test", cwd: "/work", keychain: KeychainAccess { account: "tester" } },
+        claude_code_version: .Some("2.1.354"),
+    }
+}
+
+priv fn u_store() -> CredentialStore {
+    file_store("/mem/usage/.credentials.json", "/")
+}
+
+/// `makeStore(token)` (OU:41): an hour from expiry.
+priv fn u_seed(token: str) needs { CredentialMemoryControl } {
+    CredentialMemoryControl.put(u_store().refresh_key ?? "", .Some("{\"claudeAiOauth\":{\"accessToken\":\"$token\",\"refreshToken\":\"rt\",\"expiresAt\":${blood_meridian.config.js_number_string(UNOW + 3_600_000.0)}}}"))
+}
+
+/// SAMPLE_RESPONSE (OU:19).
+priv const SAMPLE: str = "{\"five_hour\":{\"utilization\":36.0,\"resets_at\":\"2026-04-26T22:30:00.221857+00:00\"},\"seven_day\":{\"utilization\":5.0,\"resets_at\":\"2026-05-03T17:00:00.221872+00:00\"},\"seven_day_oauth_apps\":null,\"seven_day_opus\":null,\"seven_day_sonnet\":{\"utilization\":0.0,\"resets_at\":null},\"seven_day_cowork\":null,\"seven_day_omelette\":{\"utilization\":1.0,\"resets_at\":\"2026-05-03T17:00:00.221883+00:00\"},\"iguana_necktie\":null,\"omelette_promotional\":null,\"cedar_ember\":{\"eligible\":true,\"grants\":[{\"id\":\"sample-reset\",\"resets_left\":1,\"ends_at\":\"2026-11-01T00:00:00Z\"}]},\"extra_usage\":{\"is_enabled\":true,\"monthly_limit\":0,\"used_credits\":23630.0,\"utilization\":null,\"currency\":\"USD\"}}"
+
+priv fn usage_calls() -> u64 needs { AuthNetControl } {
+    let n: u64 = 0
+    for r in AuthNetControl.requests() {
+        if r.url.contains("/api/oauth/usage") {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn forced(profile: str) -> UsageOptions {
+    UsageOptions { force: true, store: .Some(u_store()), profile_id: .Some(profile.clone()) }
+}
+
+test "OU:76 no token is a null snapshot with no_token" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let st = AuthState.new("/tmp/x")
+        let r = fetch_oauth_usage_result(UsageOptions { force: true, store: .Some(u_store()) }, u_cfg(), mut st)
+        assert r.snapshot.is_none()
+        assert r.error == .Some(.NoToken)
+        assert r.failure == .Some(UsageFailure { reason: .NoToken, consecutive_failures: 1, last_failure_at: UNOW })
+        assert usage_calls() == 0
+    }
+}
+
+test "OU:104 parses the sample into the normalised shape with banked resets" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("token")
+        AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        let st = AuthState.new("/tmp/x")
+        let .Some(s) = fetch_oauth_usage(UsageOptions { force: true, store: .Some(u_store()) }, u_cfg(), mut st) else {
+            assert false
+            return
+        }
+        assert s.usage.windows.len() == 4
+        assert s.usage.windows[0].window_type == "five_hour"
+        assert s.usage.windows[0].utilization == .Some(0.36)
+        assert blood_meridian.routing.js_stringify(s.banked_resets ?? .Null, 0) == "{\"eligible\":true,\"ineligibleReason\":null,\"nextGrantId\":null,\"grants\":[{\"id\":\"sample-reset\",\"resetsLeft\":1,\"expiresAt\":1793491200000,\"startsAt\":null,\"paused\":null,\"usableNow\":null,\"kind\":\"unknown\"}]}"
+        assert s.usage.extra_usage is .Some(e) && e.used_credits == 236.3
+    }
+}
+
+test "OU:279 usage reads send the cedar_ember flag and the bundled Claude Code identity" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("token")
+        AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        let st = AuthState.new("/tmp/x")
+        let _ = fetch_oauth_usage(UsageOptions { force: true, store: .Some(u_store()) }, u_cfg(), mut st)
+        let r = AuthNetControl.requests()[0]
+        assert r.url == "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
+        assert r.headers == [("Authorization", "Bearer token"), ("anthropic-beta", "oauth-2025-04-20"), ("Accept", "application/json"), ("User-Agent", "claude-cli/2.1.354 (external, cli)")]
+        assert r.timeout_ms == 10000
+        assert oauth_user_agent(.None) == "claude-cli/2.1.304 (external, cli)"
+        assert oauth_user_agent(.Some("bogus")) == "claude-cli/2.1.304 (external, cli)"
+        assert oauth_user_agent(.Some("2.1.0-beta.1")) == "claude-cli/2.1.0-beta.1 (external, cli)"
+    }
+}
+
+test "OU:151 OU:182 OU:225 banked reset grants: malformed skipped, selection fields, kinds" {
+    let raw = js_parse_opt("{\"eligible\":false,\"ineligible_reason\":\"no_plan\",\"next_grant_id\":\"full-reset-2611\",\"grants\":[{\"id\":\"bad\",\"resets_left\":-1},{\"id\":\"x\",\"resets_left\":1.5},{\"id\":\"full-reset-2611\",\"resets_left\":0,\"paused\":true,\"usable_now\":\"yes\"},{\"id\":\"launch-2610-fable\",\"resets_left\":2,\"clears\":[\"seven_day_overage_included\",\"five_hour\"],\"label\":\"Fable\",\"percent_used\":{\"a\":50,\"b\":200,\"\":1}},{\"id\":\"w\",\"resets_left\":1,\"clears\":[\"seven_day\"],\"type\":\"weekly\",\"gives_back_weekly\":true}]}")
+    let out = blood_meridian.routing.js_stringify(parse_banked_resets(raw) ?? .Null, 0)
+    assert out == "{\"eligible\":false,\"ineligibleReason\":\"no_plan\",\"nextGrantId\":\"full-reset-2611\",\"grants\":[{\"id\":\"full-reset-2611\",\"resetsLeft\":0,\"expiresAt\":null,\"startsAt\":null,\"paused\":true,\"usableNow\":null,\"kind\":\"full\"},{\"id\":\"launch-2610-fable\",\"resetsLeft\":2,\"expiresAt\":null,\"startsAt\":null,\"paused\":null,\"usableNow\":null,\"kind\":\"fable\",\"clears\":[\"seven_day_overage_included\",\"five_hour\"],\"description\":\"Fable\",\"percentUsed\":{\"a\":50}},{\"id\":\"w\",\"resetsLeft\":1,\"expiresAt\":null,\"startsAt\":null,\"paused\":null,\"usableNow\":null,\"kind\":\"full\",\"providerType\":\"weekly\",\"clears\":[\"seven_day\"],\"givesBackWeekly\":true}]}"
+    assert parse_banked_resets(js_parse_opt("{\"eligible\":\"yes\",\"grants\":[]}")).is_none()
+}
+
+test "reset dates without an offset are UTC" {
+    assert parse_reset_date(.Some(.Str("2026-11-01T00:00:00"))) == .Some(1793491200000.0)
+    assert parse_reset_date(.Some(.Str("2026-11-01T00:00:00+01:00"))) == .Some(1793487600000.0)
+    assert parse_reset_date(.Some(.Str("2026-11-01"))).is_none()
+}
+
+test "OU:432 OU:746 a 500 is upstream_error" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        AuthNetControl.script(FakeReply { status: 500 })
+        let st = AuthState.new("/tmp/x")
+        let r = fetch_oauth_usage_result(forced("p"), u_cfg(), mut st)
+        assert r.snapshot.is_none()
+        assert r.error == .Some(.UpstreamError)
+    }
+}
+
+test "OU:438 backs off repeated 429s per profile even when forced" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        AuthNetControl.script(FakeReply { status: 429, headers: [("Retry-After", "120")] })
+        AuthNetControl.script(FakeReply { status: 429, headers: [("Retry-After", "120")] })
+        let st = AuthState.new("/tmp/x")
+        assert fetch_oauth_usage_result(forced("limited"), u_cfg(), mut st).error == .Some(.RateLimited)
+        let second = fetch_oauth_usage_result(forced("limited"), u_cfg(), mut st)
+        assert second.error == .Some(.RateLimited)
+        // OU:843: a poll the cooldown turned away is not counted.
+        assert second.failure is .Some(f) && f.consecutive_failures == 1
+        assert fetch_oauth_usage_result(forced("other"), u_cfg(), mut st).snapshot.is_none()
+        assert usage_calls() == 2
+    }
+}
+
+test "OU:453 OU:650 serves stale usage while the 429 backoff suppresses retries" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        AuthNetControl.script(FakeReply { status: 429, headers: [("Retry-After", "0")] })
+        let st = AuthState.new("/tmp/x")
+        let fresh = fetch_oauth_usage(forced("s"), u_cfg(), mut st) ?? OAuthUsageSnapshot { usage: blood_meridian.routing.UsageSnapshot { windows: [], extra_usage: .None, fetched_at: 0.0 } }
+        let limited = fetch_oauth_usage_result(forced("s"), u_cfg(), mut st)
+        let backed = fetch_oauth_usage_result(forced("s"), u_cfg(), mut st)
+        assert !fresh.usage.stale
+        assert limited.snapshot is .Some(s) && s.usage.stale
+        assert limited.error.is_none()
+        assert backed.snapshot is .Some(b) && b.usage.stale && b.usage.windows == fresh.usage.windows
+        assert usage_calls() == 2
+        assert captured_events().contains("oauth_usage.serving_stale")
+    }
+}
+
+test "OU:471 OU:550 retries after the backoff expires; OU:583 never below the floor" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        AuthNetControl.script(FakeReply { status: 429 })
+        AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        let st = AuthState.new("/tmp/x")
+        let opts = forced("b")
+        opts.rate_limit_backoff_ms = .Some(1000.0)
+        assert fetch_oauth_usage_result(opts, u_cfg(), mut st).error == .Some(.RateLimited)
+        // Math.random() is 0.5: the jittered delay is exactly the nominal floor.
+        AuthClockControl.advance(999.0)
+        assert fetch_oauth_usage_result(opts, u_cfg(), mut st).error == .Some(.RateLimited)
+        AuthClockControl.advance(1.0)
+        let r = fetch_oauth_usage_result(opts, u_cfg(), mut st)
+        assert r.error.is_none()
+        assert r.failure.is_none()
+        assert usage_calls() == 2
+    }
+}
+
+test "OU429:116 escalation doubles without a hint and resets after success" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        let st = AuthState.new("/tmp/x")
+        let opts = forced("e")
+        opts.rate_limit_backoff_ms = .Some(1000.0)
+        AuthNetControl.script(FakeReply { status: 429 })
+        let _ = fetch_oauth_usage_result(opts, u_cfg(), mut st)
+        AuthClockControl.advance(1000.0)
+        AuthNetControl.script(FakeReply { status: 429 })
+        let _ = fetch_oauth_usage_result(opts, u_cfg(), mut st)
+        // Second 429: 2000 ms.
+        AuthClockControl.advance(1999.0)
+        let _ = fetch_oauth_usage_result(opts, u_cfg(), mut st)
+        assert usage_calls() == 2
+        AuthClockControl.advance(1.0)
+        AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        assert fetch_oauth_usage_result(opts, u_cfg(), mut st).error.is_none()
+        AuthNetControl.script(FakeReply { status: 429 })
+        let _ = fetch_oauth_usage_result(opts, u_cfg(), mut st)
+        AuthClockControl.advance(1000.0)
+        AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        assert fetch_oauth_usage_result(opts, u_cfg(), mut st).error.is_none()
+    }
+}
+
+test "OU:489 Retry-After is capped by a shorter stale window" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        AuthNetControl.script(FakeReply { status: 429, headers: [("retry-after", "600")] })
+        AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        let st = AuthState.new("/tmp/x")
+        let opts = forced("c")
+        opts.stale_max_ms = .Some(120_000.0)
+        let _ = fetch_oauth_usage_result(opts, u_cfg(), mut st)
+        AuthClockControl.advance(120_000.0)
+        assert fetch_oauth_usage_result(opts, u_cfg(), mut st).error.is_none()
+    }
+}
+
+test "OU:600 OU:610 OU:618 OU:643 cache by profile and TTL; force bypasses" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        for _ in 0..4 {
+            AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        }
+        let st = AuthState.new("/tmp/x")
+        let plain = UsageOptions { store: .Some(u_store()), profile_id: .Some("a") }
+        let _ = fetch_oauth_usage(plain, u_cfg(), mut st)
+        let _ = fetch_oauth_usage(plain, u_cfg(), mut st)
+        assert usage_calls() == 1
+        let _ = fetch_oauth_usage(forced("a"), u_cfg(), mut st)
+        assert usage_calls() == 2
+        let other = UsageOptions { store: .Some(u_store()), profile_id: .Some("b") }
+        let _ = fetch_oauth_usage(other, u_cfg(), mut st)
+        assert usage_calls() == 3
+        let default = UsageOptions { store: .Some(u_store()) }
+        let _ = fetch_oauth_usage(default, u_cfg(), mut st)
+        assert usage_calls() == 4
+        assert peek_oauth_usage(st.usage, .None).is_some()
+    }
+}
+
+test "OU:1187 OU:1205 OU:1222 the env TTL raises, never lowers, and is capped" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        for _ in 0..3 {
+            AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        }
+        let st = AuthState.new("/tmp/x")
+        let cfg = u_cfg()
+        cfg.usage_cache_ttl_env = .Some(10_000_000)
+        let plain = UsageOptions { store: .Some(u_store()), profile_id: .Some("t") }
+        let _ = fetch_oauth_usage(plain, cfg, mut st)
+        AuthClockControl.advance(299_999.0)
+        let _ = fetch_oauth_usage(plain, cfg, mut st)
+        assert usage_calls() == 1
+        AuthClockControl.advance(1.0)
+        let _ = fetch_oauth_usage(plain, cfg, mut st)
+        assert usage_calls() == 2
+        cfg.usage_cache_ttl_env = .Some(5)
+        AuthClockControl.advance(29_999.0)
+        let _ = fetch_oauth_usage(plain, cfg, mut st)
+        assert usage_calls() == 2
+    }
+}
+
+test "OU:684 OU:896 stale fallback is bounded; lastGood survives past it" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        AuthNetControl.script(FakeReply { status: 500 })
+        let st = AuthState.new("/tmp/x")
+        let opts = forced("g")
+        opts.stale_max_ms = .Some(1000.0)
+        let _ = fetch_oauth_usage(opts, u_cfg(), mut st)
+        AuthClockControl.advance(1000.0)
+        let r = fetch_oauth_usage_result(opts, u_cfg(), mut st)
+        assert r.snapshot.is_none()
+        assert r.error == .Some(.UpstreamError)
+        assert r.last_good.is_some()
+        let entry = blood_meridian.routing.js_stringify(.Obj(r.to_entry_fields()), 0)
+        assert entry.contains("\"stale\":true,\"error\":\"upstream_error\",\"failure\":{\"reason\":\"upstream_error\",\"consecutiveFailures\":1,\"lastFailureAt\":1767225601000}")
+    }
+}
+
+test "OU:863 OU:879 never read vs fresh entries" {
+    let never = UsageResult { snapshot: .None, error: .Some(.NoToken) }
+    assert blood_meridian.routing.js_stringify(.Obj(never.to_entry_fields()), 0) == "{\"windows\":[],\"extraUsage\":null,\"bankedResets\":null,\"fetchedAt\":null,\"stale\":false,\"error\":\"no_token\",\"failure\":null}"
+}
+
+test "OU:968 OU:990 OU:1000 refresh before the call only near expiry" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        CredentialMemoryControl.put(u_store().refresh_key ?? "", .Some("{\"claudeAiOauth\":{\"accessToken\":\"old\",\"refreshToken\":\"rt\",\"expiresAt\":${blood_meridian.config.js_number_string(UNOW + 30_000.0)}}}"))
+        AuthNetControl.script(FakeReply.on("oauth/token", 500, ""))
+        AuthNetControl.script(FakeReply.on("oauth/usage", 200, SAMPLE))
+        let st = AuthState.new("/tmp/x")
+        assert fetch_oauth_usage_result(forced("x"), u_cfg(), mut st).error.is_none()
+        let reqs = AuthNetControl.requests()
+        // A failed expiry refresh still makes the call with the stored token.
+        assert reqs[0].url.ends_with("/v1/oauth/token")
+        assert reqs[1].headers[0] == ("Authorization", "Bearer old")
+        assert captured_events().contains("oauth_usage.refresh_on_expiry")
+    }
+}
+
+test "OU:1011 a run of 429s on one token refreshes once and retries with the new token" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("old")
+        for _ in 0..3 {
+            AuthNetControl.script(FakeReply.on("oauth/usage", 429, ""))
+        }
+        AuthNetControl.script(FakeReply.on("oauth/token", 200, "{\"access_token\":\"new1\",\"expires_in\":3600}"))
+        AuthNetControl.script(FakeReply.on("oauth/usage", 200, SAMPLE))
+        let st = AuthState.new("/tmp/x")
+        let opts = forced("run-429")
+        opts.rate_limit_backoff_ms = .Some(0.0)
+        assert fetch_oauth_usage_result(opts, u_cfg(), mut st).error == .Some(.RateLimited)
+        assert fetch_oauth_usage_result(opts, u_cfg(), mut st).error == .Some(.RateLimited)
+        let third = fetch_oauth_usage_result(opts, u_cfg(), mut st)
+        assert third.error.is_none()
+        assert third.failure.is_none()
+        let seen: Vec<str> = []
+        for r in AuthNetControl.requests() {
+            if r.url.contains("usage") {
+                seen.push(r.headers[0].1.clone())
+            }
+        }
+        assert seen == ["Bearer old", "Bearer old", "Bearer old", "Bearer new1"]
+    }
+}
+
+test "OU:1099 read-only refreshes neither on expiry nor on a 429 run" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        CredentialMemoryControl.put(u_store().refresh_key ?? "", .Some("{\"claudeAiOauth\":{\"accessToken\":\"old\",\"refreshToken\":\"rt\",\"expiresAt\":1}}"))
+        for _ in 0..3 {
+            AuthNetControl.script(FakeReply.on("oauth/usage", 429, ""))
+        }
+        let cfg = u_cfg()
+        cfg.read_only = true
+        let st = AuthState.new("/tmp/x")
+        let opts = forced("ro")
+        opts.rate_limit_backoff_ms = .Some(0.0)
+        for _ in 0..3 {
+            let _ = fetch_oauth_usage_result(opts, cfg, mut st)
+        }
+        for r in AuthNetControl.requests() {
+            assert !r.url.contains("oauth/token")
+        }
+    }
+}
+
+test "OU:1111 OU:1123 a 401 refreshes and retries; a failed refresh is upstream_error" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("old")
+        AuthNetControl.script(FakeReply.on("oauth/usage", 401, ""))
+        AuthNetControl.script(FakeReply.on("oauth/token", 200, "{\"access_token\":\"new\",\"expires_in\":3600}"))
+        AuthNetControl.script(FakeReply.on("oauth/usage", 200, SAMPLE))
+        let st = AuthState.new("/tmp/x")
+        assert fetch_oauth_usage_result(forced("a"), u_cfg(), mut st).error.is_none()
+        AuthNetControl.script(FakeReply.on("oauth/usage", 401, ""))
+        AuthNetControl.script(FakeReply.on("oauth/token", 400, "{\"error\":\"invalid_request\"}"))
+        assert fetch_oauth_usage_result(forced("b"), u_cfg(), mut st).error == .Some(.UpstreamError)
+    }
+}
+
+test "OU:1133 clearOAuthUsageForProfile drops only the target" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        let st = AuthState.new("/tmp/x")
+        let _ = fetch_oauth_usage(forced("a"), u_cfg(), mut st)
+        let _ = fetch_oauth_usage(forced("b"), u_cfg(), mut st)
+        clear_oauth_usage_for_profile(mut st.usage, .Some("a"))
+        assert peek_oauth_usage(st.usage, .Some("a")).is_none()
+        assert peek_oauth_usage(st.usage, .Some("b")).is_some()
+    }
+}
+
+test "OU:1258 OU:1313 OU:1344 fresh-snapshot observation times" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        AuthNetControl.script(FakeReply.json(200, SAMPLE))
+        let st = AuthState.new("/tmp/x")
+        let opts = UsageOptions { store: .Some(u_store()), profile_id: .Some("o") }
+        assert fetch_oauth_usage_result(opts, u_cfg(), mut st).fresh_observed_at == .Some(UNOW)
+        assert fetch_oauth_usage_result(opts, u_cfg(), mut st).fresh_observed_at.is_none()
+        // A followed snapshot is bounded by the leader's upstream timeout.
+        AuthClockControl.advance(60_000.0)
+        let followed = OAuthUsageSnapshot { usage: blood_meridian.routing.UsageSnapshot { windows: [], extra_usage: .None, fetched_at: UNOW + 50_000.0 } }
+        let f = UsageOptions { store: .Some(u_store()), profile_id: .Some("o"), followed: .Some(followed.clone()) }
+        assert fetch_oauth_usage_result(f, u_cfg(), mut st).fresh_observed_at == .Some(UNOW + 40_000.0)
+        AuthClockControl.advance(60_000.0)
+        assert fetch_oauth_usage_result(f, u_cfg(), mut st).fresh_observed_at.is_none()
+    }
+}
+
+// --- Quota reset (oauth-quota-reset.test.ts) ---------------------------------
+
+priv const ORG: str = "11111111-2222-4333-8444-555555555555"
+
+test "QR body validation is strict" {
+    assert parse_quota_reset_body(js_parse_opt("{\"profile\":\"p\",\"grantId\":\"g-1\",\"requestId\":\"R_1\"}") ?? .Null).is_some()
+    assert parse_quota_reset_body(js_parse_opt("{\"profile\":\"p\",\"grantId\":\"g-1\",\"requestId\":\"R_1\",\"x\":1}") ?? .Null).is_none()
+    assert parse_quota_reset_body(js_parse_opt("{\"profile\":\"\",\"grantId\":\"g\",\"requestId\":\"r\"}") ?? .Null).is_none()
+    assert parse_quota_reset_body(js_parse_opt("{\"profile\":\"p\",\"grantId\":\"G\",\"requestId\":\"r\"}") ?? .Null).is_none()
+    assert is_zod_uuid(ORG)
+    assert !is_zod_uuid("11111111-2222-9333-8444-555555555555")
+}
+
+test "QR a reset sends identity then the mutation, and replays by request id" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        AuthNetControl.script(FakeReply.on("oauth/profile", 200, "{\"organization\":{\"uuid\":\"$ORG\"}}"))
+        AuthNetControl.script(FakeReply.on("reset_rate_limits", 200, "{\"result\":\"reset\",\"resets_left\":2,\"cleared\":[\"five_hour\",3],\"weekly_resets_at\":\"2026-01-08T00:00:00Z\"}"))
+        let st = AuthState.new("/tmp/x")
+        let input = QuotaResetRequest { profile: "p", grant_id: "g-1", request_id: "req1" }
+        let opts = ResetOptions { store: .Some(u_store()), profile_id: .Some("p") }
+        let a = redeem_oauth_quota_reset_once(input, opts, u_cfg(), mut st)
+        let .Settled { result, replayed } = a else {
+            assert false
+            return
+        }
+        assert !replayed
+        assert blood_meridian.routing.js_stringify(result.to_js(), 0) == "{\"ok\":true,\"outcome\":{\"result\":\"reset\",\"reason\":null,\"resetsLeft\":2,\"cleared\":[\"five_hour\"],\"weeklyResetsAt\":1767830400000,\"cooldownUntil\":null}}"
+        let reqs = AuthNetControl.requests()
+        assert reqs[0].redirect_error && reqs[0].timeout_ms == 25000
+        assert reqs[1].url == "https://api.anthropic.com/api/organizations/$ORG/reset_rate_limits"
+        assert reqs[1].body == .Some("{\"program\":\"cedar_ember\",\"grant_id\":\"g-1\",\"request_id\":\"req1\"}")
+        assert reqs[1].headers == [("Authorization", "Bearer t"), ("anthropic-beta", "oauth-2025-04-20"), ("User-Agent", "claude-cli/2.1.354 (external, cli)"), ("Content-Type", "application/json")]
+        // Same id: replayed without reaching Anthropic. Different grant: a conflict.
+        assert redeem_oauth_quota_reset_once(input, opts, u_cfg(), mut st) is .Settled { replayed: true, .. }
+        let other = QuotaResetRequest { profile: "p", grant_id: "g-2", request_id: "req1" }
+        assert redeem_oauth_quota_reset_once(other, opts, u_cfg(), mut st) == .RequestIdConflict
+        assert AuthNetControl.requests().len() == 2
+    }
+}
+
+test "QR failures: auth, 5xx indeterminate, invalid body, no organization" {
+    provide { AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        u_seed("t")
+        let st = AuthState.new("/tmp/x")
+        let input = QuotaResetRequest { profile: "p", grant_id: "g", request_id: "r" }
+        let opts = ResetOptions { store: .Some(u_store()) }
+        AuthNetControl.script(FakeReply.on("oauth/profile", 403, ""))
+        assert redeem_oauth_quota_reset(input, opts, u_cfg(), mut st) == .Failed { status: 502, code: "upstream_auth", message: "Upstream rejected OAuth credentials", indeterminate: false, dispatched: false }
+        AuthNetControl.script(FakeReply.on("oauth/profile", 200, "{\"organization\":{\"uuid\":\"nope\"}}"))
+        assert redeem_oauth_quota_reset(input, opts, u_cfg(), mut st) is .Failed { code: "no_organization", .. }
+        AuthNetControl.script(FakeReply.on("oauth/profile", 200, "{\"organization\":{\"uuid\":\"$ORG\"}}"))
+        AuthNetControl.script(FakeReply.on("reset_rate_limits", 503, ""))
+        assert redeem_oauth_quota_reset(input, opts, u_cfg(), mut st) == .Failed { status: 502, code: "reset_indeterminate", message: "Reset outcome is unknown; do not automatically retry", indeterminate: true, dispatched: true }
+        AuthNetControl.script(FakeReply.on("oauth/profile", 200, "{\"organization\":{\"uuid\":\"$ORG\"}}"))
+        AuthNetControl.script(FakeReply.on("reset_rate_limits", 200, "{\"result\":\"maybe\"}"))
+        assert redeem_oauth_quota_reset(input, opts, u_cfg(), mut st) is .Failed { code: "invalid_response", dispatched: true, .. }
+        AuthNetControl.script(FakeReply.on("oauth/profile", 200, "{\"organization\":{\"uuid\":\"$ORG\"}}"))
+        AuthNetControl.script(FakeReply.on("reset_rate_limits", 429, ""))
+        assert redeem_oauth_quota_reset(input, opts, u_cfg(), mut st) is .Failed { status: 429, code: "rate_limited", dispatched: true, .. }
+        CredentialMemoryControl.put(u_store().refresh_key ?? "", .None)
+        assert redeem_oauth_quota_reset(input, opts, u_cfg(), mut st) is .Failed { status: 503, code: "no_token", .. }
+    }
+}

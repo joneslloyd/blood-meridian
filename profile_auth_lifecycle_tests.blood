@@ -1,0 +1,209 @@
+namespace blood_meridian.auth
+
+// Ported from upstream/src/__tests__/auth-lifecycle.test.ts (AL), the
+// persistence and token-refresh sections (the pure transitions are P6a's
+// profile_lifecycle_tests.blood). Files live in a temporary directory.
+
+priv const LNOW: f64 = 1767225600000.0
+priv const DAY: f64 = 86_400_000.0
+
+priv fn l_cfg(dir: str) -> AuthConfig {
+    AuthConfig { config_dir: dir.clone(), platform: CredentialPlatform { darwin: false, home: "/home/test", cwd: "/work", keychain: KeychainAccess { account: "tester" } } }
+}
+
+priv fn l_store() -> CredentialStore {
+    file_store("/mem/lifecycle/.credentials.json", "/")
+}
+
+priv fn l_seed(refresh: str, expires_at: f64) needs { CredentialMemoryControl } {
+    CredentialMemoryControl.put(l_store().refresh_key ?? "", .Some("{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"$refresh\",\"expiresAt\":${blood_meridian.config.js_number_string(expires_at)},\"subscriptionType\":\"max\",\"rateLimitTier\":\"t\",\"planCheckedAt\":${blood_meridian.config.js_number_string(LNOW)}}}"))
+}
+
+test "AL:246 a transition is written and announced; a repeat is neither" {
+    provide { std.sys.Host, AuthClock.Test, AuthLog.Capture } {
+        let t = std.test.TempDir.with_prefix("p6b-life")?
+        defer std.test.TempDir.close_quiet(move t)
+        let s = LifecycleState.new(t.path())
+        let _ = note_refresh_rejected(mut s, .Some("k"), .Some("invalid_grant"), .None)
+        AuthClockControl.advance(45_000.0)
+        let _ = note_refresh_rejected(mut s, .Some("k"), .Some("invalid_grant"), .None)
+        let r = auth_lifecycle_for(s.file(), .Some("k")) ?? blood_meridian.routing.AuthRecord.empty()
+        assert r.num("firstUnauthedAt") == .Some(LNOW)
+        let heard = s.take_transitions()
+        assert heard.len() == 1
+        assert heard[0].key == "k"
+        assert jg(heard[0].event, "kind") == .Some(.Str("logged_out"))
+        assert std.sys.Fs.read_text(s.file())? == "{\n  \"k\": {\n    \"events\": [\n      {\n        \"at\": 1767225600000,\n        \"kind\": \"logged_out\",\n        \"reason\": \"refresh_rejected\",\n        \"detail\": \"invalid_grant\"\n      }\n    ],\n    \"firstUnauthedAt\": 1767225600000,\n    \"unauthedReason\": \"refresh_rejected\"\n  }\n}\n"
+        assert !std.sys.Fs.exists("${s.file()}.lock")?
+    }
+}
+
+test "AL:257 observing returns the record as it stands; unknown changes nothing" {
+    provide { std.sys.Host, AuthClock.Test, AuthLog.Capture } {
+        let t = std.test.TempDir.with_prefix("p6b-life")?
+        defer std.test.TempDir.close_quiet(move t)
+        let s = LifecycleState.new(t.path())
+        let _ = note_auth_login(mut s, .Some("k"), .Some(LNOW + 30.0 * DAY), .Some("rt-old"))
+        AuthClockControl.advance(3_600_000.0)
+        let snap = StoredCredentialSnapshot { presence: .Present, refresh_token_expires_at: .Some(LNOW + 30.0 * DAY), refresh_token_id: blood_meridian.routing.refresh_token_id(.Some("rt-old")) }
+        let record = note_credential_observed(mut s, .Some("k"), snap)
+        assert record is .Some(r) && r.num("authObtainedAt") == .Some(LNOW) && r.text("authObtainedVia") == .Some("login")
+        assert note_credential_observed(mut s, .Some("k"), StoredCredentialSnapshot { presence: .Unknown }) == record
+        assert note_credential_observed(mut s, .None, StoredCredentialSnapshot { presence: .Absent }).is_none()
+    }
+}
+
+test "AL:266 a rename carries the record to the new key; removal forgets it" {
+    provide { std.sys.Host, AuthClock.Test, AuthLog.Capture } {
+        let t = std.test.TempDir.with_prefix("p6b-life")?
+        defer std.test.TempDir.close_quiet(move t)
+        let s = LifecycleState.new(t.path())
+        let _ = note_auth_login(mut s, .Some("from"), .None, .None)
+        rename_auth_lifecycle_key(t.path(), .Some("from"), .Some("to"))
+        assert auth_lifecycle_for(s.file(), .Some("from")).is_none()
+        assert auth_lifecycle_for(s.file(), .Some("to")) is .Some(r) && r.num("authObtainedAt") == .Some(LNOW)
+        remove_auth_lifecycle_keys(t.path(), [.Some("to"), .None])
+        assert auth_lifecycle_for(s.file(), .Some("to")).is_none()
+    }
+}
+
+test "AL:283 a history that cannot be parsed is left as it is" {
+    provide { std.sys.Host, AuthClock.Test, AuthLog.Capture } {
+        let t = std.test.TempDir.with_prefix("p6b-life")?
+        defer std.test.TempDir.close_quiet(move t)
+        let s = LifecycleState.new(t.path())
+        std.sys.write_text(s.file(), "{ half a file")?
+        let _ = note_auth_login(mut s, .Some("k"), .None, .None)
+        rename_auth_lifecycle_key(t.path(), .Some("a"), .Some("b"))
+        assert std.sys.Fs.read_text(s.file())? == "{ half a file"
+        let lines = AuthLogControl.lines()
+        assert lines.len() == 2
+        assert lines[0].text.starts_with("[meridian] Login history not updated: ")
+    }
+}
+
+test "AL:427 a successful refresh is stamped with its deadline and the rotated token" {
+    provide { std.sys.Host, AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let t = std.test.TempDir.with_prefix("p6b-life")?
+        defer std.test.TempDir.close_quiet(move t)
+        l_seed("rt-1", LNOW - 1000.0)
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"a\",\"refresh_token\":\"rt-2\",\"expires_in\":28800,\"refresh_token_expires_in\":864000}"))
+        let st = AuthState.new(t.path())
+        assert refresh_oauth_token(l_store(), l_cfg(t.path()), mut st)
+        settle_lifecycle_writes(mut st.lifecycle)
+        let r = auth_lifecycle_for(st.lifecycle.file(), l_store().refresh_key) ?? blood_meridian.routing.AuthRecord.empty()
+        assert r.num("lastRefreshAt") == .Some(LNOW)
+        assert r.num("refreshTokenExpiresAt") == .Some(LNOW + 10.0 * DAY)
+        assert r.text("refreshTokenId") == blood_meridian.routing.refresh_token_id(.Some("rt-2"))
+    }
+}
+
+test "AL:438 invalid_grant for the stored token is a logout, confirmed after the settle wait" {
+    provide { std.sys.Host, AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let t = std.test.TempDir.with_prefix("p6b-life")?
+        defer std.test.TempDir.close_quiet(move t)
+        l_seed("rt-1", LNOW - 3_600_000.0)
+        AuthNetControl.script(FakeReply.json(400, "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token expired\"}"))
+        let st = AuthState.new(t.path())
+        assert !refresh_oauth_token(l_store(), l_cfg(t.path()), mut st)
+        settle_lifecycle_writes(mut st.lifecycle)
+        assert AuthClockControl.slept() == [ROTATION_SETTLE_MS]
+        let r = auth_lifecycle_for(st.lifecycle.file(), l_store().refresh_key) ?? blood_meridian.routing.AuthRecord.empty()
+        assert r.text("unauthedReason") == .Some("refresh_rejected")
+        let events = r.events()
+        assert jg(events[events.len() - 1], "detail") == .Some(.Str("invalid_grant"))
+    }
+}
+
+test "AL:457 other refusals say nothing about the login" {
+    provide { std.sys.Host, AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let t = std.test.TempDir.with_prefix("p6b-life")?
+        defer std.test.TempDir.close_quiet(move t)
+        l_seed("rt-1", LNOW - 1000.0)
+        let cases: Vec<(u64, str)> = [
+            (400, "{\"error\":\"invalid_request\"}"), (401, "{\"error\":\"invalid_client\"}"),
+            (400, "{\"error\":\"unsupported_grant_type\"}"), (401, ""), (400, "<html>Bad Request</html>"),
+            (503, "{\"error\":\"overloaded\"}"),
+        ]
+        let st = AuthState.new(t.path())
+        for c in cases {
+            AuthNetControl.script(FakeReply { status: c.0, body: c.1.clone() })
+            assert !refresh_oauth_token(l_store(), l_cfg(t.path()), mut st)
+            settle_lifecycle_writes(mut st.lifecycle)
+            assert auth_lifecycle_for(st.lifecycle.file(), l_store().refresh_key).is_none()
+        }
+    }
+}
+
+test "AL:467 AL:476 AL:492 a refusal that cannot be confirmed stays unknown" {
+    provide { std.sys.Host, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let t = std.test.TempDir.with_prefix("p6b-life")?
+        defer std.test.TempDir.close_quiet(move t)
+        let s = LifecycleState.new(t.path())
+        // Nothing stored any more.
+        note_refresh_refused(mut s, l_store(), "rt-1", "invalid_grant")
+        assert auth_lifecycle_for(s.file(), l_store().refresh_key).is_none()
+        // The store cannot be read.
+        l_seed("rt-1", LNOW)
+        CredentialMemoryControl.fail_reads(true)
+        note_refresh_refused(mut s, l_store(), "rt-1", "invalid_grant")
+        CredentialMemoryControl.fail_reads(false)
+        assert auth_lifecycle_for(s.file(), l_store().refresh_key).is_none()
+        // Rotated elsewhere meanwhile.
+        l_seed("rt-rotated-by-claude-code", LNOW)
+        note_refresh_refused(mut s, l_store(), "rt-1", "invalid_grant")
+        assert auth_lifecycle_for(s.file(), l_store().refresh_key).is_none()
+        assert captured_events() == ["token_refresh.refusal_unverified", "token_refresh.refusal_unverified", "token_refresh.rotated_elsewhere"]
+    }
+}
+
+test "AL:520 a refresh returns while the history is locked; the entry lands once it clears" {
+    provide { std.sys.Host, AuthNet.Fake, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let t = std.test.TempDir.with_prefix("p6b-life")?
+        defer std.test.TempDir.close_quiet(move t)
+        l_seed("rt-1", LNOW - 1000.0)
+        AuthNetControl.script(FakeReply.json(200, "{\"access_token\":\"a\",\"refresh_token\":\"rt-2\",\"expires_in\":28800}"))
+        let st = AuthState.new(t.path())
+        let lock = "${st.lifecycle.file()}.lock"
+        std.sys.write_text(lock, "")?
+        assert refresh_oauth_token(l_store(), l_cfg(t.path()), mut st)
+        assert auth_lifecycle_for(st.lifecycle.file(), l_store().refresh_key).is_none()
+        std.sys.Fs.remove(lock)?
+        settle_lifecycle_writes(mut st.lifecycle)
+        assert auth_lifecycle_for(st.lifecycle.file(), l_store().refresh_key) is .Some(r) && r.text("refreshTokenId") == blood_meridian.routing.refresh_token_id(.Some("rt-2"))
+    }
+}
+
+test "AL:534 an observation shows its record before it is written, and repeating it queues no second write" {
+    provide { std.sys.Host, AuthClock.Test, AuthLog.Capture, CredentialIo.Memory } {
+        let t = std.test.TempDir.with_prefix("p6b-life")?
+        defer std.test.TempDir.close_quiet(move t)
+        let s = LifecycleState.new(t.path())
+        let seen = StoredCredentialSnapshot { presence: .Present, refresh_token_expires_at: .Some(LNOW + 20.0 * DAY), refresh_token_id: blood_meridian.routing.refresh_token_id(.Some("rt-seen")) }
+        let shown = observe_credential_in_background(mut s, .Some("k"), seen)
+        assert shown is .Some(r) && r.text("refreshTokenId") == seen.refresh_token_id
+        assert observe_credential_in_background(mut s, .Some("k"), seen) == shown
+        assert s.pending() == 1
+        assert auth_lifecycle_for(s.file(), .Some("k")).is_none()
+        settle_lifecycle_writes(mut s)
+        // toEqual ignores key order; the file keeps upstream's write order.
+        let written = auth_lifecycle_for(s.file(), .Some("k")) ?? blood_meridian.routing.AuthRecord.empty()
+        let expected = shown ?? blood_meridian.routing.AuthRecord.empty()
+        assert written.text("refreshTokenId") == expected.text("refreshTokenId")
+        assert written.num("refreshTokenExpiresAt") == expected.num("refreshTokenExpiresAt")
+        assert written.events() == expected.events()
+        assert std.sys.Fs.read_text(s.file())? == "{\n  \"k\": {\n    \"events\": [],\n    \"refreshTokenId\": \"48208d07f7f7b313\",\n    \"refreshTokenExpiresAt\": 1768953600000\n  }\n}\n"
+    }
+}
+
+test "a held lock past the wait warns with the busy text and writes nothing" {
+    provide { std.sys.Host, AuthClock.Test, AuthLog.Capture } {
+        let t = std.test.TempDir.with_prefix("p6b-life")?
+        defer std.test.TempDir.close_quiet(move t)
+        let s = LifecycleState.new(t.path())
+        std.sys.write_text("${s.file()}.lock", "")?
+        let _ = note_auth_login(mut s, .Some("k"), .None, .None)
+        assert !std.sys.Fs.exists(s.file())?
+        assert AuthLogControl.lines()[0].text == "[meridian] Login history not updated: ${blood_meridian.routing.AUTH_LIFECYCLE_BUSY}"
+    }
+}

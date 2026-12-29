@@ -1,0 +1,872 @@
+namespace blood_meridian.auth
+
+// `meridian profile ...` (src/proxy/profileCli.ts:450-1067): add, add
+// --oauth-token, list, switch, login, and the help text. The `claude`
+// binary and the terminal prompts are services, so tests never run the
+// real CLI or read the real terminal. Every command answers its exit code
+// where upstream calls `process.exit`.
+
+/// The `claude` binary, for `claude auth status` and `claude auth login`.
+pub service ClaudeCli {
+    /// `resolveClaudeExecutableSync()`'s path, or `.None` for no executable.
+    fn resolve() -> Option<str>;
+    /// `claude auth status` under `CLAUDE_CONFIG_DIR=<dir>` with a 5 s
+    /// timeout: `(exit code, stdout, stderr)`, or `.None` when it did not
+    /// complete (spawn error, signal, timeout).
+    fn auth_status(path: str, config_dir: str) -> Option<(u8, str, str)>;
+    /// `claude auth login` with the terminal inherited: its exit code.
+    fn auth_login(path: str, config_dir: Option<str>) -> Option<u8>;
+}
+
+/// The host `claude`, at a path the caller resolved
+/// (`blood_meridian.transport.resolve_claude_executable`).
+pub layer ClaudeCli.Live(path: Option<str>): ClaudeCli needs { std.sys.Process, std.sys.Env } {
+    fn resolve() -> Option<str> {
+        path.clone()
+    }
+    fn auth_status(p: str, config_dir: str) -> Option<(u8, str, str)> {
+        let cmd = std.sys.command(p)
+        std.sys.arg(mut cmd, "auth")
+        std.sys.arg(mut cmd, "status")
+        std.sys.timeout(mut cmd, 5_000_000_000)
+        cmd.env = .Some(env_with_config_dir(.Some(config_dir.clone())))
+        let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output } => output,
+            std.sys.IoError { .. } => { return .None },
+        }
+        if out.timed_out {
+            return .None
+        }
+        match out.status {
+            .Code { code } => .Some((code, out.stdout.clone(), out.stderr.clone())),
+            _ => .None,
+        }
+    }
+    fn auth_login(p: str, config_dir: Option<str>) -> Option<u8> {
+        let cmd = std.sys.command(p)
+        std.sys.arg(mut cmd, "auth")
+        std.sys.arg(mut cmd, "login")
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        cmd.env = .Some(env_with_config_dir(config_dir))
+        let out: std.sys.Output = std.sys.Process.run(cmd) catch {
+            std.sys.Nonzero { output } => output,
+            std.sys.IoError { .. } => { return .None },
+        }
+        match out.status {
+            .Code { code } => .Some(code),
+            _ => .None,
+        }
+    }
+}
+
+/// `{ ...process.env, CLAUDE_CONFIG_DIR: dir }` (`buildAuthLoginEnv`).
+priv fn env_with_config_dir(dir: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        if kv.0 != "CLAUDE_CONFIG_DIR" || dir.is_none() {
+            out.push("${kv.0}=${kv.1}")
+        }
+    }
+    if dir is .Some(d) {
+        out.push("CLAUDE_CONFIG_DIR=$d")
+    }
+    out
+}
+
+/// Steers [[ClaudeCli.Fake]].
+pub service ClaudeCliControl {
+    fn set_path(path: Option<str>);
+    /// The answer `claude auth status` gives for `config_dir`.
+    fn set_status(config_dir: str, answer: Option<(u8, str, str)>);
+    fn set_login_exit(code: Option<u8>);
+    /// Every call made, as `"status <dir>"` or `"login <dir>"`.
+    fn calls() -> Vec<str>;
+}
+
+priv struct FakeCliState {
+    path: Option<str>
+    statuses: Vec<(str, Option<(u8, str, str)>)>
+    login_exit: Option<u8>
+    calls: Vec<str>
+}
+
+/// A scripted `claude`: unknown directories report `loggedIn: false`.
+pub layer ClaudeCli.Fake: ClaudeCli, ClaudeCliControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeCliState>> =
+        std.sync.Shared.new_mutex<FakeCliState>(FakeCliState { path: .Some("/fake/claude"), statuses: [], login_exit: .Some(0), calls: [] })
+    fn resolve() -> Option<str> {
+        std.sync.Shared.with_mutex(state) { st => st.path.clone() }
+    }
+    fn auth_status(p: str, config_dir: str) -> Option<(u8, str, str)> {
+        std.sync.Shared.with_mutex(state) { st =>
+            st.calls.push("status $config_dir")
+            kv_get(st.statuses, config_dir) ?? .Some((1, "{\"loggedIn\":false}", ""))
+        }
+    }
+    fn auth_login(p: str, config_dir: Option<str>) -> Option<u8> {
+        std.sync.Shared.with_mutex(state) { st =>
+            st.calls.push("login ${config_dir.clone() ?? ""}")
+            st.login_exit
+        }
+    }
+    fn set_path(path: Option<str>) {
+        std.sync.Shared.with_mutex(state) { st => st.path = path.clone() }
+    }
+    fn set_status(config_dir: str, answer: Option<(u8, str, str)>) {
+        std.sync.Shared.with_mutex(state) { st => kv_put(mut st.statuses, config_dir, answer.clone()) }
+    }
+    fn set_login_exit(code: Option<u8>) {
+        std.sync.Shared.with_mutex(state) { st => st.login_exit = code }
+    }
+    fn calls() -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { st => st.calls.clone() }
+    }
+}
+
+/// The terminal prompts (`promptYesNo`, `promptLine`, `promptToken`).
+pub service CliPrompt {
+    fn yes_no(question: str) -> bool;
+    fn line(question: str) -> str;
+    /// `.None` when the prompt was cancelled (Ctrl+C).
+    fn token(question: str) -> Option<str>;
+}
+
+priv fn read_stdin_line() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let out: Vec<u8> = []
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf) ?? 0
+        if n == 0 {
+            break
+        }
+        let done = false
+        for b in buf.view_of() {
+            if !done {
+                if b == '\n' {
+                    done = true
+                } else {
+                    out.push(b)
+                }
+            }
+        }
+        if done {
+            break
+        }
+    }
+    let s = std.text.from_utf8_lossy(out.view_of())
+    if s.ends_with("\r") { s[0..s.len() - 1].clone() } else { s }
+}
+
+/// The prompts on this process's stdin and stderr. The question goes to
+/// stderr, as upstream writes it. `token` reads a line without turning off
+/// echo: upstream switches a TTY to raw mode, which is not ported yet.
+pub layer CliPrompt.Live: CliPrompt needs { std.sys.Stdio } {
+    fn yes_no(question: str) -> bool {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("$question [Y/n] ")) ?? ()
+        let answer = blood_meridian.config.js_trim(read_stdin_line()).lower()
+        answer != "n" && answer != "no"
+    }
+    fn line(question: str) -> str {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("$question ")) ?? ()
+        blood_meridian.config.js_trim(read_stdin_line())
+    }
+    fn token(question: str) -> Option<str> {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str("$question\n> ")) ?? ()
+        .Some(blood_meridian.config.js_trim(read_stdin_line()))
+    }
+}
+
+/// Steers [[CliPrompt.Fake]].
+pub service CliPromptControl {
+    fn answer(text: str);
+    fn asked() -> Vec<str>;
+}
+
+priv struct FakePromptState {
+    answers: Vec<str>
+    asked: Vec<str>
+}
+
+priv fn fake_prompt_next(s: view std.sync.Shared<std.sync.Mutex<FakePromptState>>, q: str) -> str {
+    std.sync.Shared.with_mutex(s) { st =>
+        st.asked.push(q.clone())
+        if st.answers.is_empty() { "" } else { st.answers.remove(0) ?? "" }
+    }
+}
+
+/// Prompts answered from a script, in order (an empty answer when it runs out).
+pub layer CliPrompt.Fake: CliPrompt, CliPromptControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakePromptState>> =
+        std.sync.Shared.new_mutex<FakePromptState>(FakePromptState { answers: [], asked: [] })
+    fn yes_no(question: str) -> bool {
+        let a = fake_prompt_next(state, question).lower()
+        a != "n" && a != "no"
+    }
+    fn line(question: str) -> str {
+        fake_prompt_next(state, question)
+    }
+    fn token(question: str) -> Option<str> {
+        .Some(fake_prompt_next(state, question))
+    }
+    fn answer(text: str) {
+        std.sync.Shared.with_mutex(state) { st => st.answers.push(text.clone()) }
+    }
+    fn asked() -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { st => st.asked.clone() }
+    }
+}
+
+/// What the profile commands need besides the auth config.
+@derive(Eq, Show)
+pub struct CliContext {
+    pub cfg: AuthConfig
+    /// `process.stdout.isTTY`.
+    pub tty: bool = false
+    /// `MERIDIAN_PORT ?? CLAUDE_PROXY_PORT ?? "3456"`.
+    pub port: str = "3456"
+    /// `MERIDIAN_HOST ?? CLAUDE_PROXY_HOST ?? "127.0.0.1"`.
+    pub host: str = "127.0.0.1"
+}
+
+pub fn CliContext.profiles_file(c: CliContext) -> str {
+    std.path.join(c.cfg.config_dir, "profiles.json")
+}
+
+/// `yellow` (profileCli.ts:86).
+pub fn yellow(text: str, tty: bool) -> str {
+    if tty { "\u{1b}[33m$text\u{1b}[0m" } else { text.clone() }
+}
+
+/// `printEnvHint` (profileCli.ts:1028).
+pub fn print_env_hint(ctx: CliContext) needs { AuthLog } {
+    AuthLog.out("\u{1b}[90mConfig: ${ctx.profiles_file()}\u{1b}[0m")
+    AuthLog.out("\u{1b}[90mProfiles are picked up automatically — no restart needed.\u{1b}[0m")
+}
+
+/// `loadProfileConfig` (profileCli.ts:226): missing is empty; unreadable warns.
+pub fn load_profile_config(ctx: CliContext) -> Vec<blood_meridian.routing.ProfileConfig> needs { std.sys.Fs, AuthLog } {
+    let file = ctx.profiles_file()
+    let text = blood_meridian.routing.read_optional(file) catch {
+        std.sys.IoError { .. } => {
+            AuthLog.err("[meridian] Failed to read $file: EACCES: permission denied, open '$file'")
+            return []
+        },
+        std.Malformed { .. } => {
+            AuthLog.err("[meridian] Failed to read $file: The encoded data was not valid for encoding utf-8")
+            return []
+        },
+    }
+    let .Some(t) = text else { return [] }
+    let v = blood_meridian.routing.js_parse(t) catch {
+        blood_meridian.routing.JsonSyntaxError { message } => {
+            AuthLog.err("[meridian] Failed to read $file: $message")
+            return []
+        },
+    }
+    let out: Vec<blood_meridian.routing.ProfileConfig> = []
+    if v is .Arr(items) {
+        for i in items {
+            if blood_meridian.routing.ProfileConfig.from_js(i) is .Some(p) {
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
+/// `reclaimAlias` (profileRename.ts:67): a name in use again stops being
+/// another profile's alias.
+pub fn reclaim_alias(profiles: [blood_meridian.routing.ProfileConfig], name: str) -> Vec<blood_meridian.routing.ProfileConfig> {
+    let out: Vec<blood_meridian.routing.ProfileConfig> = []
+    for p in profiles {
+        let .Some(.Arr(aliases)) = jg(p.raw, "aliases") else {
+            out.push(p.clone())
+            continue
+        }
+        if !aliases.contains(.Str(name.clone())) {
+            out.push(p.clone())
+            continue
+        }
+        let remaining: Vec<blood_meridian.routing.Js> = []
+        for a in aliases {
+            if a != .Str(name.clone()) {
+                remaining.push(a.clone())
+            }
+        }
+        let fields = obj_fields(.Some(p.raw.clone()))
+        if remaining.is_empty() {
+            blood_meridian.routing.js_delete(mut fields, "aliases")
+        } else {
+            blood_meridian.routing.js_set(mut fields, "aliases", .Arr(remaining))
+        }
+        out.push(blood_meridian.routing.ProfileConfig { id: p.id.clone(), raw: .Obj(fields) })
+    }
+    out
+}
+
+priv fn has_profile(profiles: [blood_meridian.routing.ProfileConfig], id: str) -> bool {
+    for p in profiles {
+        if p.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// `CreateProfileSlotResult` failures (profileCli.ts:505).
+@derive(Eq, Show)
+pub struct SlotFailure {
+    /// `invalid_id`, `already_exists` or `write_failed`.
+    pub reason: str
+    pub message: str
+}
+
+/// `createProfileSlot` (profileCli.ts:528): an entry in profiles.json and a
+/// config directory, under the writer lock.
+pub fn create_profile_slot(ctx: CliContext, id: str, claude_config_dir: Option<str>) -> Result<Vec<blood_meridian.routing.ProfileConfig>, SlotFailure> needs { std.sys.Fs, std.sys.Clock } {
+    if !is_valid_profile_id(id) {
+        return .Err(SlotFailure { reason: "invalid_id", message: "Invalid profile ID. Use only letters, numbers, hyphens and underscores." })
+    }
+    let file = ctx.profiles_file()
+    let current = blood_meridian.routing.read_optional(file) ?? .None
+    let existing = blood_meridian.routing.read_profile_config_for_update(current) catch {
+        blood_meridian.routing.ProfileConfigInvalid { message } => { return .Err(SlotFailure { reason: "write_failed", message: message.clone() }) },
+    }
+    if has_profile(existing, id) {
+        return .Err(SlotFailure { reason: "already_exists", message: "Profile \"$id\" already exists." })
+    }
+    let dir = claude_config_dir.clone() ?? profile_config_dir_for(ctx.cfg.config_dir, id)
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { path, .. } => { return .Err(SlotFailure { reason: "write_failed", message: "EACCES: permission denied, mkdir '$path'" }) },
+    }
+    let entry = blood_meridian.routing.ProfileConfig.with_dir(id, .Some(dir))
+    let saved = blood_meridian.routing.update_profile_config(file) { list =>
+        if has_profile(list, id) {
+            list.clone()
+        } else {
+            let next = list.clone()
+            next.push(entry.clone())
+            reclaim_alias(next, id)
+        }
+    } catch {
+        blood_meridian.routing.ProfileStoreError.Busy(m) => { return .Err(SlotFailure { reason: "write_failed", message: m.clone() }) },
+        blood_meridian.routing.ProfileStoreError.Invalid(m) => { return .Err(SlotFailure { reason: "write_failed", message: m.clone() }) },
+        blood_meridian.routing.ProfileStoreError.Io(m) => { return .Err(SlotFailure { reason: "write_failed", message: m.clone() }) },
+    }
+    .Ok(saved)
+}
+
+/// `createProfileSlotOrExit` (profileCli.ts:567).
+priv fn create_slot_or_exit(ctx: CliContext, id: str, dir: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, AuthLog } {
+    match create_profile_slot(ctx, id, dir) {
+        .Ok(_) => {
+            print_env_hint(ctx)
+            0
+        },
+        .Err(f) => {
+            AuthLog.err("\u{1b}[31m✗ ${f.message}\u{1b}[0m")
+            if f.reason == "already_exists" {
+                AuthLog.err("  Run: meridian profile list")
+            }
+            1
+        },
+    }
+}
+
+/// `ClaudeAuthProbe` reduced to what the commands print.
+@derive(Eq, Show)
+pub enum CliAuthProbe {
+    Verified { logged_in: bool, email: str, subscription_type: Option<str> }
+    Unverified { reason: str, connection_failure: bool }
+}
+
+/// `authStatusProblem` (profileCli.ts:287).
+pub fn auth_status_problem(connection_failure: bool) -> str {
+    if connection_failure { "cannot reach provider" } else { "could not verify auth status" }
+}
+
+/// `getAuthStatus` (profileCli.ts:253). `email` is `"undefined"` when the
+/// CLI did not report one, as a template literal prints it.
+pub fn get_auth_status(config_dir: str, resolved: Option<str>) -> CliAuthProbe needs { ClaudeCli, AuthLog } {
+    let .Some(path) = resolved else {
+        return .Unverified { reason: "no Claude executable; set MERIDIAN_CLAUDE_PATH or install @anthropic-ai/claude-code", connection_failure: false }
+    }
+    let .Some(run) = ClaudeCli.auth_status(path, config_dir) else {
+        let reason = "`claude auth status` did not complete"
+        claude_log("auth.status_failed", [("source", .Str("cli_sync")), ("error", .Str(reason.clone()))])
+        return .Unverified { reason, connection_failure: false }
+    }
+    match blood_meridian.transport.read_claude_auth_status(run.0, run.1, run.2) {
+        .Unverified { reason, connection_failure } => {
+            claude_log("auth.status_failed", [("source", .Str("cli_sync")), ("error", .Str(reason.clone()))])
+            .Unverified { reason: reason.clone(), connection_failure: connection_failure.is_some() }
+        },
+        .Verified { logged_in, payload } => {
+            let js = blood_meridian.routing.Js.from_json(payload)
+            claude_log("auth.status_discovered", [("source", .Str("cli_sync")), ("fields", str_array(auth_field_paths(js))), ("payload", describe_auth_fields(js))])
+            .Verified {
+                logged_in,
+                email: blood_meridian.routing.Js.str_of(jg(js, "email")) ?? "undefined",
+                subscription_type: blood_meridian.routing.Js.str_of(jg(js, "subscriptionType")),
+            }
+        },
+    }
+}
+
+priv fn plan_or_unknown(s: Option<str>) -> str {
+    match s {
+        .Some(v) if !v.is_empty() => v.clone(),
+        _ => "unknown",
+    }
+}
+
+/// `completeManualOAuthLogin` (profileCli.ts:457): prints the authorize
+/// URL, reads the pasted code, and exchanges it.
+pub fn complete_manual_oauth_login(ctx: CliContext, config_dir: str, mut st: AuthState) -> bool needs { AuthNet, AuthLog, AuthClock, CredentialIo, CliPrompt, std.sys.Fs, std.sys.Clock } {
+    let session = create_manual_oauth_session(ctx.cfg.endpoints, .None)
+    AuthLog.out("\u{1b}[33m⚠ Headless OAuth login: open this URL in a browser:\u{1b}[0m")
+    AuthLog.out("")
+    AuthLog.out(session.authorize_url)
+    AuthLog.out("")
+    AuthLog.out("After sign-in, paste the code shown by Claude below.")
+    AuthLog.out("\u{1b}[90m(the whole callback URL works too)\u{1b}[0m")
+    let input = CliPrompt.line("Paste code:")
+    let .Some(parsed) = parse_authorization_code_input(input) else {
+        AuthLog.err("\u{1b}[31m✗ No authorization code received.\u{1b}[0m")
+        return false
+    }
+    let result = exchange_authorization_code(ExchangeParams {
+        code: parsed.code,
+        returned_state: parsed.state,
+        session_state: session.state,
+        code_verifier: session.code_verifier,
+        claude_config_dir: config_dir.clone(),
+    }, ctx.cfg, mut st)
+    let .Failed { reason, status, detail } = result else { return true }
+    let d = detail.clone() ?? "undefined"
+    match reason {
+        .StateMismatch => AuthLog.err("\u{1b}[31m✗ OAuth state mismatch. Please retry the login.\u{1b}[0m"),
+        .RequestFailed => AuthLog.err("\u{1b}[31m✗ OAuth token exchange failed: $d\u{1b}[0m"),
+        .HttpError => {
+            AuthLog.err("\u{1b}[31m✗ OAuth token exchange failed (${status ?? 0}).\u{1b}[0m")
+            if detail is .Some(x) {
+                AuthLog.err("  $x")
+            }
+        },
+        .InvalidResponse => AuthLog.err("\u{1b}[31m✗ OAuth token response was invalid: $d\u{1b}[0m"),
+        .MissingTokens => AuthLog.err("\u{1b}[31m✗ OAuth token response did not include the required tokens.\u{1b}[0m"),
+        .WriteFailed => AuthLog.err("\u{1b}[31m✗ Could not write credentials for this profile.\u{1b}[0m"),
+    }
+    false
+}
+
+/// `recordCliLogin` (profileCli.ts:451): `claude auth login` wrote the
+/// credential itself, so the login is read back from it.
+pub fn record_cli_login(ctx: CliContext, config_dir: Option<str>, mut st: AuthState) needs { CredentialIo, AuthLog, AuthClock, std.sys.Fs, std.sys.Clock } {
+    let store = ctx.cfg.store(config_dir)
+    let credentials = CredentialIo.read(store)
+    let _ = note_auth_login(mut st.lifecycle, store.refresh_key, oauth_num(credentials, "refreshTokenExpiresAt"), oauth_str(credentials, "refreshToken"))
+}
+
+priv fn print_login_failed() needs { AuthLog } {
+    AuthLog.err("\u{1b}[31m✗ Login failed.\u{1b}[0m")
+}
+
+priv fn print_no_executable() needs { AuthLog } {
+    AuthLog.err("\u{1b}[31m✗ Could not find a Claude executable to run auth login.\u{1b}[0m")
+    AuthLog.err("  Install via: npm install -g @anthropic-ai/claude-code, or set MERIDIAN_CLAUDE_PATH=/path/to/claude")
+}
+
+/// `meridian profile add <id> [--headless]` (profileAdd, profileCli.ts:577),
+/// for a Claude profile. ChatGPT seats are not ported.
+pub fn profile_add(ctx: CliContext, id: str, headless: bool, mut st: AuthState) -> u8 needs { AuthNet, AuthLog, AuthClock, CredentialIo, CliPrompt, ClaudeCli, std.sys.Fs, std.sys.Clock } {
+    if !is_valid_profile_id(id) {
+        AuthLog.err("\u{1b}[31m✗ Invalid profile ID.\u{1b}[0m Use only letters, numbers, hyphens, underscores.")
+        return 1
+    }
+    let profiles = load_profile_config(ctx)
+    if has_profile(profiles, id) {
+        AuthLog.err("\u{1b}[31m✗ Profile \"$id\" already exists.\u{1b}[0m")
+        AuthLog.err("  Run: meridian profile list")
+        return 1
+    }
+    let default_dir = std.path.join(ctx.cfg.platform.home, ".claude")
+    let imported = false
+    for p in profiles {
+        if p.claude_config_dir() == .Some(default_dir.clone()) {
+            imported = true
+        }
+    }
+    if !imported {
+        if get_auth_status(default_dir, ClaudeCli.resolve()) is .Verified { logged_in: true, email, subscription_type } {
+            AuthLog.out("\u{1b}[32m✓ Found existing Claude credentials ($email, ${plan_or_unknown(subscription_type)})\u{1b}[0m")
+            if CliPrompt.yes_no("  Import as profile \"$id\"?") {
+                match create_profile_slot(ctx, id, .Some(default_dir.clone())) {
+                    .Err(f) => {
+                        AuthLog.err("\u{1b}[31m✗ ${f.message}\u{1b}[0m")
+                        if f.reason == "already_exists" {
+                            AuthLog.err("  Run: meridian profile list")
+                        }
+                        return 1
+                    },
+                    .Ok(_) => {
+                        AuthLog.out("\u{1b}[32m✓ Profile \"$id\" imported — using $email\u{1b}[0m")
+                        print_env_hint(ctx)
+                        return 0
+                    },
+                }
+            }
+            AuthLog.out("")
+            AuthLog.out("  Skipped import — will create a fresh profile instead.")
+            AuthLog.out("")
+        }
+    }
+    let config_dir = profile_config_dir_for(ctx.cfg.config_dir, id)
+    std.sys.Fs.make_dir_all(config_dir) ?? ()
+    AuthLog.out("\u{1b}[36mAdding profile: $id\u{1b}[0m")
+    AuthLog.out("  Config dir: $config_dir")
+    AuthLog.out("")
+    if get_auth_status(config_dir, ClaudeCli.resolve()) is .Verified { logged_in: true, email, .. } {
+        AuthLog.out("\u{1b}[32m✓ Already authenticated as $email\u{1b}[0m")
+        return create_slot_or_exit(ctx, id, .None)
+    }
+    if !headless {
+        AuthLog.out("\u{1b}[33m⚠ Important: Before logging in, make sure you're signed into the")
+        AuthLog.out("  correct Claude account in your browser (the one for \"$id\").\u{1b}[0m")
+        AuthLog.out("")
+        AuthLog.out("  If you're currently signed into a different account:")
+        AuthLog.out("    1. Go to https://claude.ai and sign out")
+        AuthLog.out("    2. Sign in with the account you want for this profile")
+        AuthLog.out("    3. Come back here — the login will open your browser")
+        AuthLog.out("")
+        AuthLog.out("  Press Ctrl+C to cancel, or wait for the browser to open...")
+    }
+    AuthLog.out("")
+    if headless {
+        if !complete_manual_oauth_login(ctx, config_dir, mut st) {
+            print_login_failed()
+            return 1
+        }
+    } else {
+        let .Some(path) = ClaudeCli.resolve() else {
+            print_no_executable()
+            return 1
+        }
+        if ClaudeCli.auth_login(path, .Some(config_dir.clone())) != .Some(0) {
+            print_login_failed()
+            return 1
+        }
+    }
+    match get_auth_status(config_dir, ClaudeCli.resolve()) {
+        .Unverified { reason, connection_failure } => {
+            AuthLog.err("\u{1b}[33m⚠ ${auth_status_problem(connection_failure)} after login ($reason).\u{1b}[0m")
+            1
+        },
+        .Verified { logged_in: false, .. } => {
+            AuthLog.err("\u{1b}[31m✗ Login did not complete. Try again: meridian profile add $id\u{1b}[0m")
+            1
+        },
+        .Verified { email, subscription_type, .. } => {
+            if !headless {
+                record_cli_login(ctx, .Some(config_dir.clone()), mut st)
+            }
+            AuthLog.out("")
+            AuthLog.out("\u{1b}[32m✓ Profile \"$id\" created — logged in as $email (${plan_or_unknown(subscription_type)})\u{1b}[0m")
+            create_slot_or_exit(ctx, id, .None)
+        },
+    }
+}
+
+/// `meridian profile add <id> --oauth-token [TOKEN]` (profileCli.ts:690).
+pub fn profile_add_oauth_token(ctx: CliContext, id: str, token_arg: Option<str>) -> u8 needs { AuthLog, CliPrompt, std.sys.Fs, std.sys.Clock } {
+    if !is_valid_profile_id(id) {
+        AuthLog.err("\u{1b}[31m✗ Invalid profile ID.\u{1b}[0m Use only letters, numbers, hyphens, underscores.")
+        return 1
+    }
+    if has_profile(load_profile_config(ctx), id) {
+        AuthLog.err("\u{1b}[31m✗ Profile \"$id\" already exists.\u{1b}[0m")
+        AuthLog.err("  Run: meridian profile list")
+        return 1
+    }
+    let token: str = match token_arg {
+        .Some(t) => blood_meridian.config.js_trim(t),
+        .None => "",
+    }
+    if token.is_empty() {
+        AuthLog.out("\u{1b}[36mAdding profile: $id (OAuth token)\u{1b}[0m")
+        AuthLog.out("  Generate a token with: \u{1b}[1mclaude setup-token\u{1b}[0m")
+        AuthLog.out("")
+        let .Some(t) = CliPrompt.token("Paste OAuth token for \"$id\" (input hidden):") else { return 1 }
+        token = t
+    }
+    if token.is_empty() {
+        AuthLog.err("\u{1b}[31m✗ Empty token. Aborted.\u{1b}[0m")
+        return 1
+    }
+    let file = ctx.profiles_file()
+    let current = blood_meridian.routing.read_optional(file) ?? .None
+    let existing = blood_meridian.routing.read_profile_config_for_update(current) catch {
+        blood_meridian.routing.ProfileConfigInvalid { message } => {
+            AuthLog.err(message)
+            return 1
+        },
+    }
+    if has_profile(existing, id) {
+        AuthLog.err("Profile \"$id\" was created while the token was being entered")
+        return 1
+    }
+    let entry = blood_meridian.routing.ProfileConfig { id: id.clone(), raw: .Obj([("id", .Str(id.clone())), ("type", .Str("oauth-token")), ("oauthToken", .Str(token.clone()))]) }
+    std.sys.Fs.make_dir_all(std.path.join(ctx.cfg.config_dir, "profiles")) ?? ()
+    let _ = blood_meridian.routing.update_profile_config(file) { list =>
+        let next = reclaim_alias(list, id)
+        if !has_profile(next, id) {
+            next.push(entry.clone())
+        }
+        next
+    } catch {
+        e => {
+            AuthLog.err("${std.text.show(e)}")
+            return 1
+        },
+    }
+    AuthLog.out("\u{1b}[32m✓ Profile \"$id\" added (OAuth token).\u{1b}[0m")
+    print_env_hint(ctx)
+    0
+}
+
+/// `meridian profile list` (profileList, profileCli.ts:735), Claude profiles only.
+pub fn profile_list(ctx: CliContext) -> u8 needs { AuthLog, ClaudeCli, std.sys.Fs } {
+    let profiles = load_profile_config(ctx)
+    if profiles.is_empty() {
+        AuthLog.out("No profiles configured.")
+        AuthLog.out("  Add one: meridian profile add <name>")
+        return 0
+    }
+    AuthLog.out("Profiles:\n")
+    let needs_cli = false
+    for p in profiles {
+        if !is_oauth_token_profile(p) {
+            needs_cli = true
+        }
+    }
+    let resolved: Option<str> = if needs_cli { ClaudeCli.resolve() } else { .None }
+    for p in profiles {
+        let padded = pad_end(p.id, 20)
+        if is_oauth_token_profile(p) {
+            AuthLog.out("  $padded \u{1b}[32m✓ OAuth token\u{1b}[0m")
+            continue
+        }
+        let status: str = match get_auth_status(p.claude_config_dir() ?? "", resolved) {
+            .Unverified { reason, connection_failure } => "\u{1b}[33m⚠ ${auth_status_problem(connection_failure)} ($reason)\u{1b}[0m",
+            .Verified { logged_in: true, email, subscription_type } => "\u{1b}[32m✓ $email (${plan_or_unknown(subscription_type)})\u{1b}[0m",
+            .Verified { .. } => "\u{1b}[31m✗ not logged in\u{1b}[0m",
+        }
+        AuthLog.out("  $padded $status")
+        if jg(p.raw, "aliases") is .Some(.Arr(aliases)) && !aliases.is_empty() {
+            let names: Vec<str> = []
+            for a in aliases {
+                names.push(match a {
+                    .Str(s) => s.clone(),
+                    other => blood_meridian.routing.js_stringify(other, 0),
+                })
+            }
+            AuthLog.out("  ${pad_end("", 20)} \u{1b}[90malso answers to: ${std.text.join(names, ", ")}\u{1b}[0m")
+        }
+    }
+    AuthLog.out("")
+    print_env_hint(ctx)
+    0
+}
+
+priv fn is_oauth_token_profile(p: blood_meridian.routing.ProfileConfig) -> bool {
+    let token = jg(p.raw, "oauthToken")
+    (token is .Some(t) && t.truthy()) || p.declared_type() == .Some("oauth-token")
+}
+
+/// `String.prototype.padEnd(n)`, counting UTF-16 units.
+pub fn pad_end(s: str, n: u64) -> str {
+    let out = s.clone()
+    let len = blood_meridian.routing.utf16_len(s)
+    while len < n {
+        out.push(" ")
+        len += 1
+    }
+    out
+}
+
+/// `setSetting(key, value)` (settings.ts:226): merged into settings.json.
+pub fn set_setting(config_dir: str, key: str, value: blood_meridian.routing.Js) needs { std.sys.Fs } {
+    let file = std.path.join(config_dir, "settings.json")
+    let current: blood_meridian.routing.Js = match blood_meridian.routing.read_optional(file) ?? .None {
+        .Some(t) => js_parse_opt(t) ?? .Obj([]),
+        .None => .Obj([]),
+    }
+    let fields = obj_fields(.Some(current))
+    blood_meridian.routing.js_set(mut fields, key, value.clone())
+    let text = blood_meridian.routing.js_stringify(.Obj(fields), 2)
+    text.push("\n")
+    std.sys.Fs.make_dir_all(config_dir) ?? ()
+    std.sys.write_text(file, text) ?? ()
+}
+
+/// `meridian profile switch <id>` (profileSwitch, profileCli.ts:846): asks
+/// the running instance, then keeps the choice in settings.json.
+pub fn profile_switch(ctx: CliContext, id: str) -> u8 needs { AuthNet, AuthLog, std.sys.Fs } {
+    let body = blood_meridian.routing.js_stringify(.Obj([("profile", .Str(id.clone()))]), 0)
+    let resp = AuthNet.send(NetRequest {
+        method: "POST",
+        url: "http://${ctx.host}:${ctx.port}/profiles/active",
+        headers: [("Content-Type", "application/json")],
+        body: .Some(body),
+        timeout_ms: 5000,
+    }) catch {
+        NetError { .. } => {
+            AuthLog.err("\u{1b}[31m✗ Could not connect to Meridian. Is it running?\u{1b}[0m")
+            return 1
+        },
+    }
+    let .Some(answer) = js_parse_opt(resp.body) else {
+        AuthLog.err("\u{1b}[31m✗ Could not connect to Meridian. Is it running?\u{1b}[0m")
+        return 1
+    }
+    let success = jg(answer, "success") is .Some(s) && s.truthy()
+    if success && jg(answer, "provider") == .Some(.Str("chatgpt")) {
+        let active = blood_meridian.routing.Js.str_of(jg(answer, "activeProfile")) ?? id.clone()
+        AuthLog.out("\u{1b}[32m✓ Active ChatGPT seat: $active\u{1b}[0m")
+        return 0
+    }
+    if success {
+        set_setting(ctx.cfg.config_dir, "activeProfile", .Str(id.clone()))
+        AuthLog.out("\u{1b}[32m✓ Switched to profile: $id\u{1b}[0m")
+        return 0
+    }
+    let error: str = match jg(answer, "error") {
+        .Some(.Str(s)) => s.clone(),
+        .Some(other) => blood_meridian.routing.js_stringify(other, 0),
+        .None => "undefined",
+    }
+    AuthLog.err("\u{1b}[31m✗ $error\u{1b}[0m")
+    1
+}
+
+/// `ProfileLoginPlan` (profileCli.ts:879).
+@derive(Eq, Show)
+pub enum ProfileLoginPlan {
+    Create
+    RejectInvalidId
+    RejectOauthToken
+    Login(blood_meridian.routing.ProfileConfig)
+}
+
+/// `planProfileLogin` (profileCli.ts:895).
+pub fn plan_profile_login(id: str, profiles: [blood_meridian.routing.ProfileConfig]) -> ProfileLoginPlan {
+    for p in profiles {
+        if p.id == id {
+            if is_oauth_token_profile(p) {
+                return .RejectOauthToken
+            }
+            return .Login(p.clone())
+        }
+    }
+    if is_valid_profile_id(id) { .Create } else { .RejectInvalidId }
+}
+
+/// `meridian profile login <id> [--headless]` (profileLogin, profileCli.ts:902).
+pub fn profile_login(ctx: CliContext, id: str, headless: bool, mut st: AuthState) -> u8 needs { AuthNet, AuthLog, AuthClock, CredentialIo, CliPrompt, ClaudeCli, std.sys.Fs, std.sys.Clock } {
+    match plan_profile_login(id, load_profile_config(ctx)) {
+        .RejectInvalidId => {
+            AuthLog.err("\u{1b}[31m✗ Invalid profile ID.\u{1b}[0m Use only letters, numbers, hyphens, underscores.")
+            1
+        },
+        .RejectOauthToken => {
+            AuthLog.err("\u{1b}[31m✗ Profile \"$id\" uses an OAuth token; `claude auth login` does not apply.\u{1b}[0m")
+            AuthLog.err("  To replace the token: meridian profile remove $id && meridian profile add $id --oauth-token")
+            1
+        },
+        .Create => {
+            AuthLog.out(yellow("⚠ Profile \"$id\" does not exist yet — adding it first.", ctx.tty))
+            AuthLog.out("")
+            profile_add(ctx, id, headless, mut st)
+        },
+        .Login(profile) => {
+            AuthLog.out("\u{1b}[36mRe-authenticating profile: $id\u{1b}[0m")
+            AuthLog.out("")
+            if !headless {
+                AuthLog.out("\u{1b}[33m⚠ Make sure you're signed into the correct Claude account in your browser.\u{1b}[0m")
+            }
+            AuthLog.out("")
+            let dir = profile.claude_config_dir()
+            if headless {
+                if !complete_manual_oauth_login(ctx, dir.clone() ?? profile_config_dir_for(ctx.cfg.config_dir, id), mut st) {
+                    print_login_failed()
+                    return 1
+                }
+            } else {
+                let .Some(path) = ClaudeCli.resolve() else {
+                    print_no_executable()
+                    return 1
+                }
+                if ClaudeCli.auth_login(path, dir) != .Some(0) {
+                    print_login_failed()
+                    return 1
+                }
+            }
+            match get_auth_status(dir.clone() ?? "", ClaudeCli.resolve()) {
+                .Unverified { reason, connection_failure } => {
+                    AuthLog.err("[meridian] ${auth_status_problem(connection_failure)} after login ($reason).")
+                },
+                .Verified { logged_in: true, email, .. } => {
+                    if !headless {
+                        record_cli_login(ctx, dir, mut st)
+                    }
+                    AuthLog.out("\u{1b}[32m✓ Profile \"$id\" authenticated as $email\u{1b}[0m")
+                },
+                .Verified { .. } => {},
+            }
+            0
+        },
+    }
+}
+
+/// `profileHelp` (profileCli.ts:1033).
+pub const PROFILE_HELP: str = """
+meridian profile — manage Claude account profiles and ChatGPT seats
+
+Commands:
+  meridian profile add <name> [--headless]          Add a profile via Claude OAuth login
+  meridian profile add <name> --oauth-token [TOKEN] Add a profile from a `claude setup-token` value
+                                                    (if TOKEN is omitted, you will be prompted; input is hidden)
+  meridian profile add <name> --chatgpt [--headless]
+                                                    Add a ChatGPT seat via ChatGPT sign-in (--headless: a
+                                                    one-time code to enter in any browser)
+  meridian profile list                             List profiles and auth status
+  meridian profile rename <old> <new>               Rename a profile; <old> keeps routing to it until reused
+  meridian profile remove <name>                    Remove a profile
+  meridian profile switch <name>                    Switch the active profile (requires running proxy)
+  meridian profile login <name> [--headless]        Re-authenticate a profile, adding it first if it does not
+                                                    exist yet (claude-max only)
+
+Every command acts on a ChatGPT seat by its name, as on a Claude profile. For a
+seat, `add` and `login` are the same: an existing seat is signed in again (it must
+come back as the same account and workspace), a new name adds a seat.
+
+Examples:
+  meridian profile add personal                     # Add personal account (browser login)
+  meridian profile add work                         # Add work account
+  meridian profile add work --headless              # Print OAuth URL, prompt for returned code, store credentials
+  meridian profile add ci --oauth-token             # Add headless CI profile (prompted, no echo)
+  meridian profile add ci --oauth-token sk-ant-oat01-...
+                                                    # Add headless CI profile (token from CLI argument)
+  meridian profile login work --headless            # Re-authenticate via OAuth URL/code prompt
+  meridian profile add work-gpt --chatgpt           # Add a ChatGPT seat
+  meridian profile login work-gpt --headless        # Sign a ChatGPT seat in again by one-time code
+  meridian profile switch work                      # Switch to work account
+  meridian profile rename work employer             # Rename; "work" still routes to it
+  meridian profile list                             # Show all profiles
+"""
+
+pub fn profile_help() needs { AuthLog } {
+    AuthLog.out(PROFILE_HELP)
+}

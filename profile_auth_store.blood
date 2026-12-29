@@ -1,0 +1,674 @@
+namespace blood_meridian.auth
+
+// Claude Code's credential stores (src/proxy/tokenRefresh.ts:36-337,
+// 657-813): the macOS Keychain through `/usr/bin/security`, or
+// `<dir>/.credentials.json`, the service name per config directory, the
+// hex-or-JSON value encoding, and the cached reading of the account facts.
+
+/// `OAUTH_CLIENT_ID` (tokenRefresh.ts:31, profileCli.ts:43).
+pub const OAUTH_CLIENT_ID: str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+
+/// `KEYCHAIN_SERVICE` (tokenRefresh.ts:32).
+pub const KEYCHAIN_SERVICE: str = "Claude Code-credentials"
+
+/// The `execFile` timeout on every `security` call (tokenRefresh.ts:182, 203).
+pub const SECURITY_TIMEOUT_MS: u64 = 5000
+
+/// How `security` is reached. Upstream runs `/usr/bin/security` against the
+/// default keychain search list as `userInfo().username`. `keychain` names a
+/// keychain file to pass explicitly instead (tests use a throwaway one); it
+/// is appended as the trailing keychain argument of every call.
+@derive(Eq, Show)
+pub struct KeychainAccess {
+    pub security: str = "/usr/bin/security"
+    pub account: str
+    pub keychain: Option<str> = .None
+}
+
+/// Where a store keeps its credential.
+@derive(Eq, Show)
+pub enum CredentialBackend {
+    Keychain { service: str, access: KeychainAccess }
+    File { path: str }
+}
+
+/// A credential store: its backend and `refreshKey`, the identity that
+/// deduplicates refreshes, caches facts and keys the login history.
+@derive(Eq, Show)
+pub struct CredentialStore {
+    pub refresh_key: Option<str>
+    pub backend: CredentialBackend
+}
+
+/// What `createPlatformCredentialStore` needs to know about the host.
+@derive(Eq, Show)
+pub struct CredentialPlatform {
+    /// `platform() === "darwin"`.
+    pub darwin: bool
+    /// `homedir()`.
+    pub home: str
+    /// `process.cwd()`, for `path.resolve` of a relative directory.
+    pub cwd: str
+    pub keychain: KeychainAccess
+}
+
+/// `path.resolve(p)` against `cwd`.
+pub fn resolve_path(p: str, cwd: str) -> str {
+    let joined = if p.starts_with("/") { p.clone() } else { std.path.join(cwd, p) }
+    let n = std.path.normalize(joined)
+    if n.len() > 1 && n.ends_with("/") {
+        return n[0..n.len() - 1].clone()
+    }
+    if n.is_empty() {
+        return "/"
+    }
+    n
+}
+
+/// `configDirToKeychainService` (tokenRefresh.ts:45): the bare service for
+/// `~/.claude`, otherwise the service suffixed with the first eight hex
+/// digits of the SHA-256 of the absolute directory.
+pub fn config_dir_to_keychain_service(claude_config_dir: str, home: str, cwd: str) -> str {
+    let abs = resolve_path(claude_config_dir, cwd)
+    if abs == resolve_path("$home/.claude", cwd) {
+        return KEYCHAIN_SERVICE
+    }
+    let hash = blood_meridian.session.sha256_hex(abs)
+    "$KEYCHAIN_SERVICE-${hash[0..8]}"
+}
+
+/// `configDirToCredentialsFile` (tokenRefresh.ts:53).
+pub fn config_dir_to_credentials_file(claude_config_dir: str, cwd: str) -> str {
+    std.path.join(resolve_path(claude_config_dir, cwd), ".credentials.json")
+}
+
+/// `CREDENTIALS_FILE` (tokenRefresh.ts:33).
+pub fn default_credentials_file(home: str) -> str {
+    "$home/.claude/.credentials.json"
+}
+
+pub fn keychain_store(service: str, access: KeychainAccess) -> CredentialStore {
+    CredentialStore { refresh_key: .Some("keychain:$service"), backend: .Keychain { service: service.clone(), access: access.clone() } }
+}
+
+/// `buildFileStore`: keyed by the resolved path.
+pub fn file_store(path: str, cwd: str) -> CredentialStore {
+    let abs = resolve_path(path, cwd)
+    CredentialStore { refresh_key: .Some("file:$abs"), backend: .File { path: abs } }
+}
+
+/// `createPlatformCredentialStore(opts)` (tokenRefresh.ts:275). A blank
+/// directory is the default store, as `opts?.claudeConfigDir` is falsy.
+pub fn platform_credential_store(platform: CredentialPlatform, claude_config_dir: Option<str>) -> CredentialStore {
+    if claude_config_dir is .Some(dir) && !dir.is_empty() {
+        if platform.darwin {
+            return keychain_store(config_dir_to_keychain_service(dir, platform.home, platform.cwd), platform.keychain)
+        }
+        return file_store(config_dir_to_credentials_file(dir, platform.cwd), platform.cwd)
+    }
+    if platform.darwin {
+        return keychain_store(KEYCHAIN_SERVICE, platform.keychain)
+    }
+    file_store(default_credentials_file(platform.home), platform.cwd)
+}
+
+/// `credentialsFilePathForProfile` (tokenRefresh.ts:287).
+pub fn credentials_file_path_for_profile(claude_config_dir: Option<str>, home: str, cwd: str) -> str {
+    match claude_config_dir {
+        .Some(d) if !d.is_empty() => config_dir_to_credentials_file(d, cwd),
+        _ => default_credentials_file(home),
+    }
+}
+
+/// The `security` arguments that read a credential (tokenRefresh.ts:181).
+pub fn security_find_args(service: str, access: KeychainAccess) -> Vec<str> {
+    let out: Vec<str> = ["find-generic-password", "-s", service.clone(), "-a", access.account.clone(), "-w"]
+    if access.keychain is .Some(k) {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// The `security` arguments that write one (tokenRefresh.ts:202). The
+/// value is on the command line, as upstream passes it.
+pub fn security_add_args(service: str, access: KeychainAccess, value: str) -> Vec<str> {
+    let out: Vec<str> = ["add-generic-password", "-U", "-s", service.clone(), "-a", access.account.clone(), "-w", value.clone()]
+    if access.keychain is .Some(k) {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// `serializeCredentials` (tokenRefresh.ts:142): compact JSON, which is the
+/// only form Claude Code's parser reads (issue #452).
+pub fn serialize_credentials(credentials: blood_meridian.routing.Js) -> str {
+    blood_meridian.routing.js_stringify(credentials, 0)
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10)
+    }
+    .None
+}
+
+/// `Buffer.from(s, "hex")`: pairs of hex digits up to the first pair that
+/// is not one; a trailing odd digit is dropped.
+pub fn buffer_from_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        let .Some(hi) = hex_value(s.byte(i)) else { break }
+        let .Some(lo) = hex_value(s.byte(i + 1)) else { break }
+        out.push(hi * 16 + lo)
+        i += 2
+    }
+    out
+}
+
+/// `Buffer.from(s).toString("hex")`.
+pub fn hex_of(s: str) -> str {
+    std.enc.hex_str(std.bytes.of_str(s))
+}
+
+/// `JSON.parse(text)`, or `.None` where it throws.
+pub fn js_parse_opt(text: str) -> Option<blood_meridian.routing.Js> {
+    let v = blood_meridian.routing.js_parse(text) catch {
+        blood_meridian.routing.JsonSyntaxError { .. } => { return .None },
+    }
+    .Some(v)
+}
+
+/// `parseKeychainValue` (tokenRefresh.ts:155): raw JSON first, then
+/// hex-encoded JSON (Claude Code's form after `claude login`). The flag says
+/// which, so a write keeps the encoding.
+pub fn parse_keychain_value(raw: str) -> Option<(blood_meridian.routing.Js, bool)> {
+    let trimmed = blood_meridian.config.js_trim(raw)
+    if js_parse_opt(trimmed) is .Some(v) {
+        return .Some((v, false))
+    }
+    let decoded = std.text.from_utf8_lossy(buffer_from_hex(trimmed).view_of())
+    if js_parse_opt(decoded) is .Some(v) {
+        return .Some((v, true))
+    }
+    .None
+}
+
+/// The value written to the Keychain: hex when the value read was hex.
+pub fn keychain_value(credentials: blood_meridian.routing.Js, was_hex: bool) -> str {
+    let json = serialize_credentials(credentials)
+    if was_hex { hex_of(json) } else { json }
+}
+
+// --- Reading and writing ---------------------------------------------------
+
+/// `store.read()` and `store.write()`. A read that fails or cannot be
+/// parsed is `.None`, as both real stores answer `null` for it.
+pub service CredentialIo {
+    fn read(store: CredentialStore) -> Option<blood_meridian.routing.Js>;
+    fn write(store: CredentialStore, credentials: blood_meridian.routing.Js) -> bool;
+}
+
+/// `String(err)` for a failed `execFile`, as Node words it.
+priv fn exec_failure_text(security: str, args: [str], out: std.sys.Output) -> str {
+    let cmd = security.clone()
+    for a in args {
+        cmd.push(" ")
+        cmd.push(a)
+    }
+    "Error: Command failed: $cmd\n${out.stderr}"
+}
+
+priv fn run_security(security: str, args: [str]) -> Result<std.sys.Output, (str, Option<i64>)> needs { std.sys.Process } {
+    let cmd = std.sys.command(security)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, SECURITY_TIMEOUT_MS * 1_000_000)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, path } => { return .Err(("Error: spawn $security ${std.text.show(kind)}", .None)) },
+        std.sys.Nonzero { output } => {
+            let code: Option<i64> = if output.status is .Code(c) { .Some(c.to_i64()) } else { .None }
+            return .Err((exec_failure_text(security, args, output), code))
+        },
+    }
+    if out.timed_out {
+        return .Err(("Error: Command failed: $security (timed out)", .None))
+    }
+    .Ok(out)
+}
+
+/// Reads `<path>` as `buildFileStore.read` does: missing is `.None`, and a
+/// file that cannot be read or parsed is logged and `.None`.
+pub fn read_credentials_file(path: str) -> Option<blood_meridian.routing.Js> needs { std.sys.Fs, AuthLog } {
+    let text = blood_meridian.routing.read_optional(path) catch {
+        std.sys.IoError { .. } => {
+            claude_log("token_refresh.file_read_failed", [("path", .Str(path.clone())), ("error", .Str("Error: could not read $path"))])
+            return .None
+        },
+        std.Malformed { .. } => {
+            claude_log("token_refresh.file_read_failed", [("path", .Str(path.clone())), ("error", .Str("Error: $path is not UTF-8"))])
+            return .None
+        },
+    }
+    let .Some(t) = text else { return .None }
+    let v = blood_meridian.routing.js_parse(t) catch {
+        blood_meridian.routing.JsonSyntaxError { message } => {
+            claude_log("token_refresh.file_read_failed", [("path", .Str(path.clone())), ("error", .Str("SyntaxError: $message"))])
+            return .None
+        },
+    }
+    if v is .Null { .None } else { .Some(v) }
+}
+
+/// `buildFileStore.write`: makes the directory, then overwrites the file in place.
+pub fn write_credentials_file(path: str, credentials: blood_meridian.routing.Js) -> bool needs { std.sys.Fs, AuthLog } {
+    let dir = std.path.parent(path) ?? "."
+    let ok = (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        && (try std.sys.write_text(path, serialize_credentials(credentials))).is_ok()
+    if !ok {
+        claude_log("token_refresh.file_write_failed", [("path", .Str(path.clone())), ("error", .Str("Error: could not write $path"))])
+    }
+    ok
+}
+
+priv struct KeychainEncodings {
+    was_hex: Map<str, bool>
+}
+
+priv fn encoding_get(s: view std.sync.Shared<std.sync.Mutex<KeychainEncodings>>, service: str) -> bool {
+    std.sync.Shared.with_mutex(s) { st => st.was_hex.lookup(service) ?? false }
+}
+
+priv fn encoding_set(s: view std.sync.Shared<std.sync.Mutex<KeychainEncodings>>, service: str, hex: bool) {
+    std.sync.Shared.with_mutex(s) { st => st.was_hex.insert(service.clone(), hex) }
+}
+
+/// The host stores: the Keychain through `security`, or the file. The
+/// encoding each Keychain service was read in is remembered per service
+/// (`keychainWasHexByService`), so a write keeps it.
+pub layer CredentialIo.Live: CredentialIo needs { std.sys.Process, std.sys.Fs, AuthLog } {
+    let encodings: std.sync.Shared<std.sync.Mutex<KeychainEncodings>> =
+        std.sync.Shared.new_mutex<KeychainEncodings>(KeychainEncodings { was_hex: Map.new() })
+    fn read(store: CredentialStore) -> Option<blood_meridian.routing.Js> {
+        match store.backend {
+            .File { path } => read_credentials_file(path),
+            .Keychain { service, access } => {
+                let args = security_find_args(service, access)
+                let failure: str = match run_security(access.security, args) {
+                    .Ok(out) => {
+                        if parse_keychain_value(out.stdout) is .Some(parsed) {
+                            encoding_set(encodings, service, parsed.1)
+                            return if parsed.0 is .Null { .None } else { .Some(parsed.0.clone()) }
+                        }
+                        "Error: Could not parse keychain value as JSON or hex-encoded JSON"
+                    },
+                    .Err(e) => e.0.clone(),
+                }
+                claude_log("token_refresh.keychain_read_failed", [("service", .Str(service.clone())), ("error", .Str(failure))])
+                .None
+            },
+        }
+    }
+    fn write(store: CredentialStore, credentials: blood_meridian.routing.Js) -> bool {
+        match store.backend {
+            .File { path } => write_credentials_file(path, credentials),
+            .Keychain { service, access } => {
+                let value = keychain_value(credentials, encoding_get(encodings, service))
+                match run_security(access.security, security_add_args(service, access, value)) {
+                    .Ok(_) => true,
+                    .Err(e) => {
+                        // Only non-secret metadata: the arguments carry the credential.
+                        let code: blood_meridian.routing.Js = match e.1 {
+                            .Some(c) => .Num(c.to_f64()),
+                            .None => .Null,
+                        }
+                        let fields: Vec<(str, blood_meridian.routing.Js)> = [("service", .Str(service.clone())), ("reason", .Str("command_failed"))]
+                        if e.1.is_some() {
+                            fields.push(("exitCode", code))
+                        }
+                        AuthLog.debug("token_refresh.keychain_write_failed", .Obj(fields))
+                        false
+                    },
+                }
+            },
+        }
+    }
+}
+
+// --- An in-memory store for tests ------------------------------------------
+
+/// Steers [[CredentialIo.Memory]].
+pub service CredentialMemoryControl {
+    /// Sets the stored text (`.None` removes it).
+    fn put(key: str, text: Option<str>);
+    fn stored(key: str) -> Option<str>;
+    fn fail_reads(on: bool);
+    fn fail_writes(on: bool);
+    fn read_count() -> u64;
+    fn write_count() -> u64;
+}
+
+priv struct MemoryStores {
+    texts: Map<str, str>
+    fail_reads: bool
+    fail_writes: bool
+    reads: u64
+    writes: u64
+}
+
+priv fn memory_key(store: CredentialStore) -> str {
+    store.refresh_key.clone() ?? ""
+}
+
+priv fn memory_read(s: view std.sync.Shared<std.sync.Mutex<MemoryStores>>, key: str) -> Option<blood_meridian.routing.Js> {
+    std.sync.Shared.with_mutex(s) { st =>
+        st.reads += 1
+        if st.fail_reads {
+            return .None
+        }
+        let .Some(t) = st.texts.lookup(key) else { return .None }
+        match js_parse_opt(t) {
+            .Some(v) => if v is .Null { .None } else { .Some(v) },
+            .None => .None,
+        }
+    }
+}
+
+priv fn memory_write(s: view std.sync.Shared<std.sync.Mutex<MemoryStores>>, key: str, text: str) -> bool {
+    std.sync.Shared.with_mutex(s) { st =>
+        st.writes += 1
+        if st.fail_writes {
+            return false
+        }
+        st.texts.insert(key.clone(), text.clone())
+        true
+    }
+}
+
+/// Credentials held in memory, keyed by `refreshKey`, stored as the exact
+/// text a real store would hold.
+pub layer CredentialIo.Memory: CredentialIo, CredentialMemoryControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryStores>> =
+        std.sync.Shared.new_mutex<MemoryStores>(MemoryStores { texts: Map.new(), fail_reads: false, fail_writes: false, reads: 0, writes: 0 })
+    fn read(store: CredentialStore) -> Option<blood_meridian.routing.Js> {
+        memory_read(state, memory_key(store))
+    }
+    fn write(store: CredentialStore, credentials: blood_meridian.routing.Js) -> bool {
+        memory_write(state, memory_key(store), serialize_credentials(credentials))
+    }
+    fn put(key: str, text: Option<str>) {
+        std.sync.Shared.with_mutex(state) { st =>
+            match text {
+                .Some(t) => st.texts.insert(key.clone(), t.clone()),
+                .None => {
+                    let _ = st.texts.remove(key)
+                },
+            }
+        }
+    }
+    fn stored(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex(state) { st => st.texts.lookup(key) }
+    }
+    fn fail_reads(on: bool) {
+        std.sync.Shared.with_mutex(state) { st => st.fail_reads = on }
+    }
+    fn fail_writes(on: bool) {
+        std.sync.Shared.with_mutex(state) { st => st.fail_writes = on }
+    }
+    fn read_count() -> u64 {
+        std.sync.Shared.with_mutex(state) { st => st.reads }
+    }
+    fn write_count() -> u64 {
+        std.sync.Shared.with_mutex(state) { st => st.writes }
+    }
+}
+
+// --- The credential object -------------------------------------------------
+
+/// `credentials?.claudeAiOauth` when it is an object.
+pub fn oauth_of(credentials: Option<blood_meridian.routing.Js>) -> Option<blood_meridian.routing.Js> {
+    let .Some(c) = credentials else { return .None }
+    let .Some(o) = blood_meridian.routing.Js.get(c, "claudeAiOauth") else { return .None }
+    if o is .Obj(_) { .Some(o) } else { .None }
+}
+
+/// `oauth?.[key]`.
+pub fn oauth_field(credentials: Option<blood_meridian.routing.Js>, key: str) -> Option<blood_meridian.routing.Js> {
+    let .Some(o) = oauth_of(credentials) else { return .None }
+    blood_meridian.routing.Js.get(o, key)
+}
+
+/// `oauth?.[key]` when it is a string.
+pub fn oauth_str(credentials: Option<blood_meridian.routing.Js>, key: str) -> Option<str> {
+    blood_meridian.routing.Js.str_of(oauth_field(credentials, key))
+}
+
+/// `oauth?.[key]` when it is a number.
+pub fn oauth_num(credentials: Option<blood_meridian.routing.Js>, key: str) -> Option<f64> {
+    blood_meridian.routing.Js.num_of(oauth_field(credentials, key))
+}
+
+/// Replaces `claudeAiOauth` with `oauth`, keeping its position.
+pub fn with_oauth(credentials: blood_meridian.routing.Js, oauth: blood_meridian.routing.Js) -> blood_meridian.routing.Js {
+    let .Obj(fields) = credentials else { return .Obj([("claudeAiOauth", oauth.clone())]) }
+    let next = fields.clone()
+    blood_meridian.routing.js_set(mut next, "claudeAiOauth", oauth.clone())
+    .Obj(next)
+}
+
+/// The fields of an object value (empty for anything else).
+pub fn obj_fields(v: Option<blood_meridian.routing.Js>) -> Vec<(str, blood_meridian.routing.Js)> {
+    if v is .Some(j) && j is .Obj(fs) {
+        return fs.clone()
+    }
+    []
+}
+
+/// The non-secret text of a `refuseCredentialWrite` (credentialsMode.ts:69).
+pub fn refused_write_line(operation: str, target: str) -> str {
+    "[PROXY] REFUSED credential write ($operation → $target): MERIDIAN_CREDENTIALS_READONLY is set, so this instance must not modify credentials. If this is unexpected, the calling code path is missing a read-only guard."
+}
+
+/// `refuseCredentialWrite`: printed to stderr, and `false`.
+pub fn refuse_credential_write(operation: str, target: str) -> bool needs { AuthLog } {
+    AuthLog.err(refused_write_line(operation, target))
+    false
+}
+
+/// The `logCredentialsModeBanner` line (credentialsMode.ts:93).
+pub const CREDENTIALS_READONLY_BANNER: str = "[PROXY] CREDENTIALS READ-ONLY MODE (MERIDIAN_CREDENTIALS_READONLY): this instance will not refresh or write OAuth credentials. Token rotation is another instance's job; credentials are re-read from disk."
+
+// --- Snapshots and account facts ------------------------------------------
+
+/// `validStoredExpiry` (tokenRefresh.ts:312).
+pub fn valid_stored_expiry(v: Option<blood_meridian.routing.Js>) -> Option<f64> {
+    let .Some(n) = blood_meridian.routing.Js.num_of(v) else { return .None }
+    if n.is_finite() && n > 0.0 && n <= 8.64e15 { .Some(n) } else { .None }
+}
+
+/// `StoredCredentialSnapshot` (tokenRefresh.ts:304).
+@derive(Eq, Show)
+pub struct StoredCredentialSnapshot {
+    pub presence: blood_meridian.routing.Presence
+    pub refresh_token_expires_at: Option<f64> = .None
+    pub access_token_expires_at: Option<f64> = .None
+    pub refresh_token_id: Option<str> = .None
+}
+
+/// `readStoredCredentialSnapshot` (tokenRefresh.ts:317): `unknown` for a
+/// read that failed (never `absent`), `absent` only for a credential read
+/// without an access token.
+pub fn snapshot_of(credentials: Option<blood_meridian.routing.Js>) -> StoredCredentialSnapshot {
+    let .Some(_) = credentials else { return StoredCredentialSnapshot { presence: .Unknown } }
+    let access = oauth_str(credentials, "accessToken")
+    let present = access is .Some(a) && !a.is_empty()
+    StoredCredentialSnapshot {
+        presence: if present { .Present } else { .Absent },
+        refresh_token_expires_at: valid_stored_expiry(oauth_field(credentials, "refreshTokenExpiresAt")),
+        access_token_expires_at: valid_stored_expiry(oauth_field(credentials, "expiresAt")),
+        refresh_token_id: blood_meridian.routing.refresh_token_id(oauth_str(credentials, "refreshToken")),
+    }
+}
+
+pub fn read_stored_credential_snapshot(store: CredentialStore) -> StoredCredentialSnapshot needs { CredentialIo } {
+    snapshot_of(CredentialIo.read(store))
+}
+
+/// `DEFAULT_RENEWAL_WARN_DAYS` (tokenRefresh.ts:619).
+pub const DEFAULT_RENEWAL_WARN_DAYS: f64 = 3.0
+
+/// `AuthRenewalStatus` (tokenRefresh.ts:636).
+@derive(Eq, Show)
+pub struct AuthRenewalStatus {
+    pub refresh_token_expires_at: Option<f64> = .None
+    pub days_until_renewal: Option<f64> = .None
+    pub renewal_required_soon: bool = false
+}
+
+/// `renewalStatusFor` (tokenRefresh.ts:795): whole days, rounded up as the
+/// CLI's own warning counts them. An unknown deadline never warns.
+pub fn renewal_status_for(refresh_token_expires_at: Option<f64>, warn_days: f64, now: f64) -> AuthRenewalStatus {
+    let .Some(at) = refresh_token_expires_at else { return AuthRenewalStatus {} }
+    if at == 0.0 || at.is_nan() {
+        return AuthRenewalStatus {}
+    }
+    let days = ((at - now) / 86_400_000.0).ceil()
+    AuthRenewalStatus {
+        refresh_token_expires_at: .Some(at),
+        days_until_renewal: .Some(days),
+        renewal_required_soon: days <= warn_days,
+    }
+}
+
+/// `CREDENTIAL_FACTS_TTL_MS` (tokenRefresh.ts:668).
+pub const CREDENTIAL_FACTS_TTL_MS: f64 = 300_000.0
+
+/// `StoredCredentialFacts` (tokenRefresh.ts:676): the fields that describe
+/// the account rather than the access token. Values are kept as read.
+@derive(Eq, Show)
+pub struct CredentialFacts {
+    pub refresh_token_expires_at: Option<blood_meridian.routing.Js> = .None
+    pub subscription_type: Option<blood_meridian.routing.Js> = .None
+    pub rate_limit_tier: Option<blood_meridian.routing.Js> = .None
+    pub seat_tier: Option<blood_meridian.routing.Js> = .None
+}
+
+@derive(Eq, Show)
+priv struct CachedFacts {
+    value: CredentialFacts
+    at: f64
+}
+
+/// The facts cache and the write versions that keep a stale read out of it
+/// (tokenRefresh.ts:683-703).
+@derive(Eq, Show)
+pub struct FactsCache {
+    priv cache: Vec<(str, CachedFacts)> = []
+    priv versions: Vec<(str, u64)> = []
+    priv generation: u64 = 0
+}
+
+pub fn FactsCache.new() -> FactsCache {
+    FactsCache {}
+}
+
+priv fn version_of(c: FactsCache, key: str) -> u64 {
+    for v in c.versions {
+        if v.0 == key {
+            return v.1
+        }
+    }
+    0
+}
+
+/// `invalidateCredentialFacts` (tokenRefresh.ts:690): after a write.
+pub fn FactsCache.invalidate(mut c: FactsCache, key: Option<str>) {
+    let .Some(k) = key else { return }
+    let next = version_of(c, k) + 1
+    let found = false
+    for v in mut c.versions {
+        if v.0 == k {
+            v.1 = next
+            found = true
+        }
+    }
+    if !found {
+        c.versions.push((k.clone(), next))
+    }
+    c.cache.retain { e => e.0 != k }
+}
+
+/// `resetAuthRenewalCache` (tokenRefresh.ts:698): after a re-login.
+pub fn FactsCache.reset(mut c: FactsCache) {
+    c.generation += 1
+    c.versions.clear()
+    c.cache.clear()
+}
+
+/// `readCredentialFacts` (tokenRefresh.ts:716): one read per store per five
+/// minutes. A store without a `refreshKey` is never cached, and a failed
+/// read is never cached.
+pub fn read_credential_facts(store: CredentialStore, mut cache: FactsCache) -> CredentialFacts needs { CredentialIo, AuthClock } {
+    if store.refresh_key is .Some(k) {
+        for e in cache.cache {
+            if e.0 == k && AuthClock.now_ms() - e.1.at < CREDENTIAL_FACTS_TTL_MS {
+                return e.1.value.clone()
+            }
+        }
+    }
+    let credentials = CredentialIo.read(store)
+    let value = CredentialFacts {
+        refresh_token_expires_at: oauth_field(credentials, "refreshTokenExpiresAt"),
+        subscription_type: oauth_field(credentials, "subscriptionType"),
+        rate_limit_tier: oauth_field(credentials, "rateLimitTier"),
+        seat_tier: oauth_field(credentials, "seatTier"),
+    }
+    if store.refresh_key is .Some(k) {
+        cache.cache.retain { e => e.0 != k }
+        cache.cache.push((k.clone(), CachedFacts { value: value.clone(), at: AuthClock.now_ms() }))
+    }
+    value
+}
+
+/// `StoredPlanFields` (tokenRefresh.ts:765): only truthy values, as strings.
+@derive(Eq, Show)
+pub struct StoredPlanFields {
+    pub subscription_type: Option<str> = .None
+    pub rate_limit_tier: Option<str> = .None
+    pub seat_tier: Option<str> = .None
+}
+
+priv fn truthy_str(v: Option<blood_meridian.routing.Js>) -> Option<str> {
+    if v is .Some(j) && j is .Str(s) && !s.is_empty() {
+        return .Some(s.clone())
+    }
+    .None
+}
+
+/// `getStoredPlanFields` (tokenRefresh.ts:771).
+pub fn stored_plan_fields(store: CredentialStore, mut cache: FactsCache) -> StoredPlanFields needs { CredentialIo, AuthClock } {
+    let f = read_credential_facts(store, mut cache)
+    StoredPlanFields {
+        subscription_type: truthy_str(f.subscription_type),
+        rate_limit_tier: truthy_str(f.rate_limit_tier),
+        seat_tier: truthy_str(f.seat_tier),
+    }
+}
+
+/// `getAuthRenewalStatus` (tokenRefresh.ts:783): the read is cached, the
+/// day count is not.
+pub fn auth_renewal_status(store: CredentialStore, warn_days: f64, mut cache: FactsCache) -> AuthRenewalStatus needs { CredentialIo, AuthClock } {
+    let f = read_credential_facts(store, mut cache)
+    let deadline: Option<f64> = match f.refresh_token_expires_at {
+        .Some(.Num(n)) => .Some(n),
+        _ => .None,
+    }
+    renewal_status_for(deadline, warn_days, AuthClock.now_ms())
+}

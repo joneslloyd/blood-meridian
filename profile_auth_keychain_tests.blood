@@ -1,0 +1,81 @@
+namespace blood_meridian.auth
+
+// The Keychain backend against a real, throwaway keychain file. Every
+// `security` call names that file explicitly; it is never added to the
+// search list or made the default, and it is deleted (as a file) at the
+// end. Nothing here reads or lists any other keychain.
+
+priv fn run_ok(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    out.is_some()
+}
+
+test "the Keychain store reads and writes a throwaway keychain, keeping hex encoding" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    provide { std.sys.Host, AuthLog.Capture, CredentialIo.Live } {
+        let t = std.test.TempDir.with_prefix("p6b-keychain")?
+        defer std.test.TempDir.close_quiet(move t)
+        let kc = std.path.join(t.path(), "test.keychain-db")
+        assert run_ok("/usr/bin/security", ["create-keychain", "-p", "throwaway-pw", kc.clone()])
+        let access = KeychainAccess { account: "p6b-test-account", keychain: .Some(kc.clone()) }
+        let service = config_dir_to_keychain_service("/tmp/p6b-profile", "/home/test", "/")
+        let store = keychain_store(service, access)
+
+        // Nothing stored yet: a failed read, logged, never "absent".
+        assert CredentialIo.read(store).is_none()
+        assert captured_events() == ["token_refresh.keychain_read_failed"]
+
+        // Claude Code's hex form: read as hex, written back as hex.
+        let json = "{\"claudeAiOauth\":{\"accessToken\":\"synthetic-at\",\"refreshToken\":\"synthetic-rt\",\"expiresAt\":1}}"
+        assert run_ok("/usr/bin/security", security_add_args(service, access, hex_of(json)))
+        let read = CredentialIo.read(store)
+        assert oauth_str(read, "accessToken") == .Some("synthetic-at")
+        let next = with_oauth(read ?? .Null, .Obj([("accessToken", .Str("synthetic-at-2")), ("refreshToken", .Str("synthetic-rt")), ("expiresAt", .Num(2.0))]))
+        assert CredentialIo.write(store, next)
+        let cmd = std.sys.command("/usr/bin/security")
+        for a in security_find_args(service, access) {
+            std.sys.arg(mut cmd, a)
+        }
+        let raw = std.sys.Process.run(cmd)?.stdout
+        assert blood_meridian.config.js_trim(raw) == hex_of("{\"claudeAiOauth\":{\"accessToken\":\"synthetic-at-2\",\"refreshToken\":\"synthetic-rt\",\"expiresAt\":2}}")
+
+        // A raw-JSON value stays raw JSON.
+        let plain_service = "$KEYCHAIN_SERVICE-plain-test"
+        let plain = keychain_store(plain_service, access)
+        assert run_ok("/usr/bin/security", security_add_args(plain_service, access, json))
+        assert CredentialIo.write(plain, CredentialIo.read(plain) ?? .Null)
+        let cmd2 = std.sys.command("/usr/bin/security")
+        for a in security_find_args(plain_service, access) {
+            std.sys.arg(mut cmd2, a)
+        }
+        assert blood_meridian.config.js_trim(std.sys.Process.run(cmd2)?.stdout) == json
+
+        std.sys.Fs.remove(kc)?
+    }
+}
+
+test "service names and arguments match upstream" {
+    assert config_dir_to_keychain_service("/home/u/.claude", "/home/u", "/") == "Claude Code-credentials"
+    assert config_dir_to_keychain_service("/home/u/.claude/", "/home/u", "/") == "Claude Code-credentials"
+    let s = config_dir_to_keychain_service("/tmp/p6b-profile", "/home/u", "/")
+    assert s == "Claude Code-credentials-${blood_meridian.session.sha256_hex("/tmp/p6b-profile")[0..8]}"
+    assert config_dir_to_keychain_service("rel", "/home/u", "/work") == "Claude Code-credentials-${blood_meridian.session.sha256_hex("/work/rel")[0..8]}"
+    let a = KeychainAccess { account: "u" }
+    assert security_find_args("svc", a) == ["find-generic-password", "-s", "svc", "-a", "u", "-w"]
+    assert security_add_args("svc", a, "v") == ["add-generic-password", "-U", "-s", "svc", "-a", "u", "-w", "v"]
+    let p = CredentialPlatform { darwin: true, home: "/home/u", cwd: "/", keychain: a.clone() }
+    assert platform_credential_store(p, .None).refresh_key == .Some("keychain:Claude Code-credentials")
+    let linux = CredentialPlatform { darwin: false, home: "/home/u", cwd: "/", keychain: a }
+    assert platform_credential_store(linux, .None).refresh_key == .Some("file:/home/u/.claude/.credentials.json")
+    assert platform_credential_store(linux, .Some("/p/x")).refresh_key == .Some("file:/p/x/.credentials.json")
+    assert parse_keychain_value("  {\"a\":1}\n") == .Some((.Obj([("a", .Num(1.0))]), false))
+    assert parse_keychain_value(hex_of("{\"a\":1}")) == .Some((.Obj([("a", .Num(1.0))]), true))
+    assert parse_keychain_value("zz").is_none()
+}

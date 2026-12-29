@@ -1,0 +1,216 @@
+namespace blood_meridian.auth
+
+// The network and file half of src/proxy/organizationName.ts: reading the
+// account behind a profile from `/api/oauth/profile`, keeping it in
+// organizations.json, and the retry floor that stops a dead endpoint being
+// asked once per poll. The record format and the lookup extraction are
+// P6a's (profile_plan.blood).
+
+/// `organizationsFile()` (organizationName.ts:46).
+pub fn organizations_file(config_dir: str) -> str {
+    std.path.join(config_dir, "organizations.json")
+}
+
+/// `organizationNames()` (organizationName.ts:194): every record; missing
+/// or unreadable is empty.
+pub fn organization_names(config_dir: str) -> Vec<(str, blood_meridian.routing.OrganizationRecord)> needs { std.sys.Fs } {
+    let text = blood_meridian.routing.read_optional(organizations_file(config_dir)) catch {
+        std.sys.IoError { .. } => { return [] },
+        std.Malformed { .. } => { return [] },
+    }
+    blood_meridian.routing.organizations_from(text)
+}
+
+/// The temporary file `rememberOrganization` writes beside the target
+/// (`${file}.${pid}.${Date.now()}.tmp`).
+pub fn organizations_temp_file(file: str, pid: u64, now: f64) -> str {
+    "$file.$pid.${blood_meridian.config.js_number_string(now)}.tmp"
+}
+
+/// `rememberOrganization` (organizationName.ts:204): merged into the file
+/// through a temporary (mode 0600, exclusive) renamed over it. A failure
+/// is a warning, never an error.
+pub fn remember_organization(config_dir: str, profile_id: str, lookup: blood_meridian.routing.OrganizationLookup, credential_mark: Option<f64>, pid: u64) needs { std.sys.Fs, AuthClock, AuthLog } {
+    let file = organizations_file(config_dir)
+    let now = AuthClock.now_ms()
+    let text = blood_meridian.routing.remember_organization_text(organization_names(config_dir), profile_id, lookup, credential_mark, now)
+    let temporary = organizations_temp_file(file, pid, now)
+    let failure = write_through_temp(file, temporary, text)
+    if failure is .Some(m) {
+        AuthLog.err("[meridian] Failed to write $file: $m")
+        if (try std.sys.Fs.remove(temporary)).is_err() && (std.sys.Fs.exists(temporary) ?? false) {
+            AuthLog.err("[meridian] Failed to remove $temporary: EACCES: permission denied, unlink '$temporary'")
+        }
+    }
+}
+
+priv fn write_through_temp(file: str, temporary: str, text: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.parent(file) ?? "."
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { path, .. } => { return .Some("EACCES: permission denied, mkdir '$path'") },
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, 0o600) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Exists {
+                return .Some("EEXIST: file already exists, open '$temporary'")
+            }
+            return .Some("EACCES: permission denied, open '$temporary'")
+        },
+    }
+    let wrote = (try std.sys.Fs.write_all(fd, std.bytes.of_str(text))).is_ok()
+    std.sys.Fs.close(move fd) ?? ()
+    if !wrote {
+        return .Some("EIO: i/o error, write")
+    }
+    std.sys.Fs.rename(temporary, file) catch {
+        std.sys.IoError { .. } => { return .Some("EACCES: permission denied, rename '$temporary' -> '$file'") },
+    }
+    .None
+}
+
+/// `FetchedOrganization` (organizationName.ts:229).
+@derive(Eq, Show)
+pub struct FetchedOrganization {
+    pub lookup: blood_meridian.routing.OrganizationLookup
+    /// The access token's expiry when the read was made.
+    pub credential_mark: Option<f64>
+}
+
+/// The profile request the organization lookup makes (organizationName.ts:252).
+pub fn organization_request(token: str, endpoints: AuthEndpoints) -> NetRequest {
+    NetRequest {
+        method: "GET",
+        url: endpoints.profile_url.clone(),
+        headers: [("Authorization", "Bearer $token"), ("Accept", "application/json"), ("Cache-Control", "no-cache")],
+        timeout_ms: 10_000,
+    }
+}
+
+/// `fetchOrganization` (organizationName.ts:240): best effort, never
+/// fails. `on_credential` receives the credential mark of the token read
+/// (written to `mark`), before the request is made.
+pub fn fetch_organization(store: CredentialStore, endpoints: AuthEndpoints, mut mark: Option<Option<f64>>) -> Option<FetchedOrganization> needs { AuthNet, AuthLog, CredentialIo } {
+    let credentials = CredentialIo.read(store)
+    let token = blood_meridian.routing.Js.str_of(oauth_field(credentials, "accessToken"))
+    let .Some(t) = token else { return .None }
+    if t.is_empty() {
+        return .None
+    }
+    let credential_mark: Option<f64> = match oauth_num(credentials, "expiresAt") {
+        .Some(n) if n.is_finite() => .Some(n),
+        _ => .None,
+    }
+    mark = .Some(credential_mark)
+    let response = AuthNet.send(organization_request(t, endpoints)) catch {
+        NetError { message } => {
+            claude_log("organization.lookup_failed", [("error", .Str(message.clone()))])
+            return .None
+        },
+    }
+    if !response.ok() {
+        claude_log("organization.bad_response", [("status", .Num(response.status.to_f64()))])
+        return .None
+    }
+    let body = blood_meridian.routing.js_parse(response.body) catch {
+        blood_meridian.routing.JsonSyntaxError { message } => {
+            claude_log("organization.lookup_failed", [("error", .Str(message.clone()))])
+            return .None
+        },
+    }
+    .Some(FetchedOrganization { lookup: blood_meridian.routing.extract_organization_lookup(body), credential_mark })
+}
+
+/// The module state of organizationName.ts:282-294.
+@derive(Eq, Show)
+pub struct OrganizationLookupState {
+    /// `enableOrganizationLookup()` (armed by the CLI at startup).
+    pub enabled: bool = false
+    priv last_attempt_at: Vec<(str, f64)> = []
+    priv last_attempt_mark: Vec<(str, Option<f64>)> = []
+    priv due: Vec<(str, Option<CredentialStore>, Option<str>)> = []
+}
+
+/// `RefreshOrganizationOpts` (organizationName.ts:296).
+@derive(Eq, Show)
+pub struct RefreshOrganizationOptions {
+    pub claude_config_dir: Option<str> = .None
+    pub store: Option<CredentialStore> = .None
+    pub retry_after_ms: Option<f64> = .None
+    /// `.None` is `undefined`; `.Some(.None)` is an explicit `null`.
+    pub credential_mark: Option<Option<f64>> = .None
+}
+
+/// `lookUpAndRemember` (organizationName.ts:309).
+pub fn look_up_and_remember(profile_id: str, opts: RefreshOrganizationOptions, cfg: AuthConfig, mut st: OrganizationLookupState, pid: u64) -> Option<blood_meridian.routing.OrganizationRecord> needs { AuthNet, AuthLog, AuthClock, CredentialIo, std.sys.Fs } {
+    let store = opts.store.clone() ?? cfg.store(opts.claude_config_dir)
+    let mark: Option<Option<f64>> = .None
+    let found = fetch_organization(store, cfg.endpoints, mut mark)
+    if mark is .Some(m) {
+        kv_put(mut st.last_attempt_mark, profile_id, m)
+    }
+    let .Some(f) = found else { return .None }
+    if f.lookup.name.is_none() && f.lookup.account_uuid.is_none() {
+        return .None
+    }
+    remember_organization(cfg.config_dir, profile_id, f.lookup, f.credential_mark, pid)
+    claude_log("organization.discovered", [
+        ("profile", .Str(profile_id.clone())),
+        ("nameLength", .Num(match f.lookup.name {
+            .Some(n) => blood_meridian.routing.utf16_len(n).to_f64(),
+            .None => 0.0,
+        })),
+        ("accountKnown", .Bool(f.lookup.account_uuid.is_some())),
+        ("organizationKnown", .Bool(f.lookup.organization_uuid.is_some())),
+    ])
+    kv_get(organization_names(cfg.config_dir), profile_id)
+}
+
+/// `refreshOrganizationNameSoon` (organizationName.ts:328): decides whether
+/// a background lookup starts now; when it does, the lookup is queued for
+/// [[run_due_organization_lookups]] and `true` is answered.
+pub fn refresh_organization_name_soon(profile_id: str, opts: RefreshOrganizationOptions, mut st: OrganizationLookupState, now: f64) -> bool {
+    if !st.enabled && opts.store.is_none() {
+        return false
+    }
+    for d in st.due {
+        if d.0 == profile_id {
+            return false
+        }
+    }
+    let last = kv_get(st.last_attempt_at, profile_id)
+    let new_credential = match opts.credential_mark {
+        .Some(.Some(m)) => kv_get(st.last_attempt_mark, profile_id) != .Some(.Some(m)),
+        _ => false,
+    }
+    let floor = opts.retry_after_ms ?? blood_meridian.routing.ORGANIZATION_RETRY_AFTER_MS
+    if !new_credential && last is .Some(l) && now - l < floor {
+        return false
+    }
+    kv_put(mut st.last_attempt_at, profile_id, now)
+    if opts.credential_mark is .Some(m) {
+        kv_put(mut st.last_attempt_mark, profile_id, m)
+    }
+    st.due.push((profile_id.clone(), opts.store.clone(), opts.claude_config_dir.clone()))
+    true
+}
+
+/// Runs the lookups [[refresh_organization_name_soon]] started, in order
+/// (the background half of it).
+pub fn run_due_organization_lookups(cfg: AuthConfig, mut st: OrganizationLookupState, pid: u64) needs { AuthNet, AuthLog, AuthClock, CredentialIo, std.sys.Fs } {
+    while !st.due.is_empty() {
+        let next = st.due[0].clone()
+        let opts = RefreshOrganizationOptions { store: next.1.clone(), claude_config_dir: next.2.clone() }
+        let _ = look_up_and_remember(next.0, opts, cfg, mut st, pid)
+        let _ = try st.due.remove(0)
+    }
+}
+
+/// `refreshOrganizationNow` (organizationName.ts:353): reads now and waits,
+/// ignoring the retry floor.
+pub fn refresh_organization_now(profile_id: str, opts: RefreshOrganizationOptions, cfg: AuthConfig, mut st: OrganizationLookupState, pid: u64) -> Option<blood_meridian.routing.OrganizationRecord> needs { AuthNet, AuthLog, AuthClock, CredentialIo, std.sys.Fs } {
+    if !st.enabled && opts.store.is_none() {
+        return .None
+    }
+    kv_put(mut st.last_attempt_at, profile_id, AuthClock.now_ms())
+    look_up_and_remember(profile_id, opts, cfg, mut st, pid)
+}
