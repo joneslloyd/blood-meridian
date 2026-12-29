@@ -1,0 +1,56 @@
+{
+  "note": "Plugin host parity scenarios. tools/goldens/plugin-host/ref.ts runs them through upstream's loader and pipeline into golden.json; plugin_host_tests.blood runs them through Blood Meridian and the JavaScript plugin host.",
+  "scenarios": [
+    {
+      "name": "main",
+      "plugins": [
+        { "path": "system-prompt.mjs", "enabled": true },
+        { "path": "every-hook.mjs", "enabled": true },
+        { "path": "scoped.mjs", "enabled": true },
+        { "path": "throws.mjs", "enabled": true },
+        { "path": "slow.mjs", "enabled": true },
+        { "path": "logs.mjs", "enabled": true },
+        { "path": "named.mjs", "enabled": true },
+        { "path": "typed.ts", "enabled": true },
+        { "path": "multi.cjs", "enabled": true },
+        { "path": "bad-not-object.mjs", "enabled": true },
+        { "path": "bad-no-name.mjs", "enabled": true },
+        { "path": "bad-hook.mjs", "enabled": true },
+        { "path": "syntax-error.mjs", "enabled": true },
+        { "path": "async-hook.mjs", "enabled": false }
+      ],
+      "steps": [
+        { "hook": "onRequest", "adapter": "opencode", "request": { "body": { "model": "claude-sonnet-4-5", "messages": [{ "role": "user", "content": "hello" }], "marker": "m1", "stream": true }, "headers": [["x-test", "42"], ["content-type", "application/json"]], "model": "sonnet", "system": "You are a helpful assistant.", "workingDirectory": "/work/project" } },
+        { "hook": "onRequest", "adapter": "pi", "request": { "body": { "model": "claude-opus-4-1", "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }], "marker": "m2", "tools": [{ "name": "read", "input_schema": { "type": "object" } }] }, "headers": [["x-test", "pi"]], "model": "opus", "system": null, "workingDirectory": "/work/pi" } },
+        { "hook": "onRequest", "adapter": "crush", "request": { "body": { "messages": [{ "role": "user", "content": "x" }], "marker": "m3" }, "headers": [], "model": "haiku", "system": "Crush prompt", "workingDirectory": "/w" } },
+        { "hook": "onSession", "adapter": "opencode", "session": { "adapter": "opencode", "lineage": "diverged", "reason": "modified-history", "sessionKey": "sess-1", "storedCount": 4, "incomingCount": 5, "prefixOverlap": 3, "mismatch": { "index": 3, "storedDigest": "aa", "incomingDigest": "bb", "incomingShape": { "role": "user", "blocks": "text", "bytes": 12 } } } },
+        { "hook": "onSession", "adapter": "pi", "session": { "adapter": "pi", "lineage": "continuation", "incomingCount": 2 } },
+        { "hook": "onResponse", "adapter": "opencode", "response": { "adapter": "opencode", "content": [{ "type": "text", "text": "hi" }], "usage": { "input_tokens": 3, "output_tokens": 1 }, "metadata": {} } },
+        { "hook": "onTelemetry", "adapter": "opencode", "telemetry": { "adapter": "opencode", "model": "sonnet", "requestId": "req-1", "durationMs": 12.5, "inputTokens": 100, "outputTokens": 20, "cacheReadTokens": 80, "cacheCreationTokens": 0, "cacheHitRate": 0.8 } }
+      ]
+    },
+    {
+      "name": "async",
+      "plugins": [
+        { "path": "system-prompt.mjs", "enabled": true },
+        { "path": "async-hook.mjs", "enabled": true },
+        { "path": "after-async.mjs", "enabled": true }
+      ],
+      "steps": [
+        { "hook": "onRequest", "adapter": "opencode", "request": { "body": { "messages": [{ "role": "user", "content": "hello" }] }, "headers": [], "model": "sonnet", "system": "S", "workingDirectory": "/w" } },
+        { "hook": "onSession", "adapter": "opencode", "session": { "adapter": "opencode", "lineage": "undo", "incomingCount": 1 } }
+      ]
+    },
+    {
+      "name": "undefined",
+      "plugins": [
+        { "path": "undefined-return.mjs", "enabled": true },
+        { "path": "reads-system.mjs", "enabled": true },
+        { "path": "system-prompt.mjs", "enabled": true }
+      ],
+      "steps": [
+        { "hook": "onRequest", "adapter": "pi", "request": { "body": { "messages": [{ "role": "user", "content": "hello" }] }, "headers": [], "model": "sonnet", "system": "S", "workingDirectory": "/w" } }
+      ]
+    }
+  ]
+}

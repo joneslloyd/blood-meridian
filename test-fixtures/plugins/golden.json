@@ -1,0 +1,178 @@
+{
+  "runtime": "bun 1.4.2",
+  "upstream": "1.101.0",
+  "scenarios": [
+    {
+      "name": "main",
+      "loadedLine": "[PROXY] Plugins loaded: 9 active, 1 disabled, 6 errors",
+      "loadLogs": {
+        "failures": [],
+        "stderr": [],
+        "stdout": []
+      },
+      "list": "{\"plugins\":[{\"name\":\"system-prompt\",\"description\":\"Appends a line to the system prompt\",\"version\":\"1.0.0\",\"hooks\":[\"onRequest\"],\"status\":\"active\",\"path\":\"<FIXTURES>/system-prompt.mjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":3,\"errors\":0,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\"}},{\"name\":\"every-hook\",\"version\":\"2.1.0\",\"adapters\":[\"opencode\",\"pi\"],\"hooks\":[\"onRequest\",\"onResponse\",\"onTelemetry\",\"onSession\",\"onToolUse\",\"onToolResult\",\"onError\"],\"status\":\"active\",\"path\":\"<FIXTURES>/every-hook.mjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":2,\"errors\":0,\"totalMs\":\"<ms>\"},\"onSession\":{\"invocations\":2,\"errors\":0,\"totalMs\":\"<ms>\"},\"onResponse\":{\"invocations\":1,\"errors\":0,\"totalMs\":\"<ms>\"},\"onTelemetry\":{\"invocations\":1,\"errors\":0,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\"}},{\"name\":\"scoped\",\"adapters\":[\"pi\"],\"hooks\":[\"onRequest\"],\"status\":\"active\",\"path\":\"<FIXTURES>/scoped.mjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":1,\"errors\":0,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\"}},{\"name\":\"throws\",\"hooks\":[\"onRequest\",\"onSession\"],\"status\":\"active\",\"path\":\"<FIXTURES>/throws.mjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":0,\"errors\":3,\"totalMs\":\"<ms>\"},\"onSession\":{\"invocations\":0,\"errors\":2,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\",\"lastError\":{\"hook\":\"onSession\",\"message\":\"plain string from onSession\",\"at\":\"<now>\"}}},{\"name\":\"slow\",\"hooks\":[\"onRequest\"],\"status\":\"active\",\"path\":\"<FIXTURES>/slow.mjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":3,\"errors\":0,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\"}},{\"name\":\"logs\",\"hooks\":[\"onRequest\"],\"status\":\"active\",\"path\":\"<FIXTURES>/logs.mjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":3,\"errors\":0,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\"}},{\"name\":\"named\",\"description\":\"Named exports only\",\"hooks\":[\"onSession\"],\"status\":\"active\",\"path\":\"<FIXTURES>/named.mjs\",\"stats\":{\"hooks\":{\"onSession\":{\"invocations\":2,\"errors\":0,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\"}},{\"name\":\"typed\",\"hooks\":[\"onRequest\"],\"status\":\"active\",\"path\":\"<FIXTURES>/typed.ts\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":3,\"errors\":0,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\"}},{\"name\":\"multi-a\",\"hooks\":[\"onRequest\"],\"status\":\"active\",\"path\":\"<FIXTURES>/multi.cjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":3,\"errors\":0,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\"}},{\"name\":\"<FIXTURES>/multi.cjs\",\"hooks\":[],\"status\":\"error\",\"path\":\"<FIXTURES>/multi.cjs\",\"error\":\"Plugin must have a name: string property\"},{\"name\":\"system-prompt\",\"hooks\":[\"onRequest\"],\"status\":\"error\",\"path\":\"<FIXTURES>/multi.cjs\",\"error\":\"Skipped: duplicate plugin name \\\"system-prompt\\\"\"},{\"name\":\"<FIXTURES>/bad-not-object.mjs\",\"hooks\":[],\"status\":\"error\",\"path\":\"<FIXTURES>/bad-not-object.mjs\",\"error\":\"Plugin must export an object\"},{\"name\":\"<FIXTURES>/bad-no-name.mjs\",\"hooks\":[],\"status\":\"error\",\"path\":\"<FIXTURES>/bad-no-name.mjs\",\"error\":\"Plugin must have a name: string property\"},{\"name\":\"<FIXTURES>/bad-hook.mjs\",\"hooks\":[],\"status\":\"error\",\"path\":\"<FIXTURES>/bad-hook.mjs\",\"error\":\"onRequest must be a function, got string\"},{\"name\":\"<FIXTURES>/syntax-error.mjs\",\"hooks\":[],\"status\":\"error\",\"path\":\"<FIXTURES>/syntax-error.mjs\",\"error\":\"Failed to load: Unexpected end of file\"},{\"name\":\"<FIXTURES>/async-hook.mjs\",\"hooks\":[],\"status\":\"disabled\",\"path\":\"<FIXTURES>/async-hook.mjs\"}]}",
+      "slowMs": 120.134875,
+      "steps": [
+        {
+          "hook": "onRequest",
+          "adapter": "opencode",
+          "ctx": "{\"adapter\":\"opencode\",\"body\":{\"model\":\"claude-sonnet-4-5\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"marker\":\"m1\",\"stream\":true},\"headers\":{\"content-type\":\"application/json\",\"x-test\":\"42\"},\"model\":\"sonnet-seen\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"user\",\"content\":\"added by every-hook\"}],\"systemContext\":\"You are a helpful assistant.\\n\\nAlways answer in British English. [typed]\",\"stream\":true,\"workingDirectory\":\"/work/project\",\"blockedTools\":[\"Read\",\"Write\",\"Edit\",\"Bash\",\"Glob\",\"Grep\",\"NotebookEdit\",\"WebFetch\",\"WebSearch\",\"TodoWrite\"],\"incompatibleTools\":[\"CronCreate\",\"CronDelete\",\"CronList\",\"EnterPlanMode\",\"ExitPlanMode\",\"EnterWorktree\",\"ExitWorktree\",\"Monitor\",\"NotebookEdit\",\"PushNotification\",\"RemoteTrigger\",\"ScheduleWakeup\",\"TodoWrite\",\"AskUserQuestion\",\"Skill\",\"Agent\",\"TaskOutput\",\"TaskStop\",\"WebSearch\"],\"allowedMcpTools\":[\"mcp__opencode__read\",\"mcp__opencode__write\",\"mcp__opencode__edit\",\"mcp__opencode__bash\",\"mcp__opencode__glob\",\"mcp__opencode__grep\"],\"sdkAgents\":{},\"supportsThinking\":true,\"shouldTrackFileChanges\":false,\"leaksCwdViaSystemReminder\":false,\"metadata\":{\"edited\":true,\"header\":\"42\",\"headerType\":true,\"bodyMarker\":\"m1\",\"mapper\":\"function\",\"hooks\":\"undefined\",\"self\":\"every-hook\",\"slow\":true,\"multi\":1},\"coreToolNames\":[\"read\",\"write\",\"edit\",\"bash\",\"glob\",\"grep\"],\"passthrough\":true}",
+          "normalized": "{\"adapter\":\"opencode\",\"body\":{\"model\":\"claude-sonnet-4-5\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"marker\":\"m1\",\"stream\":true},\"headers\":{\"content-type\":\"application/json\",\"x-test\":\"42\"},\"model\":\"sonnet-seen\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"user\",\"content\":\"added by every-hook\"}],\"systemContext\":\"You are a helpful assistant.\\n\\nAlways answer in British English. [typed]\",\"stream\":true,\"workingDirectory\":\"/work/project\",\"blockedTools\":[\"Read\",\"Write\",\"Edit\",\"Bash\",\"Glob\",\"Grep\",\"NotebookEdit\",\"WebFetch\",\"WebSearch\",\"TodoWrite\"],\"incompatibleTools\":[\"CronCreate\",\"CronDelete\",\"CronList\",\"EnterPlanMode\",\"ExitPlanMode\",\"EnterWorktree\",\"ExitWorktree\",\"Monitor\",\"NotebookEdit\",\"PushNotification\",\"RemoteTrigger\",\"ScheduleWakeup\",\"TodoWrite\",\"AskUserQuestion\",\"Skill\",\"Agent\",\"TaskOutput\",\"TaskStop\",\"WebSearch\"],\"allowedMcpTools\":[\"mcp__opencode__read\",\"mcp__opencode__write\",\"mcp__opencode__edit\",\"mcp__opencode__bash\",\"mcp__opencode__glob\",\"mcp__opencode__grep\"],\"sdkAgents\":{},\"supportsThinking\":true,\"shouldTrackFileChanges\":false,\"leaksCwdViaSystemReminder\":false,\"metadata\":{\"edited\":true,\"header\":\"42\",\"headerType\":true,\"bodyMarker\":\"m1\",\"mapper\":\"function\",\"hooks\":\"undefined\",\"self\":\"every-hook\",\"slow\":true,\"multi\":1},\"coreToolNames\":[\"read\",\"write\",\"edit\",\"bash\",\"glob\",\"grep\"],\"passthrough\":true}",
+          "exact": true,
+          "failures": [
+            "[PLUGIN] Transform \"throws\" threw in onRequest: boom from onRequest"
+          ],
+          "stderr": [
+            "[logs] stderr for opencode"
+          ],
+          "stdout": [
+            "[logs] request for opencode"
+          ]
+        },
+        {
+          "hook": "onRequest",
+          "adapter": "pi",
+          "ctx": "{\"adapter\":\"pi\",\"body\":{\"model\":\"claude-opus-4-1\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}],\"marker\":\"m2\",\"tools\":[{\"name\":\"read\",\"input_schema\":{\"type\":\"object\"}}]},\"headers\":{\"x-test\":\"pi\"},\"model\":\"opus-seen\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},{\"role\":\"user\",\"content\":\"added by every-hook\"}],\"systemContext\":\"\\n\\nAlways answer in British English. [pi only] [typed]\",\"tools\":[{\"name\":\"read\",\"input_schema\":{\"type\":\"object\"}}],\"stream\":false,\"workingDirectory\":\"/work/pi\",\"blockedTools\":[\"Read\",\"Write\",\"Edit\",\"Bash\",\"Glob\",\"Grep\",\"NotebookEdit\",\"WebFetch\",\"WebSearch\",\"TodoWrite\"],\"incompatibleTools\":[\"CronCreate\",\"CronDelete\",\"CronList\",\"EnterPlanMode\",\"ExitPlanMode\",\"EnterWorktree\",\"ExitWorktree\",\"Monitor\",\"NotebookEdit\",\"PushNotification\",\"RemoteTrigger\",\"ScheduleWakeup\",\"TodoWrite\",\"AskUserQuestion\",\"Skill\",\"Agent\",\"TaskOutput\",\"TaskStop\",\"WebSearch\"],\"allowedMcpTools\":[\"mcp__pi__read\",\"mcp__pi__write\",\"mcp__pi__edit\",\"mcp__pi__bash\",\"mcp__pi__glob\",\"mcp__pi__grep\"],\"sdkAgents\":{},\"supportsThinking\":true,\"shouldTrackFileChanges\":true,\"leaksCwdViaSystemReminder\":false,\"metadata\":{\"edited\":true,\"header\":\"pi\",\"headerType\":true,\"bodyMarker\":\"m2\",\"mapper\":\"function\",\"hooks\":\"undefined\",\"self\":\"every-hook\",\"slow\":true,\"multi\":1},\"passthrough\":true}",
+          "normalized": "{\"adapter\":\"pi\",\"body\":{\"model\":\"claude-opus-4-1\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}],\"marker\":\"m2\",\"tools\":[{\"name\":\"read\",\"input_schema\":{\"type\":\"object\"}}]},\"headers\":{\"x-test\":\"pi\"},\"model\":\"opus-seen\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},{\"role\":\"user\",\"content\":\"added by every-hook\"}],\"systemContext\":\"\\n\\nAlways answer in British English. [pi only] [typed]\",\"tools\":[{\"name\":\"read\",\"input_schema\":{\"type\":\"object\"}}],\"stream\":false,\"workingDirectory\":\"/work/pi\",\"blockedTools\":[\"Read\",\"Write\",\"Edit\",\"Bash\",\"Glob\",\"Grep\",\"NotebookEdit\",\"WebFetch\",\"WebSearch\",\"TodoWrite\"],\"incompatibleTools\":[\"CronCreate\",\"CronDelete\",\"CronList\",\"EnterPlanMode\",\"ExitPlanMode\",\"EnterWorktree\",\"ExitWorktree\",\"Monitor\",\"NotebookEdit\",\"PushNotification\",\"RemoteTrigger\",\"ScheduleWakeup\",\"TodoWrite\",\"AskUserQuestion\",\"Skill\",\"Agent\",\"TaskOutput\",\"TaskStop\",\"WebSearch\"],\"allowedMcpTools\":[\"mcp__pi__read\",\"mcp__pi__write\",\"mcp__pi__edit\",\"mcp__pi__bash\",\"mcp__pi__glob\",\"mcp__pi__grep\"],\"sdkAgents\":{},\"supportsThinking\":true,\"shouldTrackFileChanges\":true,\"leaksCwdViaSystemReminder\":false,\"metadata\":{\"edited\":true,\"header\":\"pi\",\"headerType\":true,\"bodyMarker\":\"m2\",\"mapper\":\"function\",\"hooks\":\"undefined\",\"self\":\"every-hook\",\"slow\":true,\"multi\":1},\"passthrough\":true}",
+          "exact": true,
+          "failures": [
+            "[PLUGIN] Transform \"throws\" threw in onRequest: boom from onRequest"
+          ],
+          "stderr": [
+            "[logs] stderr for pi"
+          ],
+          "stdout": [
+            "[logs] request for pi"
+          ]
+        },
+        {
+          "hook": "onRequest",
+          "adapter": "crush",
+          "ctx": "{\"adapter\":\"crush\",\"body\":{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"marker\":\"m3\"},\"headers\":{},\"model\":\"haiku\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"systemContext\":\"Crush prompt\\n\\nAlways answer in British English. [typed]\",\"stream\":false,\"workingDirectory\":\"/w\",\"blockedTools\":[\"Read\",\"Write\",\"Edit\",\"Bash\",\"Glob\",\"Grep\",\"NotebookEdit\",\"WebFetch\",\"WebSearch\",\"TodoWrite\"],\"incompatibleTools\":[\"CronCreate\",\"CronDelete\",\"CronList\",\"EnterPlanMode\",\"ExitPlanMode\",\"EnterWorktree\",\"ExitWorktree\",\"Monitor\",\"NotebookEdit\",\"PushNotification\",\"RemoteTrigger\",\"ScheduleWakeup\",\"TodoWrite\",\"AskUserQuestion\",\"Skill\",\"Agent\",\"TaskOutput\",\"TaskStop\",\"WebSearch\"],\"allowedMcpTools\":[\"mcp__crush__read\",\"mcp__crush__write\",\"mcp__crush__edit\",\"mcp__crush__bash\",\"mcp__crush__glob\",\"mcp__crush__grep\"],\"sdkAgents\":{},\"supportsThinking\":true,\"shouldTrackFileChanges\":true,\"leaksCwdViaSystemReminder\":false,\"metadata\":{\"edited\":true,\"slow\":true,\"multi\":1}}",
+          "normalized": "{\"adapter\":\"crush\",\"body\":{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"marker\":\"m3\"},\"headers\":{},\"model\":\"haiku\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"systemContext\":\"Crush prompt\\n\\nAlways answer in British English. [typed]\",\"stream\":false,\"workingDirectory\":\"/w\",\"blockedTools\":[\"Read\",\"Write\",\"Edit\",\"Bash\",\"Glob\",\"Grep\",\"NotebookEdit\",\"WebFetch\",\"WebSearch\",\"TodoWrite\"],\"incompatibleTools\":[\"CronCreate\",\"CronDelete\",\"CronList\",\"EnterPlanMode\",\"ExitPlanMode\",\"EnterWorktree\",\"ExitWorktree\",\"Monitor\",\"NotebookEdit\",\"PushNotification\",\"RemoteTrigger\",\"ScheduleWakeup\",\"TodoWrite\",\"AskUserQuestion\",\"Skill\",\"Agent\",\"TaskOutput\",\"TaskStop\",\"WebSearch\"],\"allowedMcpTools\":[\"mcp__crush__read\",\"mcp__crush__write\",\"mcp__crush__edit\",\"mcp__crush__bash\",\"mcp__crush__glob\",\"mcp__crush__grep\"],\"sdkAgents\":{},\"supportsThinking\":true,\"shouldTrackFileChanges\":true,\"leaksCwdViaSystemReminder\":false,\"metadata\":{\"edited\":true,\"slow\":true,\"multi\":1}}",
+          "exact": true,
+          "failures": [
+            "[PLUGIN] Transform \"throws\" threw in onRequest: boom from onRequest"
+          ],
+          "stderr": [
+            "[logs] stderr for crush"
+          ],
+          "stdout": [
+            "[logs] request for crush"
+          ]
+        },
+        {
+          "hook": "onSession",
+          "adapter": "opencode",
+          "ctx": "{\"adapter\":\"opencode\",\"lineage\":\"diverged\",\"reason\":\"modified-history\",\"sessionKey\":\"sess-1\",\"storedCount\":4,\"incomingCount\":5,\"prefixOverlap\":3,\"mismatch\":{\"index\":3,\"storedDigest\":\"aa\",\"incomingDigest\":\"bb\",\"incomingShape\":{\"role\":\"user\",\"blocks\":\"text\",\"bytes\":12}},\"note\":\"seen\",\"namedSaw\":\"named\"}",
+          "normalized": "{\"adapter\":\"opencode\",\"lineage\":\"diverged\",\"reason\":\"modified-history\",\"sessionKey\":\"sess-1\",\"storedCount\":4,\"incomingCount\":5,\"prefixOverlap\":3,\"mismatch\":{\"index\":3,\"storedDigest\":\"aa\",\"incomingDigest\":\"bb\",\"incomingShape\":{\"role\":\"user\",\"blocks\":\"text\",\"bytes\":12}},\"note\":\"seen\",\"namedSaw\":\"named\"}",
+          "exact": true,
+          "failures": [
+            "[PLUGIN] Transform \"throws\" threw in onSession: plain string from onSession"
+          ],
+          "stderr": [
+            "[every-hook] session diverged modified-history 3"
+          ],
+          "stdout": []
+        },
+        {
+          "hook": "onSession",
+          "adapter": "pi",
+          "ctx": "{\"adapter\":\"pi\",\"lineage\":\"continuation\",\"incomingCount\":2,\"note\":\"seen\",\"namedSaw\":\"named\"}",
+          "normalized": "{\"adapter\":\"pi\",\"lineage\":\"continuation\",\"incomingCount\":2,\"note\":\"seen\",\"namedSaw\":\"named\"}",
+          "exact": true,
+          "failures": [
+            "[PLUGIN] Transform \"throws\" threw in onSession: plain string from onSession"
+          ],
+          "stderr": [
+            "[every-hook] session continuation - -"
+          ],
+          "stdout": []
+        },
+        {
+          "hook": "onResponse",
+          "adapter": "opencode",
+          "ctx": "{\"adapter\":\"opencode\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"text\",\"text\":\"tail\"}],\"usage\":{\"input_tokens\":3,\"output_tokens\":1},\"metadata\":{\"touched\":\"opencode\"}}",
+          "normalized": "{\"adapter\":\"opencode\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"text\",\"text\":\"tail\"}],\"usage\":{\"input_tokens\":3,\"output_tokens\":1},\"metadata\":{\"touched\":\"opencode\"}}",
+          "exact": true,
+          "failures": [],
+          "stderr": [],
+          "stdout": []
+        },
+        {
+          "hook": "onTelemetry",
+          "adapter": "opencode",
+          "ctx": "",
+          "normalized": "",
+          "exact": true,
+          "failures": [],
+          "stderr": [
+            "[every-hook] telemetry req-1 100+20 hit=0.8"
+          ],
+          "stdout": []
+        }
+      ]
+    },
+    {
+      "name": "async",
+      "loadedLine": "[PROXY] Plugins loaded: 3 active, 0 disabled, 0 errors",
+      "loadLogs": {
+        "failures": [],
+        "stderr": [],
+        "stdout": []
+      },
+      "list": "{\"plugins\":[{\"name\":\"system-prompt\",\"description\":\"Appends a line to the system prompt\",\"version\":\"1.0.0\",\"hooks\":[\"onRequest\"],\"status\":\"active\",\"path\":\"<FIXTURES>/system-prompt.mjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":1,\"errors\":0,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\"}},{\"name\":\"async-hook\",\"hooks\":[\"onRequest\",\"onSession\"],\"status\":\"active\",\"path\":\"<FIXTURES>/async-hook.mjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":1,\"errors\":0,\"totalMs\":\"<ms>\"},\"onSession\":{\"invocations\":1,\"errors\":0,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\"}},{\"name\":\"after-async\",\"hooks\":[\"onRequest\"],\"status\":\"active\",\"path\":\"<FIXTURES>/after-async.mjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":1,\"errors\":0,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\"}}]}",
+      "slowMs": 0,
+      "steps": [
+        {
+          "hook": "onRequest",
+          "adapter": "opencode",
+          "ctx": "{\"metadata\":{\"thenable\":\"function\",\"keys\":0}}",
+          "normalized": "{\"adapter\":\"\",\"body\":null,\"headers\":{},\"model\":\"\",\"messages\":[],\"stream\":false,\"workingDirectory\":\"\",\"blockedTools\":[],\"incompatibleTools\":[],\"allowedMcpTools\":[],\"sdkAgents\":{},\"supportsThinking\":false,\"shouldTrackFileChanges\":false,\"leaksCwdViaSystemReminder\":false,\"metadata\":{\"thenable\":\"function\",\"keys\":0}}",
+          "exact": false,
+          "failures": [],
+          "stderr": [],
+          "stdout": []
+        },
+        {
+          "hook": "onSession",
+          "adapter": "opencode",
+          "ctx": "{}",
+          "normalized": "{\"adapter\":\"\",\"lineage\":\"\"}",
+          "exact": false,
+          "failures": [],
+          "stderr": [
+            "[PROXY] Unhandled rejection (recovered): late rejection"
+          ],
+          "stdout": []
+        }
+      ]
+    },
+    {
+      "name": "undefined",
+      "loadedLine": "[PROXY] Plugins loaded: 3 active, 0 disabled, 0 errors",
+      "loadLogs": {
+        "failures": [],
+        "stderr": [],
+        "stdout": []
+      },
+      "list": "{\"plugins\":[{\"name\":\"undefined-return\",\"hooks\":[\"onRequest\"],\"status\":\"active\",\"path\":\"<FIXTURES>/undefined-return.mjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":1,\"errors\":0,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\"}},{\"name\":\"reads-system\",\"hooks\":[\"onRequest\"],\"status\":\"active\",\"path\":\"<FIXTURES>/reads-system.mjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":0,\"errors\":1,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\",\"lastError\":{\"hook\":\"onRequest\",\"message\":\"undefined is not an object (evaluating 'ctx.systemContext')\",\"at\":\"<now>\"}}},{\"name\":\"system-prompt\",\"description\":\"Appends a line to the system prompt\",\"version\":\"1.0.0\",\"hooks\":[\"onRequest\"],\"status\":\"active\",\"path\":\"<FIXTURES>/system-prompt.mjs\",\"stats\":{\"hooks\":{\"onRequest\":{\"invocations\":0,\"errors\":1,\"totalMs\":\"<ms>\"}},\"lastInvokedAt\":\"<now>\",\"lastError\":{\"hook\":\"onRequest\",\"message\":\"undefined is not an object (evaluating 'ctx.systemContext')\",\"at\":\"<now>\"}}}]}",
+      "slowMs": 0,
+      "steps": [
+        {
+          "hook": "onRequest",
+          "adapter": "pi",
+          "ctx": "undefined",
+          "normalized": "{\"adapter\":\"\",\"body\":null,\"headers\":{},\"model\":\"\",\"messages\":[],\"stream\":false,\"workingDirectory\":\"\",\"blockedTools\":[],\"incompatibleTools\":[],\"allowedMcpTools\":[],\"sdkAgents\":{},\"supportsThinking\":false,\"shouldTrackFileChanges\":false,\"leaksCwdViaSystemReminder\":false,\"metadata\":null}",
+          "exact": false,
+          "failures": [
+            "[PLUGIN] Transform \"reads-system\" threw in onRequest: undefined is not an object (evaluating 'ctx.systemContext')",
+            "[PLUGIN] Transform \"system-prompt\" threw in onRequest: undefined is not an object (evaluating 'ctx.systemContext')"
+          ],
+          "stderr": [],
+          "stdout": []
+        }
+      ]
+    }
+  ]
+}

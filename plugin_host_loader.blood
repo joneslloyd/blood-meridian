@@ -1,0 +1,126 @@
+namespace blood_meridian.plugins
+
+// Plugin loading with the JavaScript plugin host (plan task L3). Plugins
+// with a native port load as before; the files that need the host are
+// imported by it in one batch, then each export is validated with
+// upstream's rules (`validate_export`), deduplicated and registered in load
+// order by `load_planned_hosted`, exactly as a native export is. When no
+// file needs the host, it is asked to load nothing, which never starts it.
+
+/// What the host made of the plan's files.
+pub struct HostedLoad {
+    /// `(plan index, module index in the host, module)`.
+    pub modules: Vec<(u64, u64, HostedModule)> = []
+    /// Why the host could not load anything, when it could not.
+    pub down: Option<str> = .None
+}
+
+/// The host's module for plan item `i`, with its index in the host.
+pub fn HostedLoad.module_for(h: HostedLoad, i: u64) -> Option<(u64, HostedModule)> {
+    for m in h.modules {
+        if m.0 == i {
+            return .Some((m.1, m.2.clone()))
+        }
+    }
+    .None
+}
+
+/// The warning for a file the host did not load.
+pub fn HostedLoad.skipped_warning(h: HostedLoad, file_path: str, reason: str) -> str {
+    let .Some(why) = h.down else { return needs_host_warning(file_path, reason) }
+    "[PLUGIN] Skipped \"$file_path\": it needs the JavaScript plugin host, which is unavailable: $why ($reason)"
+}
+
+/// The reason in a skipped file's error.
+pub fn HostedLoad.skipped_reason(h: HostedLoad, reason: str) -> str {
+    let .Some(why) = h.down else { return reason.clone() }
+    why.clone()
+}
+
+/// One export to register, with its validation.
+pub struct LoadItem {
+    pub transform: blood_meridian.adapters.Transform
+    pub validation: ValidationResult
+    pub hosted: Option<HostedRef> = .None
+}
+
+/// A native module's exports.
+pub fn native_items(ts: Vec<blood_meridian.adapters.Transform>) -> Vec<LoadItem> {
+    let out: Vec<LoadItem> = []
+    for t in ts {
+        out.push(LoadItem { transform: t.clone(), validation: validate_transform(t) })
+    }
+    out
+}
+
+/// A hosted module's exports. An invalid one is registered under the file
+/// name, as upstream does, so its transform is never called.
+pub fn hosted_items(module: u64, exports: Vec<HostedExport>) -> Vec<LoadItem> {
+    let out: Vec<LoadItem> = []
+    for i in 0..exports.len() {
+        let e = exports[i]
+        let v = validate_export(e.shape)
+        out.push(LoadItem {
+            transform: hosted_transform(e, v.hooks),
+            validation: v,
+            hosted: .Some(HostedRef { module, export: i }),
+        })
+    }
+    out
+}
+
+/// The active hosted plugins, for the host's `activate` request.
+pub fn hosted_bindings(plugins: Vec<LoadedPlugin>) -> Vec<HostedBinding> {
+    let out: Vec<HostedBinding> = []
+    for p in plugins {
+        if p.status == .Active && p.hosted is .Some(at) {
+            out.push(HostedBinding { name: p.name.clone(), at })
+        }
+    }
+    out
+}
+
+/// `loadPlugins(pluginDir, configPath)` with the JavaScript plugin host
+/// (`load_plugins_io` without one). `.Err` is upstream's throw, as there.
+pub fn load_plugins_hosted(plugin_dir: str, config_path: str, home: str) -> Result<PluginLoad, LoadError> needs { std.sys.Fs, PluginHost } {
+    let config = parse_plugin_config(if config_path.is_empty() { .None } else { blood_meridian.config.io_read_text(config_path) })
+    let listing = io_list_plugin_dir(plugin_dir)
+    let plan = match plan_plugins(plugin_dir, listing, config) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let stops: Vec<str> = [io_real_or_lexical(home), io_real_or_lexical(plugin_dir)]
+    let probes: Vec<ModuleProbe> = []
+    let wanted: Vec<u64> = []
+    let paths: Vec<str> = []
+    for i in 0..plan.len() {
+        let item = plan[i]
+        if item.is_disabled() {
+            probes.push(.Missing)
+            continue
+        }
+        let probe = io_probe(item.file_path, stops)
+        if probe is .Found { lookup, module, hashes } && identify(lookup, module, hashes) is .NeedsHost(_) {
+            wanted.push(i)
+            paths.push(item.file_path.clone())
+        }
+        probes.push(probe)
+    }
+    let hosted = HostedLoad {}
+    match PluginHost.load(paths) {
+        .Ok(mods) => {
+            for k in 0..wanted.len() {
+                if mods.get_view(k) is .Some(m) {
+                    hosted.modules.push((wanted[k], k, m.to_owned()))
+                }
+            }
+        },
+        .Err(why) => hosted.down = .Some(why.clone()),
+    }
+    let out = load_planned_hosted(plan, probes, hosted)
+    if PluginHost.activate(hosted_bindings(out.plugins)) is .Err(why) {
+        out.warnings.push("[PLUGIN] The JavaScript plugin host did not take the plugin list: $why")
+    }
+    .Ok(out)
+}
+

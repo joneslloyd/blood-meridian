@@ -1,0 +1,451 @@
+namespace blood_meridian.plugins
+
+// The JavaScript plugin host process (plan task L3): a thread that owns
+// plugin-host/host.mjs running under Node or Bun, and answers the requests
+// the `PluginHost.Live` layer (plugin_host_runtime.blood) sends it.
+//
+// The process starts only when a request needs it: a `load` that names at
+// least one module, or a hook call while plugins are loaded. A `load` of no
+// modules stops it. One request runs at a time, in arrival order, so hook
+// calls are serialised as upstream's single-threaded pipeline runs them.
+//
+// Upstream finds Node as `node` on PATH (sdkProcessGate.ts and
+// sessionLifecycle.ts run `spawnSync("node", ...)`) and has no setting to
+// override it, so the host is `node` on PATH, then `bun` on PATH.
+//
+// When the process exits, the request in flight fails, and the next request
+// that needs the host starts it again, after a back-off that doubles from
+// `backoff_min_ms` to `backoff_max_ms` and resets once a process has lived
+// `stable_ms`. A restarted host reloads the last module list and
+// reactivates the last plugins before it answers.
+//
+// Upstream sets no time limit on a hook (a slow synchronous hook delays the
+// request; an endless one hangs Meridian), so neither does the host.
+
+/// Where the host's output goes: what plugins write to stdout, and the
+/// host's stderr (plugins' `console.error` and Meridian's
+/// unhandled-rejection lines).
+pub shareable service HostOutput default HostOutput.Inherit {
+    fn stdout(text: str);
+    fn stderr(text: str);
+}
+
+/// Blood Meridian's own stdout and stderr, as upstream's plugins write to
+/// Meridian's.
+pub layer HostOutput.Inherit: HostOutput needs { std.sys.Stdio } {
+    fn stdout(text: str) {
+        std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+    }
+
+    fn stderr(text: str) {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(text)) ?? ()
+    }
+}
+
+/// How the host runs.
+pub struct HostSettings {
+    /// Runtimes to try, in order: bare names are looked up on PATH.
+    pub runtimes: Vec<str> = ["node", "bun"]
+    /// The host program, run with `<runtime> -e <source>`.
+    pub source: str = PLUGIN_HOST_SOURCE
+    pub poll_ms: u64 = 20
+    /// How long a new process has to report `ready`.
+    pub ready_timeout_ms: u64 = 15000
+    pub backoff_min_ms: u64 = 250
+    pub backoff_max_ms: u64 = 30000
+    pub stable_ms: u64 = 60000
+}
+
+/// What the host thread answers.
+pub enum HostOutcome {
+    /// The reply line, parsed.
+    Body(std.json.Value)
+    /// The host could not answer.
+    Down(str)
+}
+
+/// One request for the host thread, with the sink its answer goes to.
+pub linear struct HostCall {
+    pub req: HostRequest
+    pub reply: std.sync.Sink<HostOutcome>
+}
+
+/// Sends `req` to the host thread and waits for its answer.
+pub fn host_request(calls: std.sync.Channel<HostCall>, move req: HostRequest) -> HostOutcome {
+    let ch = std.sync.Channel.new<HostOutcome>(1)
+    let call = HostCall { req, reply: ch.sink() }
+    let sent = calls.send(move call)
+    let out: HostOutcome = match move sent {
+        .Ok(_) => ch.recv() ?? HostOutcome.Down("the JavaScript plugin host stopped"),
+        .Err(e) => {
+            let back = match move e {
+                .Full { item } => item,
+                .Closed { item } => item,
+            }
+            let HostCall { req: _, reply } = move back
+            reply.release()
+            HostOutcome.Down("the JavaScript plugin host stopped")
+        },
+    }
+    std.sync.Channel.release(move ch)
+    out
+}
+
+/// What the host thread remembers between processes.
+priv struct HostMemo {
+    /// The modules of the last successful load; `.None` when nothing is hosted.
+    load: Option<Vec<str>> = .None
+    bindings: Vec<HostedBinding> = []
+    backoff_ms: u64 = 0
+    /// `Clock.now()` before which no new process starts.
+    retry_at: u64 = 0
+    next_id: u64 = 1
+}
+
+/// Runs the host thread until `calls` closes. Run it on its own task.
+pub fn run_plugin_host(calls: std.sync.Channel<HostCall>, settings: HostSettings) needs { std.sys.Process, std.sys.Clock, HostOutput } {
+    let memo = HostMemo { backoff_ms: settings.backoff_min_ms }
+    loop {
+        let call = calls.recv() catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        let HostCall { req, reply } = move call
+        if idle_answer(mut memo, req) is .Some(body) {
+            let _ = reply.send(.Body(body))
+            reply.release()
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if now < memo.retry_at {
+            let wait = (memo.retry_at - now) / 1_000_000
+            let _ = reply.send(.Down("the JavaScript plugin host exited and restarts in $wait ms"))
+            reply.release()
+            continue
+        }
+        let started = start_host(settings)
+        match move started {
+            .Err(why) => {
+                back_off(mut memo, settings, false)
+                let _ = reply.send(.Down(why))
+                reply.release()
+            },
+            .Ok(child) => serve(move child, mut memo, move req, move reply, calls, settings),
+        }
+    }
+}
+
+/// The answer to a request that needs no process while none runs.
+priv fn idle_answer(mut memo: HostMemo, req: HostRequest) -> Option<std.json.Value> {
+    match req {
+        .Load(paths) => {
+            if paths.is_empty() {
+                memo.load = .None
+                memo.bindings = []
+                return .Some(ok_body("{\"ok\":true,\"modules\":[]}"))
+            }
+            .None
+        },
+        .Activate(bs) => {
+            if memo.load.is_none() {
+                memo.bindings = bs.clone()
+                return .Some(ok_body("{\"ok\":true}"))
+            }
+            .None
+        },
+        .Call(_) => {
+            if memo.load.is_none() {
+                return .Some(ok_body("{\"ok\":false,\"host\":true,\"error\":\"the JavaScript plugin host has no plugins loaded\"}"))
+            }
+            .None
+        },
+        .Ping => {
+            if memo.load.is_none() {
+                return .Some(ok_body("{\"ok\":true}"))
+            }
+            .None
+        },
+    }
+}
+
+priv fn ok_body(text: str) -> std.json.Value {
+    blood_meridian.adapters.js_parse(text) ?? .Null
+}
+
+priv fn back_off(mut memo: HostMemo, settings: HostSettings, stable: bool) needs { std.sys.Clock } {
+    if stable {
+        memo.backoff_ms = settings.backoff_min_ms
+    }
+    memo.retry_at = std.sys.Clock.now() + memo.backoff_ms * 1_000_000
+    memo.backoff_ms = std.num.min(memo.backoff_ms * 2, settings.backoff_max_ms)
+}
+
+/// Starts the host under the first runtime found.
+priv fn start_host(settings: HostSettings) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let tried: Vec<str> = []
+    for r in settings.runtimes {
+        let cmd = std.sys.argv_command([r.clone(), "-e", settings.source.clone()])
+        let opts = std.sys.SpawnOptions.piped()
+        opts.own_group = false
+        let spawned = try std.sys.spawn_io(cmd, opts)
+        match move spawned {
+            .Ok(child) => return .Ok(child),
+            .Err(e) => {
+                if e.kind is .NotFound {
+                    tried.push(r.clone())
+                    continue
+                }
+                return .Err("cannot start the JavaScript plugin host with $r: ${e.kind.message()}")
+            },
+        }
+    }
+    .Err("no JavaScript runtime for plugins: ${std.text.join(tried, " and ")} not found on PATH (install Node.js 22 or later, or Bun)")
+}
+
+/// The pipes of a running host, between reads.
+priv struct HostIo {
+    framer: blood_meridian.transport.LineFramer = blood_meridian.transport.LineFramer.new()
+    buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+    /// Lines read; those from `head` on are not yet consumed.
+    lines: Vec<str> = []
+    head: u64 = 0
+    stdout_eof: bool = false
+    stderr_eof: bool = false
+    exit: Option<std.sys.Exit> = .None
+}
+
+/// Serves requests with a running host, starting with `req`, until the host
+/// exits, a `load` of no modules stops it, or `calls` closes.
+priv fn serve(move child: std.sys.IoChild, mut memo: HostMemo, move req: HostRequest, move reply: std.sync.Sink<HostOutcome>, calls: std.sync.Channel<HostCall>, settings: HostSettings) needs { std.sys.Process, std.sys.Clock, HostOutput } {
+    let started_at = std.sys.Clock.now()
+    let io = HostIo {}
+    let up = await_ready(mut child, mut io, settings)
+    if up is .Err(why) {
+        finish(move child, mut io, settings)
+        back_off(mut memo, settings, false)
+        let _ = reply.send(.Down(why))
+        reply.release()
+        return
+    }
+    // A restarted host first gets back what the last one had.
+    let replayed: Option<str> = replay(mut child, mut io, mut memo, req, settings)
+    if replayed is .Some(why) {
+        finish(move child, mut io, settings)
+        back_off(mut memo, settings, std.sys.Clock.now() - started_at >= settings.stable_ms * 1_000_000)
+        let _ = reply.send(.Down(why))
+        reply.release()
+        return
+    }
+    let cur_req = req
+    let cur_reply = reply
+    loop {
+        if cur_req is .Load(paths) && paths.is_empty() {
+            memo.load = .None
+            memo.bindings = []
+            let _ = cur_reply.send(.Body(ok_body("{\"ok\":true,\"modules\":[]}")))
+            cur_reply.release()
+            finish(move child, mut io, settings)
+            return
+        }
+        let outcome = exchange(mut child, mut io, mut memo, cur_req, settings)
+        let alive = outcome is .Body(_)
+        let _ = cur_reply.send(move outcome)
+        cur_reply.release()
+        if !alive {
+            finish(move child, mut io, settings)
+            back_off(mut memo, settings, std.sys.Clock.now() - started_at >= settings.stable_ms * 1_000_000)
+            return
+        }
+        let next = calls.recv() catch {
+            std.sync.ChannelClosed {} => {
+                finish(move child, mut io, settings)
+                return
+            },
+        }
+        let HostCall { req: nr, reply: nrp } = move next
+        cur_req = nr
+        cur_reply = nrp
+    }
+}
+
+/// Waits for the host's `ready` line.
+priv fn await_ready(mut child: std.sys.IoChild, mut io: HostIo, settings: HostSettings) -> Result<(), str> needs { std.sys.Clock, HostOutput } {
+    let deadline = std.sys.Clock.now() + settings.ready_timeout_ms * 1_000_000
+    loop {
+        let .Some(line) = next_line(mut child, mut io, settings, deadline) else {
+            return .Err(exit_message(io, "before it was ready"))
+        }
+        match parse_host_line(line) {
+            .Ready { protocol, .. } => {
+                if protocol != HOST_PROTOCOL {
+                    return .Err("the JavaScript plugin host speaks protocol $protocol, not $HOST_PROTOCOL")
+                }
+                return .Ok(())
+            },
+            .Stdout(s) => HostOutput.stdout(s),
+            _ => {},
+        }
+    }
+}
+
+/// Reloads and reactivates what the last host had, unless `req` is itself
+/// a load (which replaces it).
+priv fn replay(mut child: std.sys.IoChild, mut io: HostIo, mut memo: HostMemo, req: HostRequest, settings: HostSettings) -> Option<str> needs { std.sys.Clock, HostOutput } {
+    if req is .Load(_) {
+        return .None
+    }
+    let .Some(paths) = memo.load.clone() else { return .None }
+    let bs = memo.bindings.clone()
+    if exchange(mut child, mut io, mut memo, .Load(paths), settings) is .Down(why) {
+        return .Some(why)
+    }
+    if bs.is_empty() {
+        return .None
+    }
+    if exchange(mut child, mut io, mut memo, .Activate(bs), settings) is .Down(why) {
+        return .Some(why)
+    }
+    .None
+}
+
+/// Sends one request and reads lines until its reply.
+priv fn exchange(mut child: std.sys.IoChild, mut io: HostIo, mut memo: HostMemo, req: HostRequest, settings: HostSettings) -> HostOutcome needs { std.sys.Clock, HostOutput } {
+    let id = memo.next_id
+    memo.next_id += 1
+    let line = request_line(id, req)
+    line.push("\n")
+    let wrote = try child.write_all(std.bytes.of_str(line))
+    if wrote is .Err(_) {
+        return .Down(exit_message(io, "while a request was sent"))
+    }
+    loop {
+        let .Some(l) = next_line(mut child, mut io, settings, 0) else {
+            return .Down(exit_message(io, "during the call"))
+        }
+        match parse_host_line(l) {
+            .Stdout(s) => HostOutput.stdout(s),
+            .Reply { id: got, body } => {
+                if got == id {
+                    pump_stderr(mut child, mut io, 0)
+                    remember(mut memo, req, body)
+                    return .Body(body)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Keeps what a restarted host must get back.
+priv fn remember(mut memo: HostMemo, req: HostRequest, body: std.json.Value) {
+    if !blood_meridian.adapters.prop_true(body, "ok") {
+        return
+    }
+    match req {
+        .Load(paths) => {
+            memo.load = .Some(paths.clone())
+            memo.bindings = []
+        },
+        .Activate(bs) => memo.bindings = bs.clone(),
+        _ => {},
+    }
+}
+
+/// The next stdout line, forwarding stderr meanwhile; `.None` once stdout
+/// ends or `deadline` (a `Clock.now()`, 0 for none) passes.
+priv fn next_line(mut child: std.sys.IoChild, mut io: HostIo, settings: HostSettings, deadline: u64) -> Option<str> needs { std.sys.Clock, HostOutput } {
+    let poll_ns = settings.poll_ms * 1_000_000
+    loop {
+        if io.head < io.lines.len() {
+            let l = io.lines[io.head].clone()
+            io.head += 1
+            if io.head == io.lines.len() {
+                io.lines.clear()
+                io.head = 0
+            }
+            return .Some(l)
+        }
+        if io.stdout_eof {
+            return .None
+        }
+        if deadline > 0 && std.sys.Clock.now() > deadline {
+            return .None
+        }
+        io.buf.clear()
+        let got = child.read_stdout_within(mut io.buf, poll_ns) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut || kind is .Other { .. } {
+                    pump_stderr(mut child, mut io, 0)
+                    if (child.try_wait() ?? .None) is .Some(e) {
+                        io.exit = .Some(e)
+                    }
+                    continue
+                }
+                0u64
+            },
+        }
+        let fresh: Vec<str> = if got == 0 {
+            io.stdout_eof = true
+            if io.exit.is_none() && (child.wait_within(500 * 1_000_000) ?? .None) is .Some(e) {
+                io.exit = .Some(e)
+            }
+            io.framer.finish()
+        } else {
+            io.framer.push(io.buf.view_of())
+        }
+        for l in move fresh {
+            io.lines.push(l)
+        }
+        pump_stderr(mut child, mut io, 0)
+    }
+}
+
+/// Forwards whatever stderr holds.
+priv fn pump_stderr(mut child: std.sys.IoChild, mut io: HostIo, timeout_ns: u64) needs { HostOutput } {
+    loop {
+        if io.stderr_eof {
+            return
+        }
+        let buf = std.bytes.Bytes.new()
+        let n = child.read_stderr_within(mut buf, timeout_ns) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .TimedOut) && !(kind is .Other { .. }) {
+                    io.stderr_eof = true
+                }
+                return
+            },
+        }
+        if n == 0 {
+            io.stderr_eof = true
+            return
+        }
+        HostOutput.stderr(std.text.from_utf8_lossy(buf.view_of()))
+    }
+}
+
+priv fn exit_message(io: HostIo, when: str) -> str {
+    match io.exit {
+        .Some(.Code { code }) => "the JavaScript plugin host exited with code $code $when",
+        .Some(.Signal { number }) => "the JavaScript plugin host was killed by signal $number $when",
+        _ => "the JavaScript plugin host exited $when",
+    }
+}
+
+/// Closes stdin (host.mjs exits when it ends), forwards the last of stderr,
+/// and reaps the process, killing it if it lingers.
+priv fn finish(move child: std.sys.IoChild, mut io: HostIo, settings: HostSettings) needs { std.sys.Process, std.sys.Clock, HostOutput } {
+    child.close_stdin()
+    let until = std.sys.Clock.now() + 2000 * 1_000_000
+    while io.exit.is_none() && std.sys.Clock.now() < until {
+        if (child.wait_within(settings.poll_ms * 1_000_000) ?? .None) is .Some(e) {
+            io.exit = .Some(e)
+        }
+        pump_stderr(mut child, mut io, 0)
+    }
+    for _ in 0..64 {
+        if io.stderr_eof {
+            break
+        }
+        pump_stderr(mut child, mut io, 1_000_000)
+    }
+    child.abort()
+}

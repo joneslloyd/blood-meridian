@@ -1,0 +1,642 @@
+namespace blood_meridian.plugins
+
+// The JavaScript plugin host's protocol (plan task L3), as pure logic: the
+// request lines Blood Meridian writes to plugin-host/host.mjs, the replies it
+// reads back, and the hook contexts in the shape upstream's plugins see them.
+// docs/plugins.md, "The JavaScript plugin host", describes the protocol.
+
+/// The protocol version host.mjs reports in its `ready` line.
+pub const HOST_PROTOCOL: u64 = 1
+
+/// What a hosted plugin's hook functions return inside Blood Meridian. The
+/// hosted runners (plugin_host_runtime.blood) recognise it and call the host.
+pub const HOSTED_HOOK: str = "<blood-meridian: this hook runs in the JavaScript plugin host>"
+
+/// One export of a hosted module, as `validateTransform` sees it, plus the
+/// metadata `loadPlugins` copies into `LoadedPlugin`.
+@derive(Eq, Show)
+pub struct HostedExport {
+    pub shape: ExportShape
+    pub description: Option<str> = .None
+    pub version: Option<str> = .None
+    /// `adapters` is truthy but not an array: the host decides scoping.
+    pub adapters_not_array: bool = false
+}
+
+/// One hosted module: its exports, or the loader's `Failed to load: ...`.
+@derive(Eq, Show)
+pub enum HostedModule {
+    Loaded(Vec<HostedExport>)
+    Failed(str)
+}
+
+/// Where an active hosted plugin lives in the host's last load.
+@derive(Copy, Eq, Show)
+pub struct HostedRef {
+    pub module: u64
+    pub export: u64
+}
+
+/// An active hosted plugin, for the host's `activate` request.
+@derive(Eq, Show)
+pub struct HostedBinding {
+    pub name: str
+    pub at: HostedRef
+}
+
+/// One hook call.
+@derive(Eq, Show)
+pub struct HookCallReq {
+    pub plugin: str
+    pub hook: str
+    pub adapter: str
+    /// The context as wire JSON (`encode_*_wire`).
+    pub ctx: str
+    /// A result the host still holds, to pass instead of `ctx`.
+    pub ref: Option<u64> = .None
+}
+
+/// What a hook call came to.
+@derive(Show)
+pub enum HookReply {
+    /// The plugin has no such hook or is scoped to other adapters.
+    Skipped
+    /// The hook returned. `kind` is its JavaScript kind (`"object"`,
+    /// `"promise"`, `"undefined"`, ...); `ctx` is the result as JSON when it
+    /// has one; `ref` names the result in the host.
+    Returned { ms: f64, kind: str, ctx: Option<std.json.Value>, ref: Option<u64> }
+    /// The hook threw `message` (`err.message`, or `String(err)`).
+    Threw { ms: f64, message: str }
+    /// The host could not run the hook (not running, crashed, ...).
+    Unavailable(str)
+}
+
+/// A request to the host, before it is numbered.
+@derive(Eq, Show)
+pub enum HostRequest {
+    Load(Vec<str>)
+    Activate(Vec<HostedBinding>)
+    Call(HookCallReq)
+    Ping
+}
+
+/// The request line for `req` with id `id` (no trailing newline).
+pub fn request_line(id: u64, req: HostRequest) -> str {
+    let out: str = "{\"id\":$id,"
+    match req {
+        .Load(paths) => {
+            out.push("\"op\":\"load\",\"modules\":[")
+            for i in 0..paths.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push("{\"path\":")
+                out.push(blood_meridian.adapters.js_quote(paths[i]))
+                out.push("}")
+            }
+            out.push("]}")
+        },
+        .Activate(bs) => {
+            out.push("\"op\":\"activate\",\"plugins\":[")
+            for i in 0..bs.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push("{\"name\":")
+                out.push(blood_meridian.adapters.js_quote(bs[i].name))
+                out.push(",\"module\":${bs[i].at.module},\"export\":${bs[i].at.export}}")
+            }
+            out.push("]}")
+        },
+        .Call(c) => {
+            out.push("\"op\":\"call\",\"plugin\":")
+            out.push(blood_meridian.adapters.js_quote(c.plugin))
+            out.push(",\"hook\":")
+            out.push(blood_meridian.adapters.js_quote(c.hook))
+            out.push(",\"adapter\":")
+            out.push(blood_meridian.adapters.js_quote(c.adapter))
+            if c.ref is .Some(r) {
+                out.push(",\"ref\":$r")
+            }
+            out.push(",\"ctx\":")
+            out.push(c.ctx)
+            out.push("}")
+        },
+        .Ping => out.push("\"op\":\"ping\"}"),
+    }
+    out
+}
+
+/// One line from the host's stdout.
+@derive(Show)
+pub enum HostLine {
+    /// `{"ready":true,...}`, written once at start.
+    Ready { protocol: u64, runtime: str, version: str }
+    /// Output a plugin wrote to stdout.
+    Stdout(str)
+    /// The reply to request `id`.
+    Reply { id: u64, body: std.json.Value }
+    /// Anything else (not JSON, or no id).
+    Other(str)
+}
+
+/// Classifies one stdout line.
+pub fn parse_host_line(line: str) -> HostLine {
+    let .Some(v) = blood_meridian.adapters.js_parse(line) else { return .Other(line.clone()) }
+    if blood_meridian.adapters.prop_true(v, "ready") {
+        return .Ready {
+            protocol: num_prop(v, "protocol").to_u64(),
+            runtime: blood_meridian.adapters.str_prop(v, "runtime") ?? "",
+            version: blood_meridian.adapters.str_prop(v, "version") ?? "",
+        }
+    }
+    if blood_meridian.adapters.str_prop(v, "stdout") is .Some(s) {
+        return .Stdout(s)
+    }
+    if v.get_view("id") is .Some(i) && i is .Number { .. } {
+        return .Reply { id: num_prop(v, "id").to_u64(), body: v }
+    }
+    .Other(line.clone())
+}
+
+priv fn num_prop(v: std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(x) && x is .Number { value } {
+        return std.num.parse_f64(value.text) ?? 0.0
+    }
+    0.0
+}
+
+/// The error of a failed reply, or `.None` when it succeeded.
+pub fn reply_error(body: std.json.Value) -> Option<str> {
+    if blood_meridian.adapters.prop_true(body, "ok") {
+        return .None
+    }
+    .Some(blood_meridian.adapters.str_prop(body, "error") ?? "the JavaScript plugin host refused the request")
+}
+
+/// A `load` reply's modules.
+pub fn parse_load_reply(body: std.json.Value) -> Result<Vec<HostedModule>, str> {
+    if reply_error(body) is .Some(e) {
+        return .Err(e)
+    }
+    let out: Vec<HostedModule> = []
+    for m in blood_meridian.adapters.array_prop(body, "modules") ?? [] {
+        if !blood_meridian.adapters.prop_true(m, "ok") {
+            out.push(.Failed(blood_meridian.adapters.str_prop(m, "error") ?? "Failed to load"))
+            continue
+        }
+        let exports: Vec<HostedExport> = []
+        for e in blood_meridian.adapters.array_prop(m, "exports") ?? [] {
+            exports.push(parse_export(e))
+        }
+        out.push(.Loaded(exports))
+    }
+    .Ok(out)
+}
+
+priv fn parse_export(e: std.json.Value) -> HostedExport {
+    let hooks: Vec<(str, str)> = []
+    for h in blood_meridian.adapters.array_prop(e, "hookTypes") ?? [] {
+        let pair = blood_meridian.adapters.items_of(h)
+        if pair.len() == 2 && pair[0] is .Str(a) && pair[1] is .Str(b) {
+            hooks.push((a.clone(), b.clone()))
+        }
+    }
+    let adapters: Option<Vec<Option<str>>> = match blood_meridian.adapters.array_prop(e, "adapters") {
+        .None => .None,
+        .Some(items) => {
+            let list: Vec<Option<str>> = []
+            for a in items {
+                list.push(if a is .Str(s) { .Some(s.clone()) } else { .None })
+            }
+            .Some(list)
+        },
+    }
+    HostedExport {
+        shape: ExportShape {
+            type_of: blood_meridian.adapters.str_prop(e, "typeOf") ?? "undefined",
+            is_null: blood_meridian.adapters.prop_true(e, "isNull"),
+            name_type: blood_meridian.adapters.str_prop(e, "nameType") ?? "undefined",
+            name: blood_meridian.adapters.str_prop(e, "name") ?? "",
+            hook_types: hooks,
+            adapters,
+        },
+        description: blood_meridian.adapters.str_prop(e, "description"),
+        version: blood_meridian.adapters.str_prop(e, "version"),
+        adapters_not_array: blood_meridian.adapters.prop_true(e, "adaptersNotArray"),
+    }
+}
+
+/// A `call` reply.
+pub fn parse_call_reply(body: std.json.Value) -> HookReply {
+    let ms = num_prop(body, "ms")
+    if !blood_meridian.adapters.prop_true(body, "ok") {
+        let message = blood_meridian.adapters.str_prop(body, "error") ?? ""
+        if blood_meridian.adapters.prop_true(body, "host") {
+            return .Unavailable(message)
+        }
+        return .Threw { ms, message }
+    }
+    if blood_meridian.adapters.prop_true(body, "skipped") {
+        return .Skipped
+    }
+    let r: Option<u64> = if body.get_view("ref") is .Some(x) && x is .Number { .. } { .Some(num_prop(body, "ref").to_u64()) } else { .None }
+    .Returned { ms, kind: blood_meridian.adapters.str_prop(body, "kind") ?? "undefined", ctx: blood_meridian.adapters.prop(body, "ctx"), ref: r }
+}
+
+// ---- Contexts ----
+//
+// `encode_*` writes a context as upstream's plugins see it. In `wire` form,
+// the fields JSON cannot carry are markers host.mjs turns back into
+// JavaScript values: `body` returns by identity, `headers` is a `Headers`,
+// `sdkHooks` and `extractFileChangesFromToolUse` hold functions. In plain
+// form they are what `JSON.stringify` writes for upstream's context under
+// Bun, which the parity tests compare: Bun writes a `Headers` as an object
+// of its entries sorted by name (Node writes `{}`).
+
+/// `RequestContext` as JSON. Keys follow `createRequestContext`, then the
+/// fields adapter transforms add, in the order the built-ins add them.
+pub fn encode_request_context(c: blood_meridian.adapters.RequestContext, wire: bool) -> str {
+    let o = JsonOut.new()
+    o.str_field("adapter", c.adapter)
+    if wire {
+        o.raw_field("body", "{\"$$bm\":\"keep\",\"value\":${blood_meridian.adapters.js_stringify(c.body)}}")
+        o.raw_field("headers", "{\"$$bm\":\"headers\",\"entries\":${headers_json(c.headers)}}")
+    } else {
+        o.raw_field("body", blood_meridian.adapters.js_stringify(c.body))
+        o.raw_field("headers", headers_plain(c.headers))
+    }
+    o.str_field("model", c.model)
+    o.raw_field("messages", values_json(c.messages))
+    if c.system_context is .Some(s) {
+        o.str_field("systemContext", s)
+    }
+    if c.tools is .Some(t) {
+        o.raw_field("tools", values_json(t))
+    }
+    o.bool_field("stream", c.stream)
+    o.str_field("workingDirectory", c.working_directory)
+    o.raw_field("blockedTools", strs_json(c.blocked_tools))
+    o.raw_field("incompatibleTools", strs_json(c.incompatible_tools))
+    o.raw_field("allowedMcpTools", strs_json(c.allowed_mcp_tools))
+    o.raw_field("sdkAgents", blood_meridian.adapters.js_stringify(c.sdk_agents.to_json()))
+    o.bool_field("supportsThinking", c.supports_thinking)
+    o.bool_field("shouldTrackFileChanges", c.should_track_file_changes)
+    o.bool_field("leaksCwdViaSystemReminder", c.leaks_cwd_via_system_reminder)
+    o.raw_field("metadata", blood_meridian.adapters.js_stringify(c.metadata))
+    if c.core_tool_names is .Some(n) {
+        o.raw_field("coreToolNames", strs_json(n))
+    }
+    if c.passthrough is .Some(b) {
+        o.bool_field("passthrough", b)
+    }
+    if c.sdk_hooks is .Some(_) {
+        if wire {
+            o.raw_field("sdkHooks", "{\"$$bm\":\"opaque\",\"value\":{\"PreToolUse\":[{\"matcher\":\"Task\",\"hooks\":[{\"$$bm\":\"fn\"}]}]}}")
+        } else {
+            o.raw_field("sdkHooks", "{\"PreToolUse\":[{\"matcher\":\"Task\",\"hooks\":[null]}]}")
+        }
+    }
+    if c.setting_sources is .Some(s) {
+        o.raw_field("settingSources", strs_json(s))
+    }
+    if c.hides_internal_tools is .Some(b) {
+        o.bool_field("hidesInternalTools", b)
+    }
+    if c.prefers_streaming is .Some(b) {
+        o.bool_field("prefersStreaming", b)
+    }
+    if wire && c.file_change_mapper.is_some() {
+        o.raw_field("extractFileChangesFromToolUse", "{\"$$bm\":\"fn\"}")
+    }
+    o.finish()
+}
+
+/// The context a hosted `onRequest` returned, over `prev` (the context it
+/// was given). A field still holding what the host made from a marker keeps
+/// `prev`'s value. A result that is not an object (a Promise from an async
+/// hook, `undefined`) has no fields: every field reads as `undefined` would.
+pub fn decode_request_context(prev: blood_meridian.adapters.RequestContext, result: Option<std.json.Value>) -> blood_meridian.adapters.RequestContext {
+    let empty = blood_meridian.adapters.RequestContext {
+        adapter: "",
+        body: .Null,
+        headers: blood_meridian.adapters.Headers.new(),
+        model: "",
+        messages: [],
+        working_directory: "",
+        should_track_file_changes: false,
+        metadata: .Null,
+        env: prev.env.clone(),
+    }
+    let .Some(v) = result else { return empty }
+    if !blood_meridian.adapters.is_record(v) {
+        return empty
+    }
+    let c = empty
+    c.adapter = blood_meridian.adapters.str_prop(v, "adapter") ?? ""
+    c.body = if is_same(v, "body") { prev.body.clone() } else { blood_meridian.adapters.prop(v, "body") ?? .Null }
+    c.headers = if is_same(v, "headers") { prev.headers.clone() } else { headers_of(blood_meridian.adapters.prop(v, "headers")) }
+    c.model = blood_meridian.adapters.str_prop(v, "model") ?? ""
+    c.messages = blood_meridian.adapters.array_prop(v, "messages") ?? []
+    c.system_context = blood_meridian.adapters.str_prop(v, "systemContext")
+    c.tools = blood_meridian.adapters.array_prop(v, "tools")
+    c.stream = blood_meridian.adapters.js_truthy(blood_meridian.adapters.prop(v, "stream"))
+    c.working_directory = blood_meridian.adapters.str_prop(v, "workingDirectory") ?? ""
+    c.blocked_tools = strs_of(blood_meridian.adapters.array_prop(v, "blockedTools")) ?? []
+    c.incompatible_tools = strs_of(blood_meridian.adapters.array_prop(v, "incompatibleTools")) ?? []
+    c.allowed_mcp_tools = strs_of(blood_meridian.adapters.array_prop(v, "allowedMcpTools")) ?? []
+    c.core_tool_names = strs_of(blood_meridian.adapters.array_prop(v, "coreToolNames"))
+    c.sdk_agents = agents_of(prev.sdk_agents, blood_meridian.adapters.prop(v, "sdkAgents"))
+    c.sdk_hooks = if is_same(v, "sdkHooks") { prev.sdk_hooks.clone() } else { .None }
+    c.passthrough = opt_bool(blood_meridian.adapters.prop(v, "passthrough"))
+    c.setting_sources = strs_of(blood_meridian.adapters.array_prop(v, "settingSources"))
+    c.supports_thinking = blood_meridian.adapters.js_truthy(blood_meridian.adapters.prop(v, "supportsThinking"))
+    c.should_track_file_changes = blood_meridian.adapters.js_truthy(blood_meridian.adapters.prop(v, "shouldTrackFileChanges"))
+    c.leaks_cwd_via_system_reminder = blood_meridian.adapters.js_truthy(blood_meridian.adapters.prop(v, "leaksCwdViaSystemReminder"))
+    c.hides_internal_tools = opt_bool(blood_meridian.adapters.prop(v, "hidesInternalTools"))
+    c.prefers_streaming = opt_bool(blood_meridian.adapters.prop(v, "prefersStreaming"))
+    c.file_change_mapper = if is_same(v, "extractFileChangesFromToolUse") { prev.file_change_mapper } else { .None }
+    c.metadata = blood_meridian.adapters.prop(v, "metadata") ?? .Null
+    c
+}
+
+/// `SessionContext` as JSON, in the key order of the object literal
+/// server.ts builds (`undefined` fields are left out, as JSON does).
+pub fn encode_session_context(c: blood_meridian.adapters.SessionContext) -> str {
+    let o = JsonOut.new()
+    o.str_field("adapter", c.adapter)
+    o.str_field("lineage", c.lineage)
+    if c.reason is .Some(r) {
+        o.str_field("reason", r)
+    }
+    if c.session_key is .Some(k) {
+        o.str_field("sessionKey", k)
+    }
+    if c.stored_count is .Some(n) {
+        o.raw_field("storedCount", "$n")
+    }
+    if c.incoming_count is .Some(n) {
+        o.raw_field("incomingCount", "$n")
+    }
+    if c.prefix_overlap is .Some(n) {
+        o.raw_field("prefixOverlap", "$n")
+    }
+    if c.mismatch is .Some(m) {
+        o.raw_field("mismatch", blood_meridian.adapters.js_stringify(m))
+    }
+    if c.extra is .Some(e) {
+        for k in blood_meridian.adapters.js_object_keys(e) {
+            if is_session_key(k) {
+                continue
+            }
+            if e.get_view(k) is .Some(x) {
+                o.raw_field(k, blood_meridian.adapters.js_stringify(x.to_owned()))
+            }
+        }
+    }
+    o.finish()
+}
+
+priv fn is_session_key(k: str) -> bool {
+    k == "adapter" || k == "lineage" || k == "reason" || k == "sessionKey" || k == "storedCount" || k == "incomingCount" || k == "prefixOverlap" || k == "mismatch"
+}
+
+/// The context a hosted `onSession` returned. Nothing downstream reads it,
+/// as upstream; it is decoded for the plugins after it.
+pub fn decode_session_context(prev: blood_meridian.adapters.SessionContext, result: Option<std.json.Value>) -> blood_meridian.adapters.SessionContext {
+    let empty = blood_meridian.adapters.SessionContext { adapter: "", lineage: "" }
+    let .Some(v) = result else { return empty }
+    if !blood_meridian.adapters.is_record(v) {
+        return empty
+    }
+    let extra = std.json.object()
+    let any = false
+    for k in blood_meridian.adapters.js_object_keys(v) {
+        if is_session_key(k) {
+            continue
+        }
+        if v.get_view(k) is .Some(x) {
+            extra.push(k, x.to_owned())
+            any = true
+        }
+    }
+    let e = extra.finish()
+    blood_meridian.adapters.SessionContext {
+        adapter: blood_meridian.adapters.str_prop(v, "adapter") ?? "",
+        lineage: blood_meridian.adapters.str_prop(v, "lineage") ?? "",
+        reason: blood_meridian.adapters.str_prop(v, "reason"),
+        session_key: blood_meridian.adapters.str_prop(v, "sessionKey"),
+        stored_count: count_of(v, "storedCount"),
+        incoming_count: count_of(v, "incomingCount"),
+        prefix_overlap: count_of(v, "prefixOverlap"),
+        mismatch: match blood_meridian.adapters.prop(v, "mismatch") {
+            .Some(.Null) => .None,
+            m => m,
+        },
+        extra: if any { .Some(e) } else { .None },
+    }
+}
+
+/// `ResponseContext` as JSON.
+pub fn encode_response_context(c: blood_meridian.adapters.ResponseContext) -> str {
+    let o = JsonOut.new()
+    o.str_field("adapter", c.adapter)
+    o.raw_field("content", values_json(c.content))
+    if c.usage is .Some(u) {
+        o.raw_field("usage", blood_meridian.adapters.js_stringify(u))
+    }
+    o.raw_field("metadata", blood_meridian.adapters.js_stringify(c.metadata))
+    o.finish()
+}
+
+/// The context a hosted `onResponse` returned.
+pub fn decode_response_context(prev: blood_meridian.adapters.ResponseContext, result: Option<std.json.Value>) -> blood_meridian.adapters.ResponseContext {
+    let empty = blood_meridian.adapters.ResponseContext { adapter: "", content: [], metadata: .Null }
+    let .Some(v) = result else { return empty }
+    if !blood_meridian.adapters.is_record(v) {
+        return empty
+    }
+    let _ = prev
+    blood_meridian.adapters.ResponseContext {
+        adapter: blood_meridian.adapters.str_prop(v, "adapter") ?? "",
+        content: blood_meridian.adapters.array_prop(v, "content") ?? [],
+        usage: blood_meridian.adapters.prop(v, "usage"),
+        metadata: blood_meridian.adapters.prop(v, "metadata") ?? .Null,
+    }
+}
+
+/// `TelemetryContext` as JSON.
+pub fn encode_telemetry_context(c: blood_meridian.adapters.TelemetryContext) -> str {
+    let o = JsonOut.new()
+    o.str_field("adapter", c.adapter)
+    o.str_field("model", c.model)
+    o.str_field("requestId", c.request_id)
+    o.raw_field("durationMs", blood_meridian.adapters.js_format_number(c.duration_ms))
+    o.raw_field("inputTokens", "${c.input_tokens}")
+    o.raw_field("outputTokens", "${c.output_tokens}")
+    o.raw_field("cacheReadTokens", "${c.cache_read_tokens}")
+    o.raw_field("cacheCreationTokens", "${c.cache_creation_tokens}")
+    o.raw_field("cacheHitRate", blood_meridian.adapters.js_format_number(c.cache_hit_rate))
+    o.finish()
+}
+
+// ---- Helpers ----
+
+/// A compact JSON object under construction.
+priv struct JsonOut {
+    text: str = "{"
+    first: bool = true
+}
+
+priv fn JsonOut.new() -> JsonOut {
+    JsonOut {}
+}
+
+priv fn JsonOut.raw_field(mut o: JsonOut, key: str, raw: str) {
+    if !o.first {
+        o.text.push(",")
+    }
+    o.first = false
+    o.text.push(blood_meridian.adapters.js_quote(key))
+    o.text.push(":")
+    o.text.push(raw)
+}
+
+priv fn JsonOut.str_field(mut o: JsonOut, key: str, value: str) {
+    o.raw_field(key, blood_meridian.adapters.js_quote(value))
+}
+
+priv fn JsonOut.bool_field(mut o: JsonOut, key: str, value: bool) {
+    o.raw_field(key, if value { "true" } else { "false" })
+}
+
+priv fn JsonOut.finish(move o: JsonOut) -> str {
+    let t = o.text
+    t.push("}")
+    t
+}
+
+priv fn values_json(vs: Vec<std.json.Value>) -> str {
+    let out: str = "["
+    for i in 0..vs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(blood_meridian.adapters.js_stringify(vs[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn strs_json(xs: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..xs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(blood_meridian.adapters.js_quote(xs[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn headers_json(h: blood_meridian.adapters.Headers) -> str {
+    let out: str = "["
+    let names = h.names_view()
+    for i in 0..names.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("[")
+        out.push(blood_meridian.adapters.js_quote(names[i]))
+        out.push(",")
+        out.push(blood_meridian.adapters.js_quote(h.get(names[i]) ?? ""))
+        out.push("]")
+    }
+    out.push("]")
+    out
+}
+
+/// `JSON.stringify(headers)` under Bun: lower-case names, sorted.
+priv fn headers_plain(h: blood_meridian.adapters.Headers) -> str {
+    let names: Vec<str> = []
+    for n in h.names_view() {
+        names.push(n.clone())
+    }
+    names.sort()
+    let o = JsonOut.new()
+    for n in names {
+        o.str_field(n, h.get(n) ?? "")
+    }
+    o.finish()
+}
+
+/// `{"$bm":"same","key":<key>}` at `v[key]`: the host returned what it made.
+priv fn is_same(v: std.json.Value, key: str) -> bool {
+    let .Some(m) = blood_meridian.adapters.prop(v, key) else { return false }
+    blood_meridian.adapters.prop_is(m, "$$bm", "same") && blood_meridian.adapters.prop_is(m, "key", key)
+}
+
+priv fn headers_of(v: Option<std.json.Value>) -> blood_meridian.adapters.Headers {
+    let h = blood_meridian.adapters.Headers.new()
+    let .Some(m) = v else { return h }
+    if !blood_meridian.adapters.prop_is(m, "$$bm", "headers") {
+        return h
+    }
+    for e in blood_meridian.adapters.array_prop(m, "entries") ?? [] {
+        let pair = blood_meridian.adapters.items_of(e)
+        if pair.len() == 2 && pair[0] is .Str(n) && pair[1] is .Str(x) {
+            h.set(n, x)
+        }
+    }
+    h
+}
+
+priv fn strs_of(v: Option<Vec<std.json.Value>>) -> Option<Vec<str>> {
+    let .Some(items) = v else { return .None }
+    let out: Vec<str> = []
+    for x in items {
+        if x is .Str(s) {
+            out.push(s.clone())
+        }
+    }
+    .Some(out)
+}
+
+priv fn opt_bool(v: Option<std.json.Value>) -> Option<bool> {
+    let .Some(x) = v else { return .None }
+    if x is .Bool(b) {
+        return .Some(b)
+    }
+    .Some(blood_meridian.adapters.js_truthy(.Some(x.clone())))
+}
+
+priv fn count_of(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) && x is .Number { .. } {
+        return .Some(num_prop(v, key).to_u64())
+    }
+    .None
+}
+
+/// `sdkAgents` as a plugin left it: unchanged keeps `prev`, so definitions
+/// keep exactly what the built-in transform made.
+priv fn agents_of(prev: blood_meridian.adapters.AgentDefs, v: Option<std.json.Value>) -> blood_meridian.adapters.AgentDefs {
+    let .Some(x) = v else { return blood_meridian.adapters.AgentDefs.new() }
+    if blood_meridian.adapters.js_stringify(x) == blood_meridian.adapters.js_stringify(prev.to_json()) {
+        return prev.clone()
+    }
+    let out = blood_meridian.adapters.AgentDefs.new()
+    if !blood_meridian.adapters.is_record(x) {
+        return out
+    }
+    for k in blood_meridian.adapters.js_object_keys(x) {
+        let .Some(d) = blood_meridian.adapters.prop(x, k) else { continue }
+        out.set(k, blood_meridian.adapters.AgentDefinition {
+            description: blood_meridian.adapters.str_prop(d, "description") ?? "",
+            prompt: blood_meridian.adapters.str_prop(d, "prompt") ?? "",
+            model: blood_meridian.adapters.str_prop(d, "model") ?? "",
+            tools: strs_of(blood_meridian.adapters.array_prop(d, "tools")),
+        })
+    }
+    out
+}

@@ -39,6 +39,8 @@ pub struct LoadedPlugin {
     pub transform: blood_meridian.adapters.Transform
     /// Set when the file needs the JavaScript plugin host. Not upstream's.
     pub needs_host: bool = false
+    /// Where the JavaScript plugin host holds this plugin. Not upstream's.
+    pub hosted: Option<HostedRef> = .None
 }
 
 /// A throw out of `loadPlugins`: `message` is `err.message` and `text` is
@@ -168,6 +170,12 @@ pub struct PluginLoad {
 /// The loading half of `loadPlugins`: `probes[i]` belongs to `plan[i]` and
 /// is ignored for a disabled item.
 pub fn load_planned(plan: Vec<PlanItem>, probes: Vec<ModuleProbe>) -> PluginLoad {
+    load_planned_hosted(plan, probes, HostedLoad {})
+}
+
+/// `load_planned`, with what the JavaScript plugin host made of the items
+/// that have no native port (plugin_host_loader.blood).
+pub fn load_planned_hosted(plan: Vec<PlanItem>, probes: Vec<ModuleProbe>, hosted: HostedLoad) -> PluginLoad {
     let out = PluginLoad { plugins: [], stats: PluginStatsTable.new(), warnings: [] }
     let seen_names: Vec<str> = []
     for i in 0..plan.len() {
@@ -186,16 +194,28 @@ pub fn load_planned(plan: Vec<PlanItem>, probes: Vec<ModuleProbe>) -> PluginLoad
         }
         let transforms = match identity {
             .NeedsHost(reason) => {
-                out.warnings.push(needs_host_warning(item.file_path, reason))
-                let p = placeholder(item, .Error, .Some("${NEEDS_HOST}: $reason"))
-                p.needs_host = true
-                out.plugins.push(p)
-                continue
+                match hosted.module_for(i) {
+                    .Some((_, .Failed(message))) => {
+                        let p = placeholder(item, .Error, .Some(message.clone()))
+                        p.needs_host = true
+                        out.plugins.push(p)
+                        continue
+                    },
+                    .Some((m, .Loaded(exports))) => hosted_items(m, exports),
+                    .None => {
+                        out.warnings.push(hosted.skipped_warning(item.file_path, reason))
+                        let p = placeholder(item, .Error, .Some("${NEEDS_HOST}: ${hosted.skipped_reason(reason)}"))
+                        p.needs_host = true
+                        out.plugins.push(p)
+                        continue
+                    },
+                }
             },
-            .Native(ts) => ts.clone(),
+            .Native(ts) => native_items(ts),
         }
-        for t in transforms {
-            let v = validate_transform(t)
+        for item_t in transforms {
+            let t = item_t.transform
+            let v = item_t.validation
             if !v.valid {
                 out.plugins.push(placeholder(item, .Error, v.error))
                 continue
@@ -208,6 +228,8 @@ pub fn load_planned(plan: Vec<PlanItem>, probes: Vec<ModuleProbe>) -> PluginLoad
                     hooks: v.hooks.clone(),
                     path: item.file_path.clone(),
                     transform: t.clone(),
+                    needs_host: item_t.hosted.is_some(),
+                    hosted: item_t.hosted,
                 })
                 continue
             }
@@ -222,6 +244,8 @@ pub fn load_planned(plan: Vec<PlanItem>, probes: Vec<ModuleProbe>) -> PluginLoad
                 status: .Active,
                 path: item.file_path.clone(),
                 transform: t.clone(),
+                needs_host: item_t.hosted.is_some(),
+                hosted: item_t.hosted,
             })
         }
     }

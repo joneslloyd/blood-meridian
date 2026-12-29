@@ -6,84 +6,35 @@ namespace blood_meridian.plugins
 // failed one records the error, and both stamp `Date.now()`. The runners in
 // transform_core.blood have no way to report a successful call or its
 // duration, so these repeat their loops with the meter added; the failures
-// they collect log as `HookFailure.log_line`.
+// they collect log as `HookFailure.log_line`. The loops live in
+// plugin_host_runtime.blood (`run_*_hook_hosted`), which also run plugins the
+// JavaScript plugin host loaded; these runners are those with no host.
 
 /// `runTransformHook(transforms, "onRequest", ctx, adapterName)`, metered.
 pub fn run_request_hook_metered(transforms: [blood_meridian.adapters.Transform], move ctx: blood_meridian.adapters.RequestContext, adapter_name: str, mut stats: PluginStatsTable, mut failures: Vec<blood_meridian.adapters.HookFailure>) -> blood_meridian.adapters.RequestContext needs { std.sys.Clock } {
-    let acc = ctx
-    for t in transforms {
-        let .Some(f) = t.on_request else { continue }
-        if !t.applies_to(adapter_name) {
-            continue
-        }
-        let tracked = stats.is_tracked(t.name)
-        let start = if tracked { std.sys.Clock.now() } else { 0 }
-        match move f(acc) {
-            .Ok(next) => {
-                meter_ok(mut stats, tracked, t.name, "onRequest", start)
-                acc = next.clone()
-            },
-            .Err(e) => meter_err(mut stats, mut failures, tracked, t.name, "onRequest", e.clone()),
-        }
+    provide { PluginHost.Absent } {
+        run_request_hook_hosted(transforms, move ctx, adapter_name, mut stats, mut failures)
     }
-    acc
 }
 
 /// `runTransformHook(transforms, "onResponse", ctx, adapterName)`, metered.
 pub fn run_response_hook_metered(transforms: [blood_meridian.adapters.Transform], move ctx: blood_meridian.adapters.ResponseContext, adapter_name: str, mut stats: PluginStatsTable, mut failures: Vec<blood_meridian.adapters.HookFailure>) -> blood_meridian.adapters.ResponseContext needs { std.sys.Clock } {
-    let acc = ctx
-    for t in transforms {
-        let .Some(f) = t.on_response else { continue }
-        if !t.applies_to(adapter_name) {
-            continue
-        }
-        let tracked = stats.is_tracked(t.name)
-        let start = if tracked { std.sys.Clock.now() } else { 0 }
-        match move f(acc) {
-            .Ok(next) => {
-                meter_ok(mut stats, tracked, t.name, "onResponse", start)
-                acc = next.clone()
-            },
-            .Err(e) => meter_err(mut stats, mut failures, tracked, t.name, "onResponse", e.clone()),
-        }
+    provide { PluginHost.Absent } {
+        run_response_hook_hosted(transforms, move ctx, adapter_name, mut stats, mut failures)
     }
-    acc
 }
 
 /// `runTransformHook(transforms, "onSession", ctx, adapterName)`, metered.
 pub fn run_session_hook_metered(transforms: [blood_meridian.adapters.Transform], move ctx: blood_meridian.adapters.SessionContext, adapter_name: str, mut stats: PluginStatsTable, mut failures: Vec<blood_meridian.adapters.HookFailure>) -> blood_meridian.adapters.SessionContext needs { std.sys.Clock } {
-    let acc = ctx
-    for t in transforms {
-        let .Some(f) = t.on_session else { continue }
-        if !t.applies_to(adapter_name) {
-            continue
-        }
-        let tracked = stats.is_tracked(t.name)
-        let start = if tracked { std.sys.Clock.now() } else { 0 }
-        match move f(acc) {
-            .Ok(next) => {
-                meter_ok(mut stats, tracked, t.name, "onSession", start)
-                acc = next.clone()
-            },
-            .Err(e) => meter_err(mut stats, mut failures, tracked, t.name, "onSession", e.clone()),
-        }
+    provide { PluginHost.Absent } {
+        run_session_hook_hosted(transforms, move ctx, adapter_name, mut stats, mut failures)
     }
-    acc
 }
 
 /// `runObserveHook(transforms, "onTelemetry", ctx, adapterName)`, metered.
 pub fn run_telemetry_hook_metered(transforms: [blood_meridian.adapters.Transform], ctx: blood_meridian.adapters.TelemetryContext, adapter_name: str, mut stats: PluginStatsTable, mut failures: Vec<blood_meridian.adapters.HookFailure>) needs { std.sys.Clock } {
-    for t in transforms {
-        let .Some(f) = t.on_telemetry else { continue }
-        if !t.applies_to(adapter_name) {
-            continue
-        }
-        let tracked = stats.is_tracked(t.name)
-        let start = if tracked { std.sys.Clock.now() } else { 0 }
-        match f(ctx) {
-            .Ok(_) => meter_ok(mut stats, tracked, t.name, "onTelemetry", start),
-            .Err(e) => meter_err(mut stats, mut failures, tracked, t.name, "onTelemetry", e.clone()),
-        }
+    provide { PluginHost.Absent } {
+        run_telemetry_hook_hosted(transforms, ctx, adapter_name, mut stats, mut failures)
     }
 }
 

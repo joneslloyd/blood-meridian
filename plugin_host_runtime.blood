@@ -1,0 +1,301 @@
+namespace blood_meridian.plugins
+
+// Hosted plugins in the pipeline (plan task L3). A plugin the JavaScript
+// host runs is a `Transform` whose hooks return `HOSTED_HOOK`; the hosted
+// runners below are upstream's `runTransformHook` and `runObserveHook` with
+// the plugin statistics, and send those hooks to the host through the
+// `PluginHost` service. The metered runners (plugin_runtime.blood) are these
+// runners with no host.
+
+/// The JavaScript plugin host, as the loader and the pipeline use it.
+pub shareable service PluginHost default PluginHost.Absent {
+    /// Imports `paths` (a reload: the previous modules go).
+    fn load(paths: Vec<str>) -> Result<Vec<HostedModule>, str>;
+    /// Names the exports that are active plugins.
+    fn activate(bindings: Vec<HostedBinding>) -> Result<(), str>;
+    fn call(req: HookCallReq) -> HookReply;
+}
+
+/// No host: nothing loads and no hosted hook runs.
+pub layer PluginHost.Absent: PluginHost {
+    fn load(paths: Vec<str>) -> Result<Vec<HostedModule>, str> {
+        if paths.is_empty() {
+            return .Ok([])
+        }
+        .Err("the JavaScript plugin host is not running")
+    }
+
+    fn activate(_bindings: Vec<HostedBinding>) -> Result<(), str> {
+        .Ok(())
+    }
+
+    fn call(_req: HookCallReq) -> HookReply {
+        .Unavailable("the JavaScript plugin host is not running")
+    }
+}
+
+/// The host thread (`run_plugin_host`) reached over `calls`.
+pub layer PluginHost.Live(calls: std.sync.Channel<HostCall>): PluginHost {
+    fn load(paths: Vec<str>) -> Result<Vec<HostedModule>, str> {
+        match host_request(calls, .Load(paths.clone())) {
+            .Body(b) => parse_load_reply(b),
+            .Down(why) => .Err(why.clone()),
+        }
+    }
+
+    fn activate(bindings: Vec<HostedBinding>) -> Result<(), str> {
+        match host_request(calls, .Activate(bindings.clone())) {
+            .Body(b) => {
+                if reply_error(b) is .Some(e) {
+                    return .Err(e)
+                }
+                .Ok(())
+            },
+            .Down(why) => .Err(why.clone()),
+        }
+    }
+
+    fn call(req: HookCallReq) -> HookReply {
+        match host_request(calls, .Call(req.clone())) {
+            .Body(b) => parse_call_reply(b),
+            .Down(why) => .Unavailable(why.clone()),
+        }
+    }
+}
+
+/// The result the host still holds for the context the runner has, if the
+/// context is unchanged since it was decoded from that result.
+priv struct HostLink {
+    ref: u64
+    /// The wire encoding of the context decoded from that result.
+    wire: str
+}
+
+priv fn link_ref(link: Option<HostLink>, wire: str) -> Option<u64> {
+    if link is .Some(l) && l.wire == wire {
+        return .Some(l.ref)
+    }
+    .None
+}
+
+/// What one hosted call means for the runner.
+priv enum HostedStep {
+    /// Skipped by the host's own scoping check: no statistics.
+    Skip
+    Returned { ms: f64, ctx: Option<std.json.Value>, ref: Option<u64> }
+    Failed(str)
+}
+
+priv fn hosted_step(r: HookReply, mut stats: PluginStatsTable, mut failures: Vec<blood_meridian.adapters.HookFailure>, tracked: bool, name: str, hook: str) -> HostedStep needs { std.sys.Clock } {
+    match r {
+        .Skipped => .Skip,
+        .Returned { ms, ctx, ref, .. } => {
+            if tracked {
+                stats.record_invocation(name, hook, ms, wall_ms())
+            }
+            .Returned { ms, ctx: ctx.clone(), ref }
+        },
+        .Threw { message, .. } => {
+            meter_err(mut stats, mut failures, tracked, name, hook, message)
+            .Failed(message.clone())
+        },
+        .Unavailable(why) => {
+            meter_err(mut stats, mut failures, tracked, name, hook, why)
+            .Failed(why.clone())
+        },
+    }
+}
+
+/// `runTransformHook(transforms, "onRequest", ctx, adapterName)`, metered,
+/// with hosted plugins run by the host.
+pub fn run_request_hook_hosted(transforms: [blood_meridian.adapters.Transform], move ctx: blood_meridian.adapters.RequestContext, adapter_name: str, mut stats: PluginStatsTable, mut failures: Vec<blood_meridian.adapters.HookFailure>) -> blood_meridian.adapters.RequestContext needs { std.sys.Clock, PluginHost } {
+    let acc = ctx
+    let link: Option<HostLink> = .None
+    for t in transforms {
+        let .Some(f) = t.on_request else { continue }
+        if !t.applies_to(adapter_name) {
+            continue
+        }
+        let tracked = stats.is_tracked(t.name)
+        let start = if tracked { std.sys.Clock.now() } else { 0 }
+        match move f(acc) {
+            .Ok(next) => {
+                meter_ok(mut stats, tracked, t.name, "onRequest", start)
+                acc = next.clone()
+            },
+            .Err(e) => {
+                if e != HOSTED_HOOK {
+                    meter_err(mut stats, mut failures, tracked, t.name, "onRequest", e.clone())
+                    continue
+                }
+                let wire = encode_request_context(acc, true)
+                let r = PluginHost.call(HookCallReq { plugin: t.name.clone(), hook: "onRequest", adapter: adapter_name.clone(), ctx: wire.clone(), ref: link_ref(link, wire) })
+                if hosted_step(r, mut stats, mut failures, tracked, t.name, "onRequest") is .Returned { ctx: back, ref, .. } {
+                    let next = decode_request_context(acc, back)
+                    link = if ref is .Some(n) { .Some(HostLink { ref: n, wire: encode_request_context(next, true) }) } else { .None }
+                    acc = next
+                }
+            },
+        }
+    }
+    acc
+}
+
+/// `runTransformHook(transforms, "onResponse", ctx, adapterName)`, metered,
+/// with hosted plugins run by the host.
+pub fn run_response_hook_hosted(transforms: [blood_meridian.adapters.Transform], move ctx: blood_meridian.adapters.ResponseContext, adapter_name: str, mut stats: PluginStatsTable, mut failures: Vec<blood_meridian.adapters.HookFailure>) -> blood_meridian.adapters.ResponseContext needs { std.sys.Clock, PluginHost } {
+    let acc = ctx
+    let link: Option<HostLink> = .None
+    for t in transforms {
+        let .Some(f) = t.on_response else { continue }
+        if !t.applies_to(adapter_name) {
+            continue
+        }
+        let tracked = stats.is_tracked(t.name)
+        let start = if tracked { std.sys.Clock.now() } else { 0 }
+        match move f(acc) {
+            .Ok(next) => {
+                meter_ok(mut stats, tracked, t.name, "onResponse", start)
+                acc = next.clone()
+            },
+            .Err(e) => {
+                if e != HOSTED_HOOK {
+                    meter_err(mut stats, mut failures, tracked, t.name, "onResponse", e.clone())
+                    continue
+                }
+                let wire = encode_response_context(acc)
+                let r = PluginHost.call(HookCallReq { plugin: t.name.clone(), hook: "onResponse", adapter: adapter_name.clone(), ctx: wire.clone(), ref: link_ref(link, wire) })
+                if hosted_step(r, mut stats, mut failures, tracked, t.name, "onResponse") is .Returned { ctx: back, ref, .. } {
+                    let next = decode_response_context(acc, back)
+                    link = if ref is .Some(n) { .Some(HostLink { ref: n, wire: encode_response_context(next) }) } else { .None }
+                    acc = next
+                }
+            },
+        }
+    }
+    acc
+}
+
+/// `runTransformHook(transforms, "onSession", ctx, adapterName)`, metered,
+/// with hosted plugins run by the host.
+pub fn run_session_hook_hosted(transforms: [blood_meridian.adapters.Transform], move ctx: blood_meridian.adapters.SessionContext, adapter_name: str, mut stats: PluginStatsTable, mut failures: Vec<blood_meridian.adapters.HookFailure>) -> blood_meridian.adapters.SessionContext needs { std.sys.Clock, PluginHost } {
+    let acc = ctx
+    let link: Option<HostLink> = .None
+    for t in transforms {
+        let .Some(f) = t.on_session else { continue }
+        if !t.applies_to(adapter_name) {
+            continue
+        }
+        let tracked = stats.is_tracked(t.name)
+        let start = if tracked { std.sys.Clock.now() } else { 0 }
+        match move f(acc) {
+            .Ok(next) => {
+                meter_ok(mut stats, tracked, t.name, "onSession", start)
+                acc = next.clone()
+            },
+            .Err(e) => {
+                if e != HOSTED_HOOK {
+                    meter_err(mut stats, mut failures, tracked, t.name, "onSession", e.clone())
+                    continue
+                }
+                let wire = encode_session_context(acc)
+                let r = PluginHost.call(HookCallReq { plugin: t.name.clone(), hook: "onSession", adapter: adapter_name.clone(), ctx: wire.clone(), ref: link_ref(link, wire) })
+                if hosted_step(r, mut stats, mut failures, tracked, t.name, "onSession") is .Returned { ctx: back, ref, .. } {
+                    let next = decode_session_context(acc, back)
+                    link = if ref is .Some(n) { .Some(HostLink { ref: n, wire: encode_session_context(next) }) } else { .None }
+                    acc = next
+                }
+            },
+        }
+    }
+    acc
+}
+
+/// `runObserveHook(transforms, "onTelemetry", ctx, adapterName)`, metered,
+/// with hosted plugins run by the host.
+pub fn run_telemetry_hook_hosted(transforms: [blood_meridian.adapters.Transform], ctx: blood_meridian.adapters.TelemetryContext, adapter_name: str, mut stats: PluginStatsTable, mut failures: Vec<blood_meridian.adapters.HookFailure>) needs { std.sys.Clock, PluginHost } {
+    let wire = encode_telemetry_context(ctx)
+    for t in transforms {
+        let .Some(f) = t.on_telemetry else { continue }
+        if !t.applies_to(adapter_name) {
+            continue
+        }
+        let tracked = stats.is_tracked(t.name)
+        let start = if tracked { std.sys.Clock.now() } else { 0 }
+        match f(ctx) {
+            .Ok(_) => meter_ok(mut stats, tracked, t.name, "onTelemetry", start),
+            .Err(e) => {
+                if e != HOSTED_HOOK {
+                    meter_err(mut stats, mut failures, tracked, t.name, "onTelemetry", e.clone())
+                    continue
+                }
+                let r = PluginHost.call(HookCallReq { plugin: t.name.clone(), hook: "onTelemetry", adapter: adapter_name.clone(), ctx: wire.clone() })
+                let _ = hosted_step(r, mut stats, mut failures, tracked, t.name, "onTelemetry")
+            },
+        }
+    }
+}
+
+// ---- The hook functions of a hosted plugin ----
+
+priv fn hosted_request(_c: blood_meridian.adapters.RequestContext) -> Result<blood_meridian.adapters.RequestContext, str> {
+    .Err(HOSTED_HOOK)
+}
+
+priv fn hosted_response(_c: blood_meridian.adapters.ResponseContext) -> Result<blood_meridian.adapters.ResponseContext, str> {
+    .Err(HOSTED_HOOK)
+}
+
+priv fn hosted_telemetry(_c: blood_meridian.adapters.TelemetryContext) -> Result<(), str> {
+    .Err(HOSTED_HOOK)
+}
+
+priv fn hosted_session(_c: blood_meridian.adapters.SessionContext) -> Result<blood_meridian.adapters.SessionContext, str> {
+    .Err(HOSTED_HOOK)
+}
+
+priv fn hosted_opaque(_c: blood_meridian.adapters.OpaqueContext) -> Result<blood_meridian.adapters.OpaqueContext, str> {
+    .Err(HOSTED_HOOK)
+}
+
+/// The `Transform` standing for a hosted export that validated with `hooks`.
+/// An `adapters` value that is not an array is left to the host's own
+/// scoping check, which applies JavaScript's `includes` to it.
+pub fn hosted_transform(e: HostedExport, hooks: Vec<str>) -> blood_meridian.adapters.Transform {
+    let adapters: Option<Vec<str>> = match e.shape.adapters {
+        .None => .None,
+        .Some(list) => {
+            let names: Vec<str> = []
+            for a in list {
+                if a is .Some(n) {
+                    names.push(n.clone())
+                }
+            }
+            .Some(names)
+        },
+    }
+    let t = blood_meridian.adapters.Transform {
+        name: e.shape.name.clone(),
+        description: e.description.clone(),
+        version: e.version.clone(),
+        adapters,
+    }
+    for h in hooks {
+        if h == "onRequest" {
+            t.on_request = .Some(hosted_request)
+        } else if h == "onResponse" {
+            t.on_response = .Some(hosted_response)
+        } else if h == "onTelemetry" {
+            t.on_telemetry = .Some(hosted_telemetry)
+        } else if h == "onSession" {
+            t.on_session = .Some(hosted_session)
+        } else if h == "onToolUse" {
+            t.on_tool_use = .Some(hosted_opaque)
+        } else if h == "onToolResult" {
+            t.on_tool_result = .Some(hosted_opaque)
+        } else if h == "onError" {
+            t.on_error = .Some(hosted_opaque)
+        }
+    }
+    t
+}

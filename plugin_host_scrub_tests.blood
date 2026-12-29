@@ -1,0 +1,117 @@
+namespace blood_meridian.plugins
+
+// The published @rynfar/meridian-plugin-opencode-scrub 0.2.0, run by the
+// JavaScript plugin host, against the native port (plugin_opencode_scrub.blood)
+// and against upstream's own outputs. The package is not in the repository:
+// tools/goldens/plugin-host/scrub-check.sh fetches it with `npm pack` into a
+// temporary directory, writes upstream's outputs with
+// tools/goldens/plugins/ref.ts, and runs this test with BM_SCRUB_PKG and
+// BM_SCRUB_REF naming them. Without them the test checks nothing.
+
+/// The host's output, dropped.
+priv layer HostOutput.Ignore: HostOutput {
+    fn stdout(_text: str) {}
+
+    fn stderr(_text: str) {}
+}
+
+priv fn scrub_ctx(adapter: str, system: Option<str>) -> blood_meridian.adapters.RequestContext {
+    blood_meridian.adapters.create_request_context(blood_meridian.adapters.RequestParams {
+        adapter: adapter.clone(),
+        body: .Null,
+        headers: blood_meridian.adapters.Headers.new(),
+        model: "m",
+        messages: [],
+        system_context: system.clone(),
+        working_directory: "/tmp",
+    })
+}
+
+/// The system prompt after the native port's onRequest.
+priv fn native_scrub(adapter: str, system: Option<str>) -> Option<str> {
+    let failures: Vec<blood_meridian.adapters.HookFailure> = []
+    let out = blood_meridian.adapters.run_request_hook([opencode_scrub_transform()], scrub_ctx(adapter, system), adapter, mut failures)
+    out.system_context
+}
+
+/// The system prompt after the published plugin's onRequest, in the host.
+priv fn hosted_scrub(pipeline: [blood_meridian.adapters.Transform], adapter: str, system: Option<str>, mut stats: PluginStatsTable) -> Option<str> needs { std.sys.Clock, PluginHost } {
+    let failures: Vec<blood_meridian.adapters.HookFailure> = []
+    let out = run_request_hook_hosted(pipeline, scrub_ctx(adapter, system), adapter, mut stats, mut failures)
+    if !failures.is_empty() {
+        return .Some("<failed: ${failures[0].message}>")
+    }
+    out.system_context
+}
+
+test "opencode-scrub 0.2.0 in the JavaScript plugin host matches the native port and upstream" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pkg = std.sys.Env.var("BM_SCRUB_PKG") ?? ""
+        let ref_path = std.sys.Env.var("BM_SCRUB_REF") ?? ""
+        if pkg.is_empty() || ref_path.is_empty() {
+            return
+        }
+        let r = blood_meridian.adapters.js_parse(std.sys.Fs.read_text(ref_path)?) ?? .Null
+        let calls = std.sync.Channel.new<HostCall>(0)
+        let out = std.sync.Channel.unbounded<str>()
+        let settings = HostSettings {}
+        let checked: u64 = 0
+        scope {
+            let task = fork {
+                provide { HostOutput.Ignore } {
+                    run_plugin_host(calls, settings)
+                }
+            }
+            provide { PluginHost.Live(calls) } {
+                let mods: Vec<HostedModule> = match PluginHost.load(["$pkg/dist/index.js"]) {
+                    .Ok(m) => m.clone(),
+                    .Err(_) => [],
+                }
+                assert mods.len() == 1
+                if mods.len() == 1 && mods[0] is .Loaded(exports) {
+                    let items = hosted_items(0, exports)
+                    assert items.len() == 1 && items[0].validation.valid
+                    let t = items[0].transform.clone()
+                    let native = opencode_scrub_transform()
+                    assert t.name == native.name && t.version == native.version && t.description == native.description && t.adapters == native.adapters
+                    assert items[0].validation.hooks == hooks_of(native)
+                    assert PluginHost.activate([HostedBinding { name: t.name.clone(), at: HostedRef { module: 0, export: 0 } }]) == .Ok(())
+                    let stats = PluginStatsTable.new()
+                    stats.register(t.name)
+                    let pipeline: Vec<blood_meridian.adapters.Transform> = [t]
+                    // Every prompt of the scrub goldens, for the adapter it is
+                    // scoped to and one it is not.
+                    if r.get_view("prompts") is .Some(prompts) {
+                        let p = prompts.to_owned()
+                        for k in blood_meridian.adapters.js_object_keys(p) {
+                            let .Some(text) = blood_meridian.adapters.str_prop(p, k) else { continue }
+                            for adapter in ["opencode", "pi"] {
+                                let hosted = hosted_scrub(pipeline, adapter, .Some(text.clone()), mut stats)
+                                assert "$k/$adapter ${hosted ?? "<undefined>"}" == "$k/$adapter ${native_scrub(adapter, .Some(text.clone())) ?? "<undefined>"}"
+                                checked += 1
+                            }
+                            if r.get_view("scrub") is .Some(s) && s.get_view(k) is .Some(want) {
+                                let w = want.to_owned()
+                                assert hosted_scrub(pipeline, "opencode", .Some(text.clone()), mut stats) == blood_meridian.adapters.str_prop(w, "out")
+                            }
+                        }
+                    }
+                    // Upstream's pipeline outputs, from each request's `system`.
+                    for q in blood_meridian.adapters.array_prop(r, "requests") ?? [] {
+                        let adapter = blood_meridian.adapters.str_prop(q, "adapter") ?? ""
+                        let sys: Option<std.json.Value> = if blood_meridian.adapters.str_prop(q, "system") is .Some(j) { blood_meridian.adapters.js_parse(j) } else { .None }
+                        let system: Option<str> = .Some(blood_meridian.adapters.extract_system_text(sys))
+                        let hosted = hosted_scrub(pipeline, adapter, system, mut stats)
+                        assert hosted == native_scrub(adapter, system)
+                        assert hosted == blood_meridian.adapters.str_prop(q, "systemContext")
+                        checked += 1
+                    }
+                }
+            }
+            calls.close()
+            task.join_ok()
+        }
+        release_host(move calls, move out)
+        assert checked > 20
+    }
+}

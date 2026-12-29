@@ -1,0 +1,440 @@
+namespace blood_meridian.plugins
+
+// The JavaScript plugin host against upstream. test-fixtures/plugins/
+// golden.json is what upstream's own loader and pipeline made of the
+// scenarios in scenarios.json (tools/goldens/plugin-host/ref.ts, under Bun);
+// these tests run the same scenarios through Blood Meridian, with the host
+// under Bun, and compare contexts, `/plugins/list`, statistics and log lines
+// byte for byte (durations and timestamps masked).
+
+priv const FIXTURES_DIR: str = "test-fixtures/plugins"
+
+/// Host output as the tests collect it: `"1"` or `"2"` then the text.
+priv layer HostOutput.Collect(out: std.sync.Channel<str>): HostOutput {
+    fn stdout(text: str) {
+        let _ = out.send("1$text")
+    }
+
+    fn stderr(text: str) {
+        let _ = out.send("2$text")
+    }
+}
+
+/// What the host wrote since the last drain: (stdout lines, stderr lines).
+priv fn drain_output(out: std.sync.Channel<str>) -> (Vec<str>, Vec<str>) {
+    let o: str = ""
+    let e: str = ""
+    loop {
+        let .Ok(m) = out.try_recv() else { break }
+        if m.starts_with("1") {
+            o.push(m[1..])
+        } else {
+            e.push(m[1..])
+        }
+    }
+    (split_lines(o), split_lines(e))
+}
+
+priv fn split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in s.split("\n") {
+        out.push(l.clone())
+    }
+    if out.len() > 0 && out[out.len() - 1].is_empty() {
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+priv fn json_strs(v: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v else { return out }
+    for i in blood_meridian.adapters.items_of(x) {
+        if i is .Str(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Replaces the number after each `"<key>":` with `"<mask>"`.
+priv fn mask_numbers(s: str, key: str, mask: str) -> str {
+    let needle = "\"$key\":"
+    let out: str = ""
+    let at: u64 = 0
+    loop {
+        let found = s.find_from(needle, at) catch {
+            NotFound {} => break,
+        }
+        let start = found + needle.len()
+        let end = start
+        while end < s.len() && (s.byte(end) == '-' || s.byte(end) == '.' || s.byte(end) == 'e' || s.byte(end) == '+' || (s.byte(end) >= '0' && s.byte(end) <= '9')) {
+            end += 1
+        }
+        out.push(s[at..start])
+        if end > start {
+            out.push("\"$mask\"")
+        }
+        at = end
+    }
+    out.push(s[at..])
+    out
+}
+
+priv fn mask(s: str, fixtures: str) -> str {
+    let m = mask_numbers(s, "totalMs", "<ms>")
+    m = mask_numbers(m, "lastInvokedAt", "<now>")
+    m = mask_numbers(m, "at", "<now>")
+    m.replace(fixtures, "<FIXTURES>")
+}
+
+priv fn request_of(adapter: str, r: std.json.Value) -> blood_meridian.adapters.RequestContext {
+    let body = blood_meridian.adapters.prop(r, "body") ?? .Null
+    let h = blood_meridian.adapters.Headers.new()
+    for pair in blood_meridian.adapters.array_prop(r, "headers") ?? [] {
+        let kv = json_strs(.Some(pair.clone()))
+        if kv.len() == 2 {
+            h.set(kv[0], kv[1])
+        }
+    }
+    blood_meridian.adapters.create_request_context(blood_meridian.adapters.RequestParams {
+        adapter: adapter.clone(),
+        body: body.clone(),
+        headers: h,
+        model: blood_meridian.adapters.str_prop(r, "model") ?? "",
+        messages: blood_meridian.adapters.array_prop(body, "messages") ?? [],
+        system_context: blood_meridian.adapters.str_prop(r, "system"),
+        tools: blood_meridian.adapters.array_prop(body, "tools"),
+        stream: blood_meridian.adapters.prop_true(body, "stream"),
+        working_directory: blood_meridian.adapters.str_prop(r, "workingDirectory") ?? "",
+    })
+}
+
+priv fn num_of(v: std.json.Value, key: str) -> f64 {
+    if v.get_view(key) is .Some(x) && x is .Number { value } {
+        return std.num.parse_f64(value.text) ?? 0.0
+    }
+    0.0
+}
+
+priv fn telemetry_of(t: std.json.Value) -> blood_meridian.adapters.TelemetryContext {
+    blood_meridian.adapters.TelemetryContext {
+        adapter: blood_meridian.adapters.str_prop(t, "adapter") ?? "",
+        model: blood_meridian.adapters.str_prop(t, "model") ?? "",
+        request_id: blood_meridian.adapters.str_prop(t, "requestId") ?? "",
+        duration_ms: num_of(t, "durationMs"),
+        input_tokens: num_of(t, "inputTokens").to_u64(),
+        output_tokens: num_of(t, "outputTokens").to_u64(),
+        cache_read_tokens: num_of(t, "cacheReadTokens").to_u64(),
+        cache_creation_tokens: num_of(t, "cacheCreationTokens").to_u64(),
+        cache_hit_rate: num_of(t, "cacheHitRate"),
+    }
+}
+
+/// One step's outcome, in golden.json's terms.
+priv struct StepResult {
+    ctx: str = ""
+    failures: Vec<str> = []
+    stderr: Vec<str> = []
+    stdout: Vec<str> = []
+}
+
+priv fn run_step(step: std.json.Value, plugins: Vec<LoadedPlugin>, mut stats: PluginStatsTable, calls: std.sync.Channel<HostCall>, out: std.sync.Channel<str>) -> StepResult needs { std.sys.Clock, PluginHost } {
+    let hook = blood_meridian.adapters.str_prop(step, "hook") ?? ""
+    let adapter = blood_meridian.adapters.str_prop(step, "adapter") ?? ""
+    let pipeline = blood_meridian.adapters.build_pipeline(blood_meridian.adapters.get_adapter_transforms(adapter), active_transforms(plugins))
+    let failures: Vec<blood_meridian.adapters.HookFailure> = []
+    let r = StepResult {}
+    if hook == "onRequest" {
+        let ctx = request_of(adapter, blood_meridian.adapters.prop(step, "request") ?? .Null)
+        let back = run_request_hook_hosted(pipeline, move ctx, adapter, mut stats, mut failures)
+        r.ctx = encode_request_context(back, false)
+    } else if hook == "onSession" {
+        let s = decode_session_context(blood_meridian.adapters.SessionContext { adapter: "", lineage: "" }, blood_meridian.adapters.prop(step, "session"))
+        let back = run_session_hook_hosted(pipeline, move s, adapter, mut stats, mut failures)
+        r.ctx = encode_session_context(back)
+    } else if hook == "onResponse" {
+        let c = decode_response_context(blood_meridian.adapters.ResponseContext { adapter: "", content: [] }, blood_meridian.adapters.prop(step, "response"))
+        let back = run_response_hook_hosted(pipeline, move c, adapter, mut stats, mut failures)
+        r.ctx = encode_response_context(back)
+    } else if hook == "onTelemetry" {
+        run_telemetry_hook_hosted(pipeline, telemetry_of(blood_meridian.adapters.prop(step, "telemetry") ?? .Null), adapter, mut stats, mut failures)
+    }
+    // Let async hooks settle, as the reference waits for them.
+    let _ = host_request(calls, .Ping)
+    for f in failures {
+        r.failures.push(f.log_line())
+    }
+    let (o, e) = drain_output(out)
+    r.stdout = o
+    r.stderr = e
+    r
+}
+
+/// Runs scenario `name` with the host under `runtimes`, checking it against
+/// golden.json. `exact_logs` is off for runtimes other than the reference's
+/// (error messages are the runtime's own).
+priv fn check_scenario(name: str, runtimes: Vec<str>, exact_logs: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let fixtures = std.path.resolve(FIXTURES_DIR)?
+    let scenarios = blood_meridian.adapters.js_parse(std.sys.Fs.read_text("$fixtures/scenarios.json")?) ?? .Null
+    let golden = blood_meridian.adapters.js_parse(std.sys.Fs.read_text("$fixtures/golden.json")?) ?? .Null
+    let sc: std.json.Value = .Null
+    for s in blood_meridian.adapters.array_prop(scenarios, "scenarios") ?? [] {
+        if blood_meridian.adapters.str_prop(s, "name") == .Some(name.clone()) {
+            sc = s.clone()
+        }
+    }
+    let gs: std.json.Value = .Null
+    for s in blood_meridian.adapters.array_prop(golden, "scenarios") ?? [] {
+        if blood_meridian.adapters.str_prop(s, "name") == .Some(name.clone()) {
+            gs = s.clone()
+        }
+    }
+    assert !(sc is .Null) && !(gs is .Null)
+    let tmp = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let entries: Vec<str> = []
+    for p in blood_meridian.adapters.array_prop(sc, "plugins") ?? [] {
+        let path = blood_meridian.adapters.str_prop(p, "path") ?? ""
+        let enabled = blood_meridian.adapters.prop_true(p, "enabled")
+        entries.push("{\"path\":${blood_meridian.adapters.js_quote("$fixtures/$path")},\"enabled\":${if enabled { "true" } else { "false" }}}")
+    }
+    let config_path = tmp.join("plugins.json")?
+    std.sys.write_text(config_path, "{\"plugins\":[${std.text.join(entries, ",")}]}")?
+    let plugin_dir = tmp.join("plugins")?
+    let home = tmp.join("home")?
+    let calls = std.sync.Channel.new<HostCall>(0)
+    let out = std.sync.Channel.unbounded<str>()
+    let settings = HostSettings { runtimes: runtimes.clone() }
+    scope {
+        let task = fork {
+            provide { HostOutput.Collect(out) } {
+                run_plugin_host(calls, settings)
+            }
+        }
+        provide { PluginHost.Live(calls) } {
+            let loaded = load_plugins_hosted(plugin_dir, config_path, home)
+            assert loaded.is_ok()
+            if loaded is .Ok(load) {
+                let plugins = load.plugins
+                let stats = load.stats
+                assert load.warnings.is_empty()
+                assert plugins_loaded_line(plugins) == blood_meridian.adapters.str_prop(gs, "loadedLine")
+                let steps = blood_meridian.adapters.array_prop(gs, "steps") ?? []
+                let inputs = blood_meridian.adapters.array_prop(sc, "steps") ?? []
+                for i in 0..inputs.len() {
+                    let got = run_step(inputs[i], plugins, mut stats, calls, out)
+                    let want = steps[i]
+                    let hook = blood_meridian.adapters.str_prop(want, "hook") ?? ""
+                    if hook != "onTelemetry" {
+                        assert "$name/$i ${mask(got.ctx, fixtures)}" == "$name/$i ${blood_meridian.adapters.str_prop(want, "normalized") ?? ""}"
+                    }
+                    if exact_logs {
+                        assert got.failures == json_strs(blood_meridian.adapters.prop(want, "failures"))
+                        assert got.stderr == json_strs(blood_meridian.adapters.prop(want, "stderr"))
+                    } else {
+                        assert got.failures.len() == json_strs(blood_meridian.adapters.prop(want, "failures")).len()
+                    }
+                    assert got.stdout == json_strs(blood_meridian.adapters.prop(want, "stdout"))
+                }
+                if exact_logs {
+                    assert mask(plugins_list_json(plugins, stats), fixtures) == (blood_meridian.adapters.str_prop(gs, "list") ?? "")
+                }
+                if stats.get("slow") is .Some(s) {
+                    let total: f64 = 0.0
+                    for h in s.hooks {
+                        total = total + h.1.total_ms
+                    }
+                    assert total >= 120.0
+                }
+            }
+        }
+        calls.close()
+        task.join_ok()
+    }
+    release_host(move calls, move out)
+}
+
+test "golden: every hook, scoping, throws, a slow hook, logs, bad exports, ESM, CommonJS and TypeScript (Bun)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_scenario("main", ["bun"], true)?
+    }
+}
+
+test "golden: async hooks are not awaited, and a rejection is logged (Bun)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_scenario("async", ["bun"], true)?
+    }
+}
+
+test "golden: a hook that returns nothing breaks the plugins after it (Bun)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_scenario("undefined", ["bun"], true)?
+    }
+}
+
+test "the same contexts under Node" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_scenario("main", ["node"], false)?
+    }
+}
+
+test "the embedded host program is plugin-host/host.mjs" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("plugin-host/host.mjs")? == PLUGIN_HOST_SOURCE
+    }
+}
+
+/// Closes the host thread's request channel and its output channel.
+priv fn release_host(move calls: std.sync.Channel<HostCall>, move out: std.sync.Channel<str>) {
+    std.sync.Channel.close_drain(move calls) { move c =>
+        let HostCall { req: _, reply } = move c
+        reply.release()
+    }
+    std.sync.Channel.release(move out)
+}
+
+test "nothing to host: the runtime is never started" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.new<HostCall>(0)
+        let out = std.sync.Channel.unbounded<str>()
+        let settings = HostSettings { runtimes: ["/nonexistent/runtime"] }
+        scope {
+            let task = fork {
+                provide { HostOutput.Collect(out) } {
+                    run_plugin_host(calls, settings)
+                }
+            }
+            provide { PluginHost.Live(calls) } {
+                assert PluginHost.load([]) == .Ok([])
+                assert PluginHost.activate([]) == .Ok(())
+                assert PluginHost.call(HookCallReq { plugin: "p", hook: "onRequest", adapter: "pi", ctx: "{}" }) is .Unavailable(_)
+            }
+            assert host_request(calls, .Ping) is .Body(_)
+            calls.close()
+            task.join_ok()
+        }
+        release_host(move calls, move out)
+    }
+}
+
+test "no runtime: hosted plugins are listed as errors with the reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fixtures = std.path.resolve(FIXTURES_DIR)?
+        let tmp = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move tmp)
+        let config_path = tmp.join("plugins.json")?
+        std.sys.write_text(config_path, "{\"plugins\":[{\"path\":${blood_meridian.adapters.js_quote("$fixtures/system-prompt.mjs")},\"enabled\":true}]}")?
+        let plugin_dir = tmp.join("plugins")?
+        let home = tmp.join("home")?
+        let calls = std.sync.Channel.new<HostCall>(0)
+        let out = std.sync.Channel.unbounded<str>()
+        let settings = HostSettings { runtimes: ["/nonexistent/node", "/nonexistent/bun"] }
+        scope {
+            let task = fork {
+                provide { HostOutput.Collect(out) } {
+                    run_plugin_host(calls, settings)
+                }
+            }
+            provide { PluginHost.Live(calls) } {
+                let loaded = load_plugins_hosted(plugin_dir, config_path, home)
+                assert loaded.is_ok()
+                if loaded is .Ok(load) {
+                    assert load.plugins.len() == 1 && load.plugins[0].status == .Error && load.plugins[0].needs_host
+                    assert (load.plugins[0].error ?? "") == "Needs the JavaScript plugin host: no JavaScript runtime for plugins: /nonexistent/node and /nonexistent/bun not found on PATH (install Node.js 22 or later, or Bun)"
+                    assert load.warnings.len() == 1 && load.warnings[0].contains("which is unavailable")
+                }
+            }
+            calls.close()
+            task.join_ok()
+        }
+        release_host(move calls, move out)
+    }
+}
+
+priv fn crash_ctx(crash: bool) -> blood_meridian.adapters.RequestContext {
+    let c = blood_meridian.adapters.create_request_context(blood_meridian.adapters.RequestParams { adapter: "pi", body: .Null, headers: blood_meridian.adapters.Headers.new(), model: "m", messages: [], working_directory: "/w" })
+    if crash {
+        c.metadata = blood_meridian.adapters.js_parse("{\"crash\":true}") ?? .Null
+    }
+    c
+}
+
+priv fn pause(ms: u64) {
+    let ch = std.sync.Channel.new<u8>(1)
+    let _ = ch.recv_timeout(ms * 1_000_000)
+    std.sync.Channel.release(move ch)
+}
+
+test "a crashed host fails the call, backs off, then restarts with its plugins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fixtures = std.path.resolve(FIXTURES_DIR)?
+        let tmp = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move tmp)
+        let config_path = tmp.join("plugins.json")?
+        std.sys.write_text(config_path, "{\"plugins\":[{\"path\":${blood_meridian.adapters.js_quote("$fixtures/crash.mjs")},\"enabled\":true}]}")?
+        let plugin_dir = tmp.join("plugins")?
+        let home = tmp.join("home")?
+        let calls = std.sync.Channel.new<HostCall>(0)
+        let out = std.sync.Channel.unbounded<str>()
+        let settings = HostSettings { runtimes: ["bun"], backoff_min_ms: 300, backoff_max_ms: 1200 }
+        scope {
+            let task = fork {
+                provide { HostOutput.Collect(out) } {
+                    run_plugin_host(calls, settings)
+                }
+            }
+            provide { PluginHost.Live(calls) } {
+                let loaded = load_plugins_hosted(plugin_dir, config_path, home)
+                assert loaded.is_ok()
+                if loaded is .Ok(load) {
+                    let stats = load.stats
+                    let pipeline = active_transforms(load.plugins)
+                    let failures: Vec<blood_meridian.adapters.HookFailure> = []
+                    let ok = run_request_hook_hosted(pipeline, crash_ctx(false), "pi", mut stats, mut failures)
+                    assert blood_meridian.adapters.js_stringify(ok.metadata) == "{\"alive\":true}" && failures.is_empty()
+                    let down = run_request_hook_hosted(pipeline, crash_ctx(true), "pi", mut stats, mut failures)
+                    assert blood_meridian.adapters.js_stringify(down.metadata) == "{\"crash\":true}"
+                    assert failures.len() == 1
+                    assert failures[0].log_line() == "[PLUGIN] Transform \"crash\" threw in onRequest: the JavaScript plugin host exited with code 3 during the call"
+                    let _ = run_request_hook_hosted(pipeline, crash_ctx(false), "pi", mut stats, mut failures)
+                    assert failures.len() == 2 && failures[1].message.contains("restarts in")
+                    pause(400)
+                    let again = run_request_hook_hosted(pipeline, crash_ctx(false), "pi", mut stats, mut failures)
+                    assert blood_meridian.adapters.js_stringify(again.metadata) == "{\"alive\":true}" && failures.len() == 2
+                    let s = stats.get("crash") ?? PluginStats {}
+                    assert s.hooks.len() == 1 && s.hooks[0].1.invocations == 2 && s.hooks[0].1.errors == 2
+                }
+            }
+            calls.close()
+            task.join_ok()
+        }
+        release_host(move calls, move out)
+    }
+}
+
+test "reloading with no hosted plugins stops the host" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fixtures = std.path.resolve(FIXTURES_DIR)?
+        let calls = std.sync.Channel.new<HostCall>(0)
+        let out = std.sync.Channel.unbounded<str>()
+        let settings = HostSettings { runtimes: ["bun"] }
+        scope {
+            let task = fork {
+                provide { HostOutput.Collect(out) } {
+                    run_plugin_host(calls, settings)
+                }
+            }
+            provide { PluginHost.Live(calls) } {
+                let mods = PluginHost.load(["$fixtures/system-prompt.mjs"])
+                assert mods.is_ok()
+                assert PluginHost.activate([HostedBinding { name: "system-prompt", at: HostedRef { module: 0, export: 0 } }]) == .Ok(())
+                assert PluginHost.load([]) == .Ok([])
+                assert PluginHost.call(HookCallReq { plugin: "system-prompt", hook: "onRequest", adapter: "pi", ctx: "{}" }) is .Unavailable(_)
+            }
+            calls.close()
+            task.join_ok()
+        }
+        release_host(move calls, move out)
+    }
+}

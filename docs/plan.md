@@ -51,6 +51,7 @@ Each item is done when the harness shows no differences for it:
 | BM2 | Soak benchmark: run both implementations for hours under a replayed realistic workload (several profiles, telemetry on, many sessions) and chart footprint over time, so the long-run growth seen in the live Meridian (75 MiB fresh, 543 MB after ten days) is compared like with like. | BM1, P4. | todo |
 | R1 | Put the benchmark results front and centre in the README, directly under the banner: Meridian against Blood Meridian on idle and peak memory, startup time and size on disk, measured with `tools/bench/` on the same workload, with the method linked. Only full, like-for-like numbers, never the partial pre-P4 ones; quote fresh and soak figures separately. | BM1, BM2, P4. | todo |
 | CI1 | GitHub Actions CI: Blood check, lint, test and build; the harness self-check; the tracker's tests. | H1. | done |
+| L3b | Wire the JavaScript plugin host into the server: fork `run_plugin_host` beside it, provide `PluginHost.Live`, load with `load_plugins_hosted`, and run hooks with the hosted runners (`messages_route_prepare.blood` has the TODO). | P4, L3. | todo |
 | P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7, PL1. | todo |
 
 ## Phase 3: later
@@ -63,5 +64,5 @@ These items wait for phase 2:
 | L1 | Antigravity backend: the `agy` CLI process, probes, and wiring. | P8, L1a. | todo |
 | L2a | ChatGPT backend, pure logic: translation, catalogue, credentials, refresh decisions, seats and usage. | C1, T2. | done |
 | L2 | ChatGPT backend: the I/O half (HTTP, streaming reads, login, lease staging, store writes, seat CLI, migration), the unported logic (`parity.ts`, `profiles.ts`, `profileSurface.ts`, `external.ts`, `importPool.ts`, `seatOps.ts`, `recovery.ts`, `codex/service.ts`, provider cards), and wiring. | P8, L2a. | todo |
-| L3 | A sidecar process (Bun or Node) that hosts arbitrary JavaScript plugins with no native rewrite, started only when `plugins.json` lists one. | PL1. | running |
+| L3 | A sidecar process (Bun or Node) that hosts arbitrary JavaScript plugins with no native rewrite, started only when `plugins.json` lists one. | PL1. | done |
 | L4 | Scheduled upstream tracking: diff new Meridian releases, re-extract fixtures, list port work. | H1. | done |

@@ -1,0 +1,101 @@
+namespace blood_meridian.plugins
+
+// The plugin host protocol and context codecs, without a host process.
+
+priv fn wire_ctx() -> blood_meridian.adapters.RequestContext {
+    let h = blood_meridian.adapters.Headers.new()
+    h.set("X-Test", "1")
+    blood_meridian.adapters.create_request_context(blood_meridian.adapters.RequestParams {
+        adapter: "opencode",
+        body: blood_meridian.adapters.js_parse("{\"stream\":true,\"n\":1.50}") ?? .Null,
+        headers: h,
+        model: "sonnet",
+        messages: [blood_meridian.adapters.js_parse("{\"role\":\"user\",\"content\":\"hi\"}") ?? .Null],
+        system_context: .Some("sys"),
+        working_directory: "/w",
+    })
+}
+
+test "request lines" {
+    assert request_line(1, .Load(["/a.js", "/b \"c\".js"])) == "{\"id\":1,\"op\":\"load\",\"modules\":[{\"path\":\"/a.js\"},{\"path\":\"/b \\\"c\\\".js\"}]}"
+    assert request_line(2, .Activate([HostedBinding { name: "p", at: HostedRef { module: 0, export: 1 } }])) == "{\"id\":2,\"op\":\"activate\",\"plugins\":[{\"name\":\"p\",\"module\":0,\"export\":1}]}"
+    assert request_line(3, .Call(HookCallReq { plugin: "p", hook: "onSession", adapter: "pi", ctx: "{}", ref: .Some(9) })) == "{\"id\":3,\"op\":\"call\",\"plugin\":\"p\",\"hook\":\"onSession\",\"adapter\":\"pi\",\"ref\":9,\"ctx\":{}}"
+    assert request_line(4, .Ping) == "{\"id\":4,\"op\":\"ping\"}"
+}
+
+test "host lines and replies" {
+    assert parse_host_line("{\"ready\":true,\"protocol\":1,\"runtime\":\"node\",\"version\":\"22.1.0\"}") is .Ready { protocol: 1, .. }
+    assert parse_host_line("{\"stdout\":\"hi\\n\"}") is .Stdout(_)
+    assert parse_host_line("garbage") is .Other(_)
+    let .Reply { id, body } = parse_host_line("{\"id\":7,\"ok\":true,\"ms\":0.5,\"kind\":\"object\",\"ref\":3,\"ctx\":{\"a\":1}}") else {
+        assert false
+        return
+    }
+    assert id == 7
+    let .Returned { ms, kind, ctx, ref } = parse_call_reply(body) else {
+        assert false
+        return
+    }
+    assert ms == 0.5 && kind == "object" && ref == .Some(3) && ctx.is_some()
+    let .Reply { body: thrown, .. } = parse_host_line("{\"id\":8,\"ok\":false,\"ms\":0.1,\"error\":\"boom\"}") else {
+        assert false
+        return
+    }
+    assert parse_call_reply(thrown) is .Threw { .. }
+    let .Reply { body: down, .. } = parse_host_line("{\"id\":9,\"ok\":false,\"error\":\"no\",\"host\":true}") else {
+        assert false
+        return
+    }
+    assert parse_call_reply(down) is .Unavailable(_)
+}
+
+test "load replies carry export shapes" {
+    let body = blood_meridian.adapters.js_parse("{\"id\":1,\"ok\":true,\"modules\":[{\"ok\":false,\"error\":\"Failed to load: x\"},{\"ok\":true,\"exports\":[{\"typeOf\":\"object\",\"isNull\":false,\"nameType\":\"string\",\"name\":\"p\",\"hookTypes\":[[\"onRequest\",\"function\"]],\"adapters\":[\"pi\",null],\"version\":\"1\"}]}]}") ?? .Null
+    let .Ok(mods) = parse_load_reply(body) else {
+        assert false
+        return
+    }
+    assert mods.len() == 2
+    assert mods[0] == .Failed("Failed to load: x")
+    let .Loaded(exports) = mods[1] else {
+        assert false
+        return
+    }
+    assert exports[0].shape == ExportShape { type_of: "object", name_type: "string", name: "p", hook_types: [("onRequest", "function")], adapters: .Some([.Some("pi"), .None]) }
+    assert exports[0].version == .Some("1") && exports[0].description == .None
+    assert validate_export(exports[0].shape).hooks == ["onRequest"]
+}
+
+test "request context: wire and plain forms" {
+    let c = wire_ctx()
+    assert encode_request_context(c, false) == "{\"adapter\":\"opencode\",\"body\":{\"stream\":true,\"n\":1.5},\"headers\":{\"x-test\":\"1\"},\"model\":\"sonnet\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"systemContext\":\"sys\",\"stream\":false,\"workingDirectory\":\"/w\",\"blockedTools\":[],\"incompatibleTools\":[],\"allowedMcpTools\":[],\"sdkAgents\":{},\"supportsThinking\":false,\"shouldTrackFileChanges\":true,\"leaksCwdViaSystemReminder\":false,\"metadata\":{}}"
+    let wire = encode_request_context(c, true)
+    assert wire.contains("\"body\":{\"$$bm\":\"keep\",\"value\":{\"stream\":true,\"n\":1.5}}")
+    assert wire.contains("\"headers\":{\"$$bm\":\"headers\",\"entries\":[[\"x-test\",\"1\"]]}")
+}
+
+test "request context: a returned object decodes over the previous one" {
+    let prev = wire_ctx()
+    prev.file_change_mapper = .Some(.OpenCode)
+    let back = blood_meridian.adapters.js_parse("{\"adapter\":\"opencode\",\"body\":{\"$$bm\":\"same\",\"key\":\"body\"},\"headers\":{\"$$bm\":\"same\",\"key\":\"headers\"},\"model\":\"m2\",\"messages\":[],\"systemContext\":\"edited\",\"stream\":false,\"workingDirectory\":\"/w\",\"blockedTools\":[\"a\",1],\"incompatibleTools\":[],\"allowedMcpTools\":[],\"sdkAgents\":{},\"supportsThinking\":true,\"shouldTrackFileChanges\":true,\"leaksCwdViaSystemReminder\":false,\"metadata\":{\"k\":1},\"extractFileChangesFromToolUse\":{\"$$bm\":\"same\",\"key\":\"extractFileChangesFromToolUse\"}}")
+    let c = decode_request_context(prev, back)
+    assert c.system_context == .Some("edited") && c.model == "m2" && c.blocked_tools == ["a"] && c.supports_thinking
+    assert c.headers.get("x-test") == .Some("1")
+    assert c.file_change_mapper == .Some(.OpenCode)
+    assert blood_meridian.adapters.js_stringify(c.body) == "{\"stream\":true,\"n\":1.5}"
+    assert blood_meridian.adapters.js_stringify(c.metadata) == "{\"k\":1}"
+}
+
+test "request context: a Promise or undefined has no fields" {
+    let c = decode_request_context(wire_ctx(), blood_meridian.adapters.js_parse("{}"))
+    assert c.messages.is_empty() && c.system_context == .None && !c.should_track_file_changes
+    let u = decode_request_context(wire_ctx(), .None)
+    assert u.messages.is_empty() && u.model == ""
+}
+
+test "session context round trip keeps extra fields" {
+    let s = blood_meridian.adapters.SessionContext { adapter: "pi", lineage: "diverged", reason: .Some("r"), incoming_count: .Some(3) }
+    assert encode_session_context(s) == "{\"adapter\":\"pi\",\"lineage\":\"diverged\",\"reason\":\"r\",\"incomingCount\":3}"
+    let back = decode_session_context(s, blood_meridian.adapters.js_parse("{\"adapter\":\"pi\",\"lineage\":\"undo\",\"note\":[1]}"))
+    assert encode_session_context(back) == "{\"adapter\":\"pi\",\"lineage\":\"undo\",\"note\":[1]}"
+}
