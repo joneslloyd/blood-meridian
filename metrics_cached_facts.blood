@@ -1,0 +1,83 @@
+namespace blood_meridian.metrics
+
+// Provenance for values a page shows from a remembered reading
+// (src/telemetry/cachedFacts.ts).
+
+/// `FactProvenance`.
+@derive(Copy, Eq, Show)
+pub enum FactProvenance {
+    Live
+    Cached
+    Never
+}
+
+pub fn FactProvenance.name(p: FactProvenance) -> str {
+    match p {
+        .Live => "live",
+        .Cached => "cached",
+        .Never => "never",
+    }
+}
+
+pub const NEVER_READ_TEXT: str = "never read"
+pub const CACHED_TEXT: str = "(cached)"
+
+/// `factProvenance(value, stale)`: `.None` and `""` were never read.
+pub fn fact_provenance(value: Option<str>, stale: bool) -> FactProvenance {
+    let missing = if value is .Some(v) { v.is_empty() } else { true }
+    if missing {
+        return .Never
+    }
+    if stale { .Cached } else { .Live }
+}
+
+/// The page templates' `esc`: `& < > " '`.
+pub fn esc_html(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let rep: str = if c == '&' {
+            "&amp;"
+        } else if c == '<' {
+            "&lt;"
+        } else if c == '>' {
+            "&gt;"
+        } else if c == '"' {
+            "&quot;"
+        } else if c == '\'' {
+            "&#39;"
+        } else {
+            ""
+        }
+        if !rep.is_empty() {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 1
+        }
+    }
+    out.push(s[start..])
+    out
+}
+
+/// `cachedTag(provenance)`.
+pub fn cached_tag(p: FactProvenance) -> str {
+    if p == FactProvenance.Cached {
+        return "<span class=\"cached-tag\">$CACHED_TEXT</span>"
+    }
+    ""
+}
+
+/// `renderFactValue(value, stale, extraClass)`; `.None` omits the row.
+pub fn render_fact_value(value: Option<str>, stale: bool, extra_class: str) -> Option<str> {
+    let p = fact_provenance(value, stale)
+    if p == FactProvenance.Never && !stale {
+        return .None
+    }
+    let classes = if extra_class.is_empty() { "detail-value" } else { "detail-value $extra_class" }
+    if p == FactProvenance.Never {
+        return .Some("<span class=\"$classes detail-unknown\">$NEVER_READ_TEXT</span>")
+    }
+    let v = value ?? ""
+    .Some("<span class=\"$classes\">${esc_html(v)}${cached_tag(p)}</span>")
+}

@@ -1,0 +1,129 @@
+namespace blood_meridian.metrics
+
+// The Prometheus text of `GET /metrics` (src/telemetry/prometheus.ts), from
+// the rows `getRecent({ limit: 10000 })` returns, newest first. The response
+// carries `Content-Type: text/plain; version=0.0.4; charset=utf-8`.
+
+pub const PROMETHEUS_READ_LIMIT: i64 = 10000
+pub const PROMETHEUS_CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+
+/// The store read `/metrics` makes.
+pub fn prometheus_query() -> blood_meridian.telemetry.RecentQuery {
+    blood_meridian.telemetry.RecentQuery { limit: PROMETHEUS_READ_LIMIT }
+}
+
+const DURATION_BUCKETS: [i64; 11] = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000]
+const PHASE_KEYS: [str; 7] = ["queue_wait", "session_queue_wait", "sdk_queue_wait", "proxy_overhead", "ttfb", "upstream", "total"]
+
+/// `escapeLabelValue`: backslash, double quote and newline.
+pub fn escape_label_value(v: str) -> str {
+    let out: str = ""
+    let start: u64 = 0
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c == '\\' || c == '"' || c == '\n' {
+            out.push(v[start..i])
+            out.push(if c == '\\' { "\\\\" } else if c == '"' { "\\\"" } else { "\\n" })
+            start = i + 1
+        }
+    }
+    out.push(v[start..])
+    out
+}
+
+/// One phase's value, or `.None` where upstream extracts `null`.
+priv fn phase_value(m: blood_meridian.telemetry.RequestMetric, phase: u64) -> Option<f64> {
+    match phase {
+        0 => .Some(m.queue_wait_ms),
+        1 => .Some(m.session_queue_wait_ms ?? 0.0),
+        2 => .Some(m.sdk_queue_wait_ms ?? 0.0),
+        3 => .Some(m.proxy_overhead_ms),
+        4 => m.ttfb_ms,
+        5 => .Some(m.upstream_duration_ms),
+        _ => .Some(m.total_duration_ms),
+    }
+}
+
+/// Split on NUL as `key.split("\0")` does, keeping the first three parts.
+priv fn split_nul3(key: str) -> (str, str, str) {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..key.len() {
+        if key.byte(i) == 0 {
+            parts.push(key[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(key[start..].clone())
+    (parts[0].clone(), parts[1].clone(), parts[2].clone())
+}
+
+/// `renderPrometheusMetrics`.
+pub fn render_prometheus_metrics(retained: [blood_meridian.telemetry.RequestMetric]) -> str {
+    let lines: Vec<str> = []
+    lines.push("# HELP meridian_requests_total Total proxy requests")
+    lines.push("# TYPE meridian_requests_total counter")
+    let keys = blood_meridian.pricing.KeyIndex.new()
+    let counts: Vec<i64> = []
+    let beats: i64 = 0
+    let reached: i64 = 0
+    for m in retained {
+        if m.is_cache_keepalive() {
+            beats += 1
+            if m.error.is_none() {
+                reached += 1
+            }
+            continue
+        }
+        let i = keys.slot("${m.model}\u{0}${m.mode}\u{0}${m.status}")
+        if i == counts.len() {
+            counts.push(0)
+        }
+        counts[i] += 1
+    }
+    // A Map iterates in insertion order, integer-like keys included.
+    for i in 0..keys.keys.len() {
+        let p = split_nul3(keys.keys[i])
+        lines.push("meridian_requests_total{model=\"${escape_label_value(p.0)}\",mode=\"${escape_label_value(p.1)}\",status=\"${escape_label_value(p.2)}\"} ${counts[i]}")
+    }
+    lines.push("")
+    lines.push("# HELP meridian_request_duration_ms Request duration by phase in milliseconds")
+    lines.push("# TYPE meridian_request_duration_ms histogram")
+    for phase in 0..PHASE_KEYS.len() {
+        let values: Vec<f64> = []
+        for m in retained {
+            if m.is_cache_keepalive() {
+                continue
+            }
+            if phase_value(m, phase) is .Some(v) {
+                values.push(v)
+            }
+        }
+        let label = "phase=\"${escape_label_value(PHASE_KEYS[phase])}\""
+        for le in DURATION_BUCKETS {
+            let n: u64 = 0
+            for v in values {
+                if v <= le.to_f64() {
+                    n += 1
+                }
+            }
+            lines.push("meridian_request_duration_ms_bucket{$label,le=\"$le\"} $n")
+        }
+        lines.push("meridian_request_duration_ms_bucket{$label,le=\"+Inf\"} ${values.len()}")
+        let sum: f64 = 0.0
+        for v in values {
+            sum = sum + v
+        }
+        lines.push("meridian_request_duration_ms_sum{$label} ${blood_meridian.pricing.js_num(sum)}")
+        lines.push("meridian_request_duration_ms_count{$label} ${values.len()}")
+    }
+    if beats > 0 {
+        lines.push("")
+        lines.push("# HELP meridian_cache_keepalive_beats_total Prompt-cache keepalive beats, by whether they reached upstream")
+        lines.push("# TYPE meridian_cache_keepalive_beats_total counter")
+        lines.push("meridian_cache_keepalive_beats_total{outcome=\"reached\"} $reached")
+        lines.push("meridian_cache_keepalive_beats_total{outcome=\"not_reached\"} ${beats - reached}")
+    }
+    lines.push("")
+    std.text.join(lines, "\n")
+}

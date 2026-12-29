@@ -1,0 +1,166 @@
+namespace blood_meridian.pricing
+
+// Ported from upstream src/__tests__/pricing-store-unit.test.ts and
+// src/__tests__/pricing-routes.test.ts (the route bodies, without HTTP).
+// File cases use a temporary directory, never the real config dir.
+
+priv fn parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn validate_message(text: str) -> str {
+    let r = try validate_pricing_update(parse(text))
+    match move r {
+        .Ok(_) => "ok",
+        .Err(e) => e.message,
+    }
+}
+
+priv fn key_message(model: str) -> str {
+    let r = try validate_model_key(model)
+    match move r {
+        .Ok(k) => k,
+        .Err(e) => e.message,
+    }
+}
+
+test "pricing-store-unit: validatePricingUpdate accepts full rate objects" {
+    let p = validate_pricing_update(parse("{\"inputPerMTok\":5,\"outputPerMTok\":25,\"cacheReadPerMTok\":0.5,\"cacheWritePerMTok\":6.25}"))?
+    assert p == ModelPricing { rates: FlatRates { input_per_mtok: 5.0, output_per_mtok: 25.0, cache_read_per_mtok: 0.5, cache_write_per_mtok: 6.25 } }
+}
+
+test "pricing-store-unit: derives cache rates from the input rate when omitted" {
+    let p = validate_pricing_update(parse("{\"inputPerMTok\":4,\"outputPerMTok\":20}"))?
+    assert p.rates.cache_read_per_mtok == 4.0 * 0.1
+    assert p.rates.cache_write_per_mtok == 5.0
+}
+
+test "pricing-store-unit: requires inputPerMTok and outputPerMTok" {
+    assert validate_message("{\"outputPerMTok\":20}") == "inputPerMTok is required"
+    assert validate_message("{\"inputPerMTok\":4}") == "outputPerMTok is required"
+    assert validate_message("{\"inputPerMTok\":\"\",\"outputPerMTok\":1}") == "inputPerMTok is required"
+    assert validate_message("{\"inputPerMTok\":null,\"outputPerMTok\":1}") == "inputPerMTok is required"
+}
+
+test "pricing-store-unit: rejects negative, non-finite, and non-numeric rates" {
+    let msg = "inputPerMTok must be a non-negative finite number"
+    assert validate_message("{\"inputPerMTok\":-1,\"outputPerMTok\":20}") == msg
+    assert validate_message("{\"inputPerMTok\":1e999,\"outputPerMTok\":20}") == msg
+    assert validate_message("{\"inputPerMTok\":\"5\",\"outputPerMTok\":20}") == msg
+    assert validate_message("{\"inputPerMTok\":true,\"outputPerMTok\":20}") == msg
+    assert validate_message("{\"inputPerMTok\":5,\"outputPerMTok\":20,\"cacheReadPerMTok\":-0.1}") == "cacheReadPerMTok must be a non-negative finite number"
+}
+
+test "pricing-store-unit: rejects non-object bodies" {
+    assert validate_message("null") == "body must be a JSON object"
+    assert validate_message("[1]") == "body must be a JSON object"
+    assert validate_message("\"x\"") == "body must be a JSON object"
+}
+
+test "pricing-store-unit: accepts zero rates (free models)" {
+    let p = validate_pricing_update(parse("{\"inputPerMTok\":0,\"outputPerMTok\":0}"))?
+    assert p.rates == FlatRates { input_per_mtok: 0.0, output_per_mtok: 0.0, cache_read_per_mtok: 0.0, cache_write_per_mtok: 0.0 }
+}
+
+test "pricing-store-unit: validateModelKey normalizes and rejects empty and oversized keys" {
+    assert key_message("  Claude-Opus-4-8  ") == "claude-opus-4-8"
+    assert key_message("opus[1m]") == "opus"
+    assert key_message("") == "model must be a non-empty string"
+    assert key_message("   ") == "model must be a non-empty string"
+    let long: str = ""
+    for _ in 0..201 {
+        long.push("x")
+    }
+    assert key_message(long) == "model must be at most 200 characters"
+    assert key_message(long[0..200]) == long[0..200]
+}
+
+test "parse_pricing_overrides: duplicates, index keys first, malformed entries skipped" {
+    let o = parse_pricing_overrides(.Some("{\"b\":{\"inputPerMTok\":1,\"outputPerMTok\":2},\"7\":{\"inputPerMTok\":3,\"outputPerMTok\":4},\"B\":{\"inputPerMTok\":5,\"outputPerMTok\":6},\"bad\":{\"inputPerMTok\":\"x\"},\"b\":{\"inputPerMTok\":9,\"outputPerMTok\":9}}"))
+    assert o.ordered_keys() == ["7", "b"]
+    assert (o.get("b") ?? ModelPricing { rates: derived_rates(0.0, 0.0) }).rates.input_per_mtok == 5.0
+    assert parse_pricing_overrides(.Some("{not json")).len() == 0
+    assert parse_pricing_overrides(.Some("null")).len() == 0
+    assert parse_pricing_overrides(.None).len() == 0
+    assert parse_pricing_overrides(.Some("[{\"inputPerMTok\":1,\"outputPerMTok\":2}]")).ordered_keys() == ["0"]
+}
+
+test "pricing_overrides_file_text is JSON.stringify(overrides, null, 2)" {
+    assert pricing_overrides_file_text(PricingOverrides.new()) == "{}"
+    let o = PricingOverrides.new()
+    o.set("m", ModelPricing { rates: derived_rates(0.1, 2.0) })
+    assert pricing_overrides_file_text(o) == "{\n  \"m\": {\n    \"inputPerMTok\": 0.1,\n    \"outputPerMTok\": 2,\n    \"cacheReadPerMTok\": 0.010000000000000002,\n    \"cacheWritePerMTok\": 0.125\n  }\n}"
+}
+
+test "node_dirname matches path.dirname" {
+    assert node_dirname("/a/b/c.json") == "/a/b"
+    assert node_dirname("/a//b//") == "/a"
+    assert node_dirname("c.json") == "."
+    assert node_dirname("/c.json") == "/"
+    assert node_dirname("") == "."
+}
+
+test "pricing-store-unit: override persistence against a temporary file" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bm-pricing")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let path = blood_meridian.config.node_join(dir, "model-pricing.json")
+        let s = PricingStore.new()
+        // returns empty overrides when no file exists
+        assert s.get(path, 0).len() == 0
+        // persists, reads back, and deletes an override
+        let p = validate_pricing_update(parse("{\"inputPerMTok\":7,\"outputPerMTok\":35}"))?
+        assert s.set_override(path, "my-custom-model", p.clone(), 1)? == .None
+        assert std.sys.Fs.exists(path)?
+        assert s.get(path, 2).get("my-custom-model") == .Some(p.clone())
+        s.reset()
+        assert s.get(path, 3).get("my-custom-model") == .Some(p.clone())
+        assert s.delete_override(path, "my-custom-model", 4)? == .None
+        assert s.get(path, 5).len() == 0
+        assert std.sys.Fs.read_text(path)? == "{}"
+        // normalizes the model key on write
+        let _ = s.set_override(path, "  My-Model[1m] ", validate_pricing_update(parse("{\"inputPerMTok\":1,\"outputPerMTok\":2}"))?, 6)?
+        assert s.get(path, 7).ordered_keys() == ["my-model"]
+        // skips malformed entries in the file instead of discarding it
+        std.sys.Fs.write(path, std.bytes.of_str("{\"good-model\":{\"inputPerMTok\":1,\"outputPerMTok\":2},\"bad-model\":{\"inputPerMTok\":\"not-a-number\"}}"))?
+        s.reset()
+        let o = s.get(path, 8)
+        assert o.has("good-model")
+        assert !o.has("bad-model")
+        // feeds resolveModelPricing: overrides beat the built-in table
+        let _ = s.set_override(path, "claude-opus-4-8", validate_pricing_update(parse("{\"inputPerMTok\":9,\"outputPerMTok\":45}"))?, 9)?
+        let o2 = s.get(path, 10)
+        assert (resolve_model_pricing("claude-opus-4-8", o2) ?? ModelPricing { rates: derived_rates(0.0, 0.0) }).rates.input_per_mtok == 9.0
+        assert (resolve_model_pricing("Claude-Opus-4-8[1m]", o2) ?? ModelPricing { rates: derived_rates(0.0, 0.0) }).rates.input_per_mtok == 9.0
+        assert (resolve_model_pricing("claude-opus-4-8", PricingOverrides.new()) ?? ModelPricing { rates: derived_rates(0.0, 0.0) }).rates.input_per_mtok == 5.0
+        // the 5 s cache: an outside edit is not seen until it expires
+        std.sys.Fs.write(path, std.bytes.of_str("{}"))?
+        assert s.get(path, 9 + PRICING_CACHE_TTL_MS - 1).has("claude-opus-4-8")
+        assert !s.get(path, 9 + PRICING_CACHE_TTL_MS).has("claude-opus-4-8")
+    }
+}
+
+test "pricing-routes: GET body, PUT and DELETE outcomes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("bm-pricing-routes")?
+        let dir = t.path()
+        defer std.test.TempDir.close_quiet(move t)
+        let path = blood_meridian.config.node_join(dir, "sub/model-pricing.json")
+        let s = PricingStore.new()
+        let body = pricing_settings_json(s.get(path, 0))
+        assert body.starts_with("{\"builtin\":{\"fable\":{\"inputPerMTok\":10,\"outputPerMTok\":50,\"cacheReadPerMTok\":1,\"cacheWritePerMTok\":12.5},")
+        assert body.contains("\"claude-opus-5\":{\"inputPerMTok\":5,\"outputPerMTok\":25,")
+        assert body.ends_with("},\"overrides\":{}}")
+        assert put_pricing_override(mut s, path, "my-model", parse("{\"inputPerMTok\":2,\"outputPerMTok\":4}"), 1) == .Ok(.None)
+        s.reset()
+        assert pricing_settings_json(s.get(path, 2)).ends_with(",\"overrides\":{\"my-model\":{\"inputPerMTok\":2,\"outputPerMTok\":4,\"cacheReadPerMTok\":0.2,\"cacheWritePerMTok\":2.5}}}")
+        assert delete_pricing_override(mut s, path, "my-model", 3) == .Ok(.None)
+        s.reset()
+        assert pricing_settings_json(s.get(path, 4)).ends_with(",\"overrides\":{}}")
+        assert put_pricing_override(mut s, path, "my-model", parse("{\"inputPerMTok\":-1,\"outputPerMTok\":4}"), 5) == .Err("inputPerMTok must be a non-negative finite number")
+        assert put_pricing_override(mut s, path, "   ", parse("{\"inputPerMTok\":1,\"outputPerMTok\":2}"), 6) == .Err("model must be a non-empty string")
+        // the body is validated before the key
+        assert put_pricing_override(mut s, path, "   ", parse("[]"), 7) == .Err("body must be a JSON object")
+    }
+}

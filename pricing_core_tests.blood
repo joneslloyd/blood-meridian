@@ -1,0 +1,536 @@
+namespace blood_meridian.pricing
+
+// Ported from upstream src/__tests__/pricing-unit.test.ts and the pricing
+// cases of src/__tests__/openai-pricing.test.ts. Each test names its case.
+
+priv fn metric(model: str) -> blood_meridian.telemetry.RequestMetric {
+    blood_meridian.telemetry.RequestMetric {
+        request_id: "req",
+        timestamp: 0,
+        model: model.clone(),
+        mode: "stream",
+        status: 200,
+        queue_wait_ms: 5.0,
+        proxy_overhead_ms: 12.0,
+        ttfb_ms: .Some(120.0),
+        upstream_duration_ms: 800.0,
+        total_duration_ms: 850.0,
+        content_blocks: 3,
+        text_events: 10,
+    }
+}
+
+priv fn close_to(a: f64, b: f64, digits: u64) -> bool {
+    let tol = 0.5 / std.f64.pow(10.0, digits.to_f64())
+    let d = if a > b { a - b } else { b - a }
+    d < tol
+}
+
+priv fn none() -> PricingOverrides {
+    PricingOverrides.new()
+}
+
+priv fn flat(i: f64, o: f64, r: f64, w: f64) -> ModelPricing {
+    ModelPricing { rates: FlatRates { input_per_mtok: i, output_per_mtok: o, cache_read_per_mtok: r, cache_write_per_mtok: w } }
+}
+
+priv fn rates_of(model: str) -> FlatRates {
+    let .Some(p) = resolve_model_pricing(model, none()) else { return FlatRates { input_per_mtok: -1.0, output_per_mtok: -1.0, cache_read_per_mtok: -1.0, cache_write_per_mtok: -1.0 } }
+    p.rates
+}
+
+priv fn input_of(model: str) -> f64 {
+    rates_of(model).input_per_mtok
+}
+
+priv fn tokens(i: i64, o: i64, r: i64, w: i64) -> RequestTokens {
+    let t = RequestTokens {}
+    if i >= 0 {
+        t.input_tokens = .Some(i)
+    }
+    if o >= 0 {
+        t.output_tokens = .Some(o)
+    }
+    if r >= 0 {
+        t.cache_read_input_tokens = .Some(r)
+    }
+    if w >= 0 {
+        t.cache_creation_input_tokens = .Some(w)
+    }
+    t
+}
+
+priv fn model_usd(e: CostEstimate, key: str) -> Option<f64> {
+    let .Some(i) = e.by_model.find(key) else { return .Some(-1.0) }
+    e.by_model_values[i].estimated_usd
+}
+
+priv fn profile_of(e: CostEstimate, key: str) -> ProfileCost {
+    let .Some(i) = e.by_profile.find(key) else { return ProfileCost { requests: -1 } }
+    e.by_profile_values[i]
+}
+
+test "pricing-unit: prices Haiku 5.5 and the default alias at the short-prompt rates" {
+    let want = FlatRates { input_per_mtok: 0.1, output_per_mtok: 0.5, cache_read_per_mtok: 0.01, cache_write_per_mtok: 0.125 }
+    for m in ["haiku", " Haiku[1m] ", "claude-haiku-5-5", "claude-haiku-5-5[1m]", "claude-haiku-5-5-20261007", "anthropic.claude-haiku-5-5"] {
+        assert rates_of(m) == want
+    }
+}
+
+test "pricing-unit: keeps explicit historical and unknown future Haiku rates conservative" {
+    let want = FlatRates { input_per_mtok: 1.0, output_per_mtok: 5.0, cache_read_per_mtok: 0.1, cache_write_per_mtok: 1.25 }
+    for m in ["claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-haiku-6", "claude-haiku-5-50", "claude-haiku-5-5-preview"] {
+        assert rates_of(m) == want
+    }
+    assert input_of("claude-3-5-haiku-latest") == 0.8
+    assert rates_of("claude-3-5-haiku-latest").output_per_mtok == 4.0
+    assert input_of("claude-haiku-3") == 0.25
+    assert rates_of("claude-haiku-3").output_per_mtok == 1.25
+}
+
+test "pricing-unit: prices Sonnet 5.5, Sonnet 5.6, Opus 5.5/5.6 and Fable/Mythos 5.2" {
+    let s55 = FlatRates { input_per_mtok: 2.0, output_per_mtok: 10.0, cache_read_per_mtok: 0.2, cache_write_per_mtok: 2.5 }
+    assert rates_of("claude-sonnet-5-5") == s55
+    assert rates_of("claude-sonnet-5-5[1m]") == s55
+    let s56 = FlatRates { input_per_mtok: 2.0, output_per_mtok: 10.0, cache_read_per_mtok: 0.1, cache_write_per_mtok: 2.5 }
+    assert rates_of("claude-sonnet-5-6") == s56
+    assert rates_of("claude-sonnet-5-6[1m]") == s56
+    let o55 = FlatRates { input_per_mtok: 4.0, output_per_mtok: 20.0, cache_read_per_mtok: 0.2, cache_write_per_mtok: 5.0 }
+    for m in ["claude-opus-5-5[1m]", "claude-opus-5-6", "claude-opus-5-6[1m]"] {
+        assert rates_of(m) == o55
+    }
+    assert input_of("claude-opus-5") == 5.0
+    let f52 = FlatRates { input_per_mtok: 8.0, output_per_mtok: 40.0, cache_read_per_mtok: 0.2, cache_write_per_mtok: 10.0 }
+    for m in ["claude-fable-5-2", "claude-fable-5-2[1m]", "claude-mythos-5-2"] {
+        assert rates_of(m) == f52
+    }
+    assert input_of("claude-fable-5-1") == 10.0
+}
+
+test "pricing-unit: resolves SDK aliases, strips [1m], concrete ids, dated snapshots, legacy" {
+    assert input_of("opus") == 4.0
+    assert input_of("sonnet") == 2.0
+    assert input_of("haiku") == 0.1
+    assert input_of("fable") == 10.0
+    assert input_of("opus[1m]") == 4.0
+    assert input_of("sonnet[1m]") == 2.0
+    assert input_of("fable[1m]") == 10.0
+    assert input_of("claude-opus-4-8") == 5.0
+    assert input_of("claude-sonnet-4-6") == 3.0
+    assert input_of("claude-fable-5") == 10.0
+    assert input_of("claude-mythos-5-1") == 10.0
+    assert input_of("claude-haiku-4-5-20251001") == 1.0
+    assert input_of("claude-sonnet-4-5-20250929") == 3.0
+    assert input_of("claude-opus-4-7-20260101") == 5.0
+    assert input_of("claude-opus-4-1") == 15.0
+    assert rates_of("claude-opus-4-1").output_per_mtok == 75.0
+    assert input_of("claude-opus-4-20250514") == 15.0
+    assert input_of("claude-3-opus-20240229") == 15.0
+    assert input_of("claude-3-5-haiku-20241022") == 0.8
+    assert input_of("claude-3-haiku-20240307") == 0.25
+    assert input_of("claude-sonnet-5") == 2.0
+}
+
+test "pricing-unit: derives cache rates from the input rate" {
+    assert close_to(rates_of("claude-opus-5").cache_read_per_mtok, 0.5, 10)
+    assert close_to(rates_of("claude-opus-5").cache_write_per_mtok, 6.25, 10)
+}
+
+test "pricing-unit: returns null for unrecognized models" {
+    assert resolve_model_pricing("gpt-4o", none()).is_none()
+    assert resolve_model_pricing("unknown", none()).is_none()
+    assert resolve_model_pricing("", none()).is_none()
+}
+
+test "pricing-unit: prefers user overrides over the built-in table and family fallback" {
+    let o = PricingOverrides.new()
+    o.set("claude-opus-4-8", flat(9.0, 45.0, 0.9, 11.25))
+    o.set("totally-custom", flat(1.0, 2.0, 0.1, 1.25))
+    assert (resolve_model_pricing("claude-opus-4-8", o) ?? flat(0.0, 0.0, 0.0, 0.0)).rates.input_per_mtok == 9.0
+    assert (resolve_model_pricing("claude-opus-4-8[1m]", o) ?? flat(0.0, 0.0, 0.0, 0.0)).rates.input_per_mtok == 9.0
+    assert (resolve_model_pricing("totally-custom", o) ?? flat(0.0, 0.0, 0.0, 0.0)).rates.output_per_mtok == 2.0
+    assert (resolve_model_pricing("haiku", o) ?? flat(0.0, 0.0, 0.0, 0.0)).rates.input_per_mtok == 0.1
+}
+
+test "pricing-unit: uses the Haiku 5.5 tier for the entire request strictly above 100,000 prompt tokens" {
+    for m in ["haiku", "claude-haiku-5-5", "claude-haiku-5-5-20261007"] {
+        let .Some(p) = resolve_model_pricing(m, none()) else { assert false; continue }
+        for n in [99999i64, 100000, 100001] {
+            let ir = if n > 100000 { 0.5 } else { 0.1 }
+            let or = if n > 100000 { 2.5 } else { 0.5 }
+            let want = n.to_f64() / 1e6 * ir + 0.2 * or
+            assert close_to(estimate_request_cost_usd(tokens(n, 200000, -1, -1), p), want, 10)
+        }
+    }
+}
+
+test "pricing-unit: counts both cache buckets in the tier boundary and prices all buckets at that tier" {
+    let .Some(p) = resolve_model_pricing("claude-haiku-5-5", none()) else { assert false; return }
+    assert close_to(estimate_request_cost_usd(tokens(20000, 1000, 30000, 50000), p), 0.002 + 0.0003 + 0.00625 + 0.0005, 10)
+    assert close_to(estimate_request_cost_usd(tokens(20000, 1000, 30001, 50000), p), 0.01 + 0.030001 * 0.05 + 0.03125 + 0.0025, 10)
+    assert close_to(estimate_request_cost_usd(tokens(20000, 1000, 30000, 50001), p), 0.01 + 0.0015 + 0.050001 * 0.625 + 0.0025, 10)
+    assert close_to(estimate_request_cost_usd(tokens(-1, -1, 100001, -1), p), 0.100001 * 0.05, 10)
+    assert close_to(estimate_request_cost_usd(tokens(-1, -1, -1, 100001), p), 0.100001 * 0.625, 10)
+    assert estimate_request_cost_usd(tokens(-1, -1, -1, -1), p) == 0.0
+    assert p.rates == FlatRates { input_per_mtok: 0.1, output_per_mtok: 0.5, cache_read_per_mtok: 0.01, cache_write_per_mtok: 0.125 }
+}
+
+test "pricing-unit: preserves flat overrides, including overrides numerically equal to built-ins" {
+    let t = tokens(100001, 1000, 20000, 30000)
+    let builtin = builtin_model_pricing("claude-haiku-5-5") ?? flat(0.0, 0.0, 0.0, 0.0)
+    for ov in [flat(7.0, 11.0, 0.3, 2.0), flat(0.1, 0.5, 0.01, 0.125), builtin] {
+        let o = PricingOverrides.new()
+        o.set("claude-haiku-5-5", ov.clone())
+        let .Some(r) = resolve_model_pricing("claude-haiku-5-5", o) else { assert false; continue }
+        let x = ov.rates
+        let want = 0.100001 * x.input_per_mtok + 0.001 * x.output_per_mtok + 0.02 * x.cache_read_per_mtok + 0.03 * x.cache_write_per_mtok
+        assert close_to(estimate_request_cost_usd(t, r), want, 10)
+        assert r.rates == x
+        assert !r.tier_policy
+    }
+}
+
+test "pricing-unit: computes cost from all four token buckets; missing fields are zero" {
+    let .Some(p) = resolve_model_pricing("claude-opus-5", none()) else { assert false; return }
+    assert close_to(estimate_request_cost_usd(tokens(1000000, 1000000, 10000000, 1000000), p), 41.25, 6)
+    assert estimate_request_cost_usd(tokens(-1, -1, -1, -1), p) == 0.0
+}
+
+priv fn pin_case(request_model: Option<str>, resolved_model: Option<str>, input: i64, expected: f64) -> bool {
+    let m = metric("haiku")
+    m.request_model = request_model.clone()
+    m.resolved_model = resolved_model.clone()
+    m.input_tokens = .Some(input)
+    m.output_tokens = .Some(1000)
+    let e = compute_cost_estimate([m], none())
+    let key = request_key("haiku", request_model)
+    e.by_model.keys == [key.clone()] && model_usd(e, key) == .Some(expected) && e.total_usd == expected && e.unpriced_request_count == 0
+}
+
+test "pricing-unit: computeCostEstimate prices each pin case without changing the group" {
+    assert pin_case(.None, .None, 10000, 0.0015)
+    assert pin_case(.Some("haiku"), .None, 10000, 0.0015)
+    assert pin_case(.None, .Some("claude-haiku-4-5"), 10000, 0.015)
+    assert pin_case(.Some("haiku"), .Some("claude-haiku-4-5-20251001"), 10000, 0.015)
+    assert pin_case(.Some(" Haiku[1m] "), .Some(" Claude-Haiku-4-5[1m] "), 10000, 0.015)
+    assert pin_case(.Some("haiku"), .Some("claude-haiku-5-5"), 10000, 0.0015)
+    assert pin_case(.Some("haiku"), .Some("claude-haiku-4-5"), 200000, 0.205)
+    assert pin_case(.Some("haiku"), .Some("claude-haiku-5-5"), 200000, 0.1025)
+    assert pin_case(.Some("claude-haiku-4-5-20251001"), .Some("unknown-model"), 10000, 0.015)
+    assert pin_case(.Some("haiku"), .Some("unknown-model"), 10000, 0.0015)
+}
+
+priv fn haiku_row(resolved: Option<str>, profile: Option<str>, input: i64) -> blood_meridian.telemetry.RequestMetric {
+    let m = metric("haiku")
+    m.request_model = .Some("haiku")
+    m.resolved_model = resolved.clone()
+    m.profile_id = profile.clone()
+    m.input_tokens = .Some(input)
+    m.output_tokens = .Some(1000)
+    m
+}
+
+test "pricing-unit: prices mixed effective pins per record within the same requested alias group" {
+    let rows = [
+        haiku_row(.Some("claude-haiku-4-5"), .Some("historical"), 10000),
+        haiku_row(.Some("claude-haiku-5-5"), .Some("current"), 10000),
+        haiku_row(.Some("claude-haiku-5-5"), .Some("current"), 200000),
+        haiku_row(.None, .None, 10000),
+    ]
+    let e = compute_cost_estimate(rows, none())
+    assert e.by_model.keys == ["haiku"]
+    assert e.by_model_values[0] == ModelCostBreakdown { requests: 4, input_tokens: 230000, output_tokens: 4000, estimated_usd: .Some(0.1205) }
+    assert e.by_profile.keys == ["historical", "current", "default"]
+    assert profile_of(e, "historical") == ProfileCost { requests: 1, estimated_usd: 0.015 }
+    assert profile_of(e, "current") == ProfileCost { requests: 2, estimated_usd: 0.104 }
+    assert profile_of(e, "default") == ProfileCost { requests: 1, estimated_usd: 0.0015 }
+    assert e.total_usd == 0.1205
+}
+
+priv fn override_case(request_model: Option<str>, requested_override: bool, resolved: str, expected: f64) -> bool {
+    let requested_key: str = "haiku"
+    if request_model is .Some(r) && r.contains("20251001") {
+        requested_key = r.clone()
+    }
+    let o = PricingOverrides.new()
+    o.set(resolved, flat(7.0, 7.0, 7.0, 7.0))
+    if requested_override {
+        o.set(requested_key, flat(2.0, 3.0, 4.0, 5.0))
+    }
+    let m = metric("haiku")
+    m.request_model = request_model.clone()
+    m.resolved_model = .Some(resolved.clone())
+    m.input_tokens = .Some(200000)
+    m.output_tokens = .Some(1000)
+    let e = compute_cost_estimate([m], o)
+    e.total_usd == expected && model_usd(e, request_key("haiku", request_model)) == .Some(expected)
+}
+
+test "pricing-unit: keeps overrides flat (it.each)" {
+    assert override_case(.Some(" Haiku[1m] "), true, "claude-haiku-5-5", 0.403)
+    assert override_case(.None, true, "claude-haiku-4-5", 0.403)
+    assert override_case(.Some("haiku"), false, "claude-haiku-5-5", 1.407)
+    assert override_case(.Some("haiku"), false, "claude-haiku-4-5", 1.407)
+    assert override_case(.Some("claude-haiku-4-5-20251001"), true, "claude-haiku-5-5", 0.403)
+}
+
+test "pricing-unit: keeps a reused built-in override flat" {
+    for k in ["haiku", "claude-haiku-5-5"] {
+        let o = PricingOverrides.new()
+        o.set(k, builtin_model_pricing(k) ?? flat(0.0, 0.0, 0.0, 0.0))
+        let m = metric("haiku")
+        m.resolved_model = .Some("claude-haiku-5-5")
+        m.input_tokens = .Some(200000)
+        m.output_tokens = .Some(1000)
+        assert compute_cost_estimate([m], o).total_usd == 0.0205
+    }
+    assert (builtin_model_pricing("haiku") ?? flat(0.0, 0.0, 0.0, 0.0)).tier_policy
+}
+
+test "pricing-unit: keeps unknown request and pin records unpriced rather than inventing a rate" {
+    let m = metric("sonnet")
+    m.request_model = .Some("unknown-request")
+    m.resolved_model = .Some("unknown-pin")
+    m.input_tokens = .Some(10000)
+    let e = compute_cost_estimate([m], none())
+    assert model_usd(e, "unknown-request") == .None
+    assert e.unpriced_request_count == 1
+    assert e.total_usd == 0.0
+}
+
+test "pricing-unit: tiers Haiku 5.5 per request before model and profile aggregation" {
+    let a = metric("sonnet")
+    a.request_model = .Some("claude-haiku-5-5")
+    a.profile_id = .Some("personal")
+    a.input_tokens = .Some(100000)
+    a.output_tokens = .Some(1000)
+    let b = a.clone()
+    b.input_tokens = .Some(100001)
+    let c = metric("haiku")
+    c.profile_id = .Some("work")
+    c.cache_read_input_tokens = .Some(100001)
+    c.output_tokens = .Some(1000)
+    let d = metric("sonnet")
+    d.request_model = .Some("claude-haiku-4-5-20251001")
+    d.profile_id = .Some("work")
+    d.input_tokens = .Some(100001)
+    d.output_tokens = .Some(1000)
+    let e = compute_cost_estimate([a, b, c, d], none())
+    let .Some(i) = e.by_model.find("claude-haiku-5-5") else { assert false; return }
+    assert e.by_model_values[i].requests == 2
+    assert e.by_model_values[i].input_tokens == 200001
+    assert e.by_model_values[i].output_tokens == 2000
+    assert e.by_model_values[i].estimated_usd == .Some(0.063001)
+    assert model_usd(e, "haiku") == .Some(0.0075)
+    assert model_usd(e, "claude-haiku-4-5-20251001") == .Some(0.105001)
+    assert e.by_profile.keys == ["personal", "work"]
+    assert profile_of(e, "personal") == ProfileCost { requests: 2, estimated_usd: 0.063001 }
+    assert profile_of(e, "work") == ProfileCost { requests: 2, estimated_usd: 0.112501 }
+    assert e.total_usd == 0.175502
+}
+
+test "pricing-unit: applies normalized flat Haiku overrides through aggregation" {
+    let o = PricingOverrides.new()
+    o.set("haiku", flat(2.0, 3.0, 4.0, 5.0))
+    o.set("claude-haiku-5-5-20261007", flat(6.0, 7.0, 8.0, 9.0))
+    let a = metric("sonnet")
+    a.request_model = .Some(" Haiku[1m] ")
+    a.input_tokens = .Some(200000)
+    a.output_tokens = .Some(10000)
+    a.cache_read_input_tokens = .Some(20000)
+    a.cache_creation_input_tokens = .Some(30000)
+    let b = a.clone()
+    b.request_model = .Some("claude-haiku-5-5-20261007")
+    let e = compute_cost_estimate([a, b], o)
+    assert model_usd(e, " Haiku[1m] ") == .Some(0.66)
+    assert model_usd(e, "claude-haiku-5-5-20261007") == .Some(1.7)
+    assert e.total_usd == 2.36
+}
+
+test "pricing-unit: returns zeros for an empty window" {
+    let rows: Vec<blood_meridian.telemetry.RequestMetric> = []
+    let e = compute_cost_estimate(rows, none())
+    assert e.total_usd == 0.0
+    assert e.by_model.len() == 0
+    assert e.unpriced_request_count == 0
+    let j = JsonOut.new()
+    e.write_json(mut j)
+    assert j.text == "{\"totalUsd\":0,\"byModel\":{},\"unpricedRequestCount\":0,\"byProfile\":{}}"
+}
+
+test "pricing-unit: aggregates tokens and cost per model" {
+    let a = metric("sonnet")
+    a.request_model = .Some("claude-haiku-4-5-20251001")
+    a.input_tokens = .Some(500000)
+    a.output_tokens = .Some(200000)
+    a.cache_read_input_tokens = .Some(1000000)
+    a.cache_creation_input_tokens = .Some(400000)
+    let b = metric("sonnet")
+    b.request_model = .Some("claude-haiku-4-5-20251001")
+    b.input_tokens = .Some(500000)
+    b.output_tokens = .Some(0)
+    let e = compute_cost_estimate([a, b], none())
+    let h = e.by_model_values[0]
+    assert h.requests == 2
+    assert h.input_tokens == 1000000
+    assert h.output_tokens == 200000
+    assert h.cache_read_tokens == 1000000
+    assert h.cache_creation_tokens == 400000
+    assert close_to(h.estimated_usd ?? 0.0, 2.6, 6)
+    assert close_to(e.total_usd, 2.6, 6)
+}
+
+test "pricing-unit: groups by requestModel, falling back to the SDK model alias" {
+    let a = metric("opus")
+    a.request_model = .Some("claude-opus-4-8")
+    a.input_tokens = .Some(1000000)
+    let b = metric("opus")
+    b.input_tokens = .Some(1000000)
+    let e = compute_cost_estimate([a, b], none())
+    assert close_to(model_usd(e, "claude-opus-4-8") ?? 0.0, 5.0, 6)
+    assert close_to(model_usd(e, "opus") ?? 0.0, 4.0, 6)
+    assert close_to(e.total_usd, 9.0, 6)
+}
+
+test "pricing-unit: flags unrecognized models instead of pricing them at $0" {
+    let a = metric("sonnet")
+    a.request_model = .Some("some-custom-model")
+    a.input_tokens = .Some(1000000)
+    let b = a.clone()
+    let c = metric("sonnet")
+    c.request_model = .Some("claude-opus-4-8")
+    c.input_tokens = .Some(1000000)
+    let e = compute_cost_estimate([a, b, c], none())
+    assert model_usd(e, "some-custom-model") == .None
+    assert e.by_model_values[0].input_tokens == 2000000
+    assert e.unpriced_request_count == 2
+    assert close_to(e.total_usd, 5.0, 6)
+}
+
+test "pricing-unit: counts requests with no token data toward the model's request count" {
+    let a = metric("sonnet")
+    a.request_model = .Some("claude-opus-4-8")
+    let e = compute_cost_estimate([a], none())
+    assert e.by_model_values[0].requests == 1
+    assert model_usd(e, "claude-opus-4-8") == .Some(0.0)
+}
+
+test "pricing-unit: byProfile aggregates cost and request count per profile" {
+    let a = metric("sonnet")
+    a.request_model = .Some("claude-opus-4-8")
+    a.profile_id = .Some("personal")
+    a.input_tokens = .Some(1000000)
+    let b = a.clone()
+    let c = metric("sonnet")
+    c.request_model = .Some("claude-opus-4-8")
+    c.profile_id = .Some("work")
+    c.output_tokens = .Some(1000000)
+    let d = metric("sonnet")
+    d.request_model = .Some("claude-opus-4-8")
+    let e = compute_cost_estimate([a, b, c, d], none())
+    assert profile_of(e, "personal") == ProfileCost { requests: 2, estimated_usd: 10.0 }
+    assert profile_of(e, "work") == ProfileCost { requests: 1, estimated_usd: 25.0 }
+    assert profile_of(e, "default").requests == 1
+    let m = metric("sonnet")
+    m.request_model = .Some("mystery-model")
+    m.profile_id = .Some("personal")
+    m.input_tokens = .Some(1000000)
+    assert profile_of(compute_cost_estimate([m], none()), "personal") == ProfileCost { requests: 1, estimated_usd: 0.0 }
+}
+
+// openai-pricing.test.ts
+
+test "openai-pricing: prices every official model at its official rate, long context as a tier" {
+    for r in official_openai_pricing() {
+        let .Some(p) = resolve_model_pricing(r.model, none()) else { assert false; continue }
+        assert p.rates.input_per_mtok == r.input
+        assert p.rates.cache_read_per_mtok == r.cached_input
+        assert p.rates.output_per_mtok == r.output
+        if r.long_context is .Some(lc) {
+            let .Some(tiers) = p.context_tiers else { assert false; continue }
+            assert tiers.len() == 1
+            assert tiers[0].above_input_tokens == lc.above_input_tokens
+            assert tiers[0].rates.input_per_mtok == lc.input
+            assert tiers[0].rates.cache_read_per_mtok == lc.cached_input
+            assert tiers[0].rates.output_per_mtok == lc.output
+        }
+    }
+}
+
+test "openai-pricing: prices effort-suffixed and dated selectors at the base model's rate" {
+    let base = resolve_model_pricing("gpt-6-sol", none())
+    assert base.is_some()
+    for m in ["gpt-6-sol-high", "gpt-6-sol-xhigh", "gpt-6-sol-none", "gpt-6-sol-2026-04-23", "gpt-6-sol-20260423", "GPT-6-SOL-MAX"] {
+        assert resolve_model_pricing(m, none()) == base
+    }
+    assert resolve_model_pricing("gpt-5.5-2026-04-23", none()) == resolve_model_pricing("gpt-5.5", none())
+}
+
+test "openai-pricing: prices gpt-6.1-sol at its short-context rate" {
+    let r = rates_of("gpt-6.1-sol")
+    assert r == FlatRates { input_per_mtok: 2.0, output_per_mtok: 10.0, cache_read_per_mtok: 0.1, cache_write_per_mtok: 2.5 }
+}
+
+test "openai-pricing: leaves unknown GPT models unpriced instead of guessing a family rate" {
+    assert resolve_model_pricing("gpt-4o", none()).is_none()
+    assert resolve_model_pricing("gpt-99-unknown", none()).is_none()
+    assert resolve_model_pricing("gpt-99-unknown-high", none()).is_none()
+}
+
+test "openai-pricing: applies an override on the base model to its suffixed selectors" {
+    let o = PricingOverrides.new()
+    o.set("gpt-6-sol", flat(1.0, 2.0, 3.0, 4.0))
+    assert (resolve_model_pricing("gpt-6-sol-high", o) ?? flat(0.0, 0.0, 0.0, 0.0)).rates.input_per_mtok == 1.0
+}
+
+test "openai-pricing: long-context tier boundary and highest tier" {
+    let .Some(p) = resolve_model_pricing("gpt-5.5", none()) else { assert false; return }
+    assert rates_for_prompt(p, 271999.0) == p.rates
+    assert rates_for_prompt(p, 272000.0) == p.rates
+    assert rates_for_prompt(p, 272001.0).input_per_mtok == 10.0
+    let two = ModelPricing {
+        rates: derived_rates(1.0, 2.0),
+        context_tiers: .Some([
+            ContextTier { above_input_tokens: 500000.0, rates: derived_rates(3.0, 6.0) },
+            ContextTier { above_input_tokens: 200000.0, rates: derived_rates(2.0, 4.0) },
+        ]),
+    }
+    assert rates_for_prompt(two, 300000.0).input_per_mtok == 2.0
+    assert rates_for_prompt(two, 600000.0).input_per_mtok == 3.0
+    // cached and cache-write tokens count toward the threshold, output does not
+    let under = estimate_request_cost_usd(tokens(100000, 500000, 100000, 72000), p)
+    let over = estimate_request_cost_usd(tokens(100000, 500000, 100000, 72001), p)
+    assert under < 20.0
+    assert over > under * 1.4
+}
+
+test "openai-pricing: served-model pricing guard" {
+    // a GPT id answered by Claude is unpriced
+    let m = metric("sonnet")
+    m.request_model = .Some("gpt-5.5")
+    assert resolve_request_pricing(m.model, m.request_model, m.resolved_model, none()).is_none()
+    // ... unless a user override prices it
+    let o = PricingOverrides.new()
+    o.set("gpt-5.5", flat(1.0, 2.0, 3.0, 4.0))
+    assert resolve_request_pricing(m.model, m.request_model, m.resolved_model, o).is_some()
+    let s = metric("sonnet")
+    s.request_model = .Some("gpt-5.5-high")
+    assert resolve_request_pricing(s.model, s.request_model, s.resolved_model, o).is_some()
+    // an OpenAI fallback is priced at the model that served it
+    let f = metric("gpt-5.4")
+    f.request_model = .Some("gpt-5.5")
+    assert resolve_request_pricing(f.model, f.request_model, f.resolved_model, none()) == resolve_model_pricing("gpt-5.4", none())
+    // Claude requests keep pricing by the client's exact id
+    let c = metric("opus")
+    c.request_model = .Some("claude-opus-4-1")
+    assert (resolve_request_pricing(c.model, c.request_model, c.resolved_model, none()) ?? flat(0.0, 0.0, 0.0, 0.0)).rates.input_per_mtok == 15.0
+}
+
+test "strip_openai_selector_suffix matches upstream's regex" {
+    assert strip_openai_selector_suffix("gpt-6-sol-high") == "gpt-6-sol"
+    assert strip_openai_selector_suffix("gpt-5.5-2026-04-23") == "gpt-5.5"
+    assert strip_openai_selector_suffix("gpt-5.5-20260423") == "gpt-5.5"
+    assert strip_openai_selector_suffix("gpt-5-mini") == "gpt-5-mini"
+    assert strip_openai_selector_suffix("gpt-max") == "gpt"
+    assert strip_openai_selector_suffix("gpt-5.5-2026-4-23") == "gpt-5.5-2026-4-23"
+}

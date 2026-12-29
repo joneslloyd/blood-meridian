@@ -1,0 +1,569 @@
+namespace blood_meridian.pricing
+
+// API-equivalent cost estimation (src/telemetry/pricing.ts). Pure: no I/O.
+// The built-in rates are generated into pricing_data.blood from upstream's
+// own table. Every sum and product below is written in upstream's operand
+// order, because a different order rounds differently and the JSON shows it.
+
+pub const CACHE_READ_MULTIPLIER: f64 = 0.1
+pub const CACHE_WRITE_MULTIPLIER: f64 = 1.25
+
+/// USD per million tokens (`FlatModelPricing`).
+@derive(Copy, Eq, Show)
+pub struct FlatRates {
+    pub input_per_mtok: f64
+    pub output_per_mtok: f64
+    pub cache_read_per_mtok: f64
+    pub cache_write_per_mtok: f64
+}
+
+/// `ContextTierPricing`: replaces the base rates for the whole request once
+/// its prompt exceeds `above_input_tokens`.
+@derive(Copy, Eq, Show)
+pub struct ContextTier {
+    pub above_input_tokens: f64
+    pub rates: FlatRates
+}
+
+/// `ModelPricing`. `tier_policy` stands for upstream's object identity with
+/// its built-in `HAIKU_55` constant, the only thing that switches on the
+/// Haiku 5.5 long-prompt tier; it is never serialised and no override has it.
+@derive(Eq, Show)
+pub struct ModelPricing {
+    pub rates: FlatRates
+    pub context_tiers: Option<Vec<ContextTier>> = .None
+    pub tier_policy: bool = false
+}
+
+/// `rates(input, output)`: cache rates derived from the input rate.
+pub fn derived_rates(input: f64, output: f64) -> FlatRates {
+    FlatRates {
+        input_per_mtok: input,
+        output_per_mtok: output,
+        cache_read_per_mtok: input * CACHE_READ_MULTIPLIER,
+        cache_write_per_mtok: input * CACHE_WRITE_MULTIPLIER,
+    }
+}
+
+/// `HAIKU_55_LONG` (pricing.ts:115), which is not in the table.
+pub fn haiku_55_long() -> FlatRates {
+    derived_rates(0.5, 2.5)
+}
+
+/// User overrides keyed by normalised model (`PricingOverrides`), in the
+/// order upstream's object holds them.
+pub struct PricingOverrides {
+    pub index: KeyIndex
+    pub values: Vec<ModelPricing>
+}
+
+pub fn PricingOverrides.new() -> PricingOverrides {
+    PricingOverrides { index: KeyIndex.new(), values: [] }
+}
+
+/// `overrides[key] = pricing`: a new key goes last, an existing one keeps
+/// its place.
+pub fn PricingOverrides.set(mut o: PricingOverrides, key: str, move pricing: ModelPricing) {
+    let i = o.index.slot(key)
+    if i < o.values.len() {
+        let _ = std.mem.replace(mut o.values[i], move pricing)
+    } else {
+        o.values.push(pricing)
+    }
+}
+
+pub fn PricingOverrides.get(o: PricingOverrides, key: str) -> Option<ModelPricing> {
+    if o.index.find(key) is .Some(i) {
+        return .Some(o.values[i].clone())
+    }
+    .None
+}
+
+pub fn PricingOverrides.has(o: PricingOverrides, key: str) -> bool {
+    o.index.find(key).is_some()
+}
+
+pub fn PricingOverrides.len(o: PricingOverrides) -> u64 {
+    o.values.len()
+}
+
+/// `delete overrides[key]`: the rest keep their order.
+pub fn PricingOverrides.remove(o: PricingOverrides, key: str) -> PricingOverrides {
+    let out = PricingOverrides.new()
+    for i in 0..o.values.len() {
+        if o.index.keys[i] != key {
+            out.set(o.index.keys[i], o.values[i].clone())
+        }
+    }
+    out
+}
+
+/// The keys in JavaScript enumeration order.
+pub fn PricingOverrides.ordered_keys(o: PricingOverrides) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in o.index.order() {
+        out.push(o.index.keys[i].clone())
+    }
+    out
+}
+
+/// `normalizeModelKey`: trimmed, lower case, one trailing `[1m]` removed.
+pub fn normalize_model_key(model: str) -> str {
+    let t = blood_meridian.config.js_lower(blood_meridian.config.js_trim(model))
+    blood_meridian.models.strip_1m_suffix(t)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn all_digits(s: view str) -> bool {
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// `s.replace(OPENAI_SELECTOR_SUFFIX, "")`, where the suffix is
+/// `-(none|minimal|low|medium|high|xhigh|max|ultra|\d{4}-\d{2}-\d{2}|\d{8})$`.
+/// The regex finds the leftmost match, and a match must reach the end, so
+/// the earliest `-` that starts a matching tail wins.
+pub fn strip_openai_selector_suffix(s: str) -> str {
+    let words = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+    for i in 0..s.len() {
+        if s.byte(i) != '-' {
+            continue
+        }
+        let tail: view str = s[i + 1..]
+        let hit = false
+        for w in words {
+            if tail == w {
+                hit = true
+            }
+        }
+        if !hit && tail.len() == 10 && tail.byte(4) == '-' && tail.byte(7) == '-' {
+            hit = all_digits(tail[0..4]) && all_digits(tail[5..7]) && all_digits(tail[8..10])
+        }
+        if !hit && tail.len() == 8 {
+            hit = all_digits(tail)
+        }
+        if hit {
+            return s[0..i].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// Whether `pat` occurs in `s` followed by a word boundary (`pat\b`, where
+/// `pat` ends in a word character).
+priv fn contains_then_boundary(s: str, pat: str) -> bool {
+    let from: u64 = 0
+    while from + pat.len() <= s.len() {
+        let .Ok(at) = try s.find_from(pat, from) else { return false }
+        let end = at + pat.len()
+        if end == s.len() || !is_word_byte(s.byte(end)) {
+            return true
+        }
+        from = at + 1
+    }
+    false
+}
+
+/// `/^(?:anthropic\.)?claude-haiku-5-5(?:-\d{8})?$/`.
+priv fn is_haiku_55_id(s: str) -> bool {
+    let rest: view str = if s.starts_with("anthropic.") { s[10..] } else { s[0..] }
+    if !rest.starts_with("claude-haiku-5-5") {
+        return false
+    }
+    let tail: view str = rest[16..]
+    if tail.is_empty() {
+        return true
+    }
+    tail.len() == 9 && tail.byte(0) == '-' && all_digits(tail[1..])
+}
+
+priv fn family(key: str) -> Option<ModelPricing> {
+    builtin_model_pricing(key)
+}
+
+/// `resolveModelPricing`: an override, else the exact built-in entry, else
+/// the base model of a suffixed GPT selector, else the family fallback.
+/// `.None` is upstream's `null`: unpriced, never $0.
+pub fn resolve_model_pricing(model: str, overrides: PricingOverrides) -> Option<ModelPricing> {
+    let normalized = normalize_model_key(model)
+    if overrides.get(normalized) is .Some(o) {
+        // An override is always flat, even one equal to the built-in Haiku
+        // 5.5 object (pricing.ts:206).
+        return .Some(ModelPricing { tier_policy: false, ..o })
+    }
+    if builtin_model_pricing(normalized) is .Some(p) {
+        return .Some(p)
+    }
+    if normalized.starts_with("gpt-") {
+        let base = strip_openai_selector_suffix(normalized)
+        if overrides.get(base) is .Some(o) {
+            return .Some(o)
+        }
+        return builtin_model_pricing(base)
+    }
+    if normalized.contains("fable") || normalized.contains("mythos") {
+        return family("fable")
+    }
+    if normalized.contains("haiku") {
+        if is_haiku_55_id(normalized) {
+            return family("haiku")
+        }
+        if normalized.contains("3-5") || normalized.contains("3.5") {
+            return family("claude-3-5-haiku-20241022")
+        }
+        if contains_then_boundary(normalized, "haiku-3") || normalized.contains("3-haiku") {
+            return family("claude-3-haiku-20240307")
+        }
+        return family("claude-haiku-4-5")
+    }
+    if normalized.contains("opus") {
+        if contains_then_boundary(normalized, "opus-4-1") || normalized.contains("opus-4-1-") || normalized.contains("opus-4-0") || normalized.contains("opus-4-2025") || normalized.contains("3-opus") {
+            return family("claude-opus-4-1")
+        }
+        return family("claude-opus-5")
+    }
+    if normalized.contains("sonnet") {
+        return family("claude-sonnet-4-6")
+    }
+    .None
+}
+
+priv fn is_openai_model(model: str) -> bool {
+    normalize_model_key(model).starts_with("gpt-")
+}
+
+/// `metric.requestModel || metric.model`.
+pub fn request_key(model: str, request_model: Option<str>) -> str {
+    if request_model is .Some(r) && !r.is_empty() {
+        return r.clone()
+    }
+    model.clone()
+}
+
+/// `resolveRequestPricing` (pricing.ts:240): the rate one recorded request
+/// is valued at. Takes the three fields upstream's `Pick` names.
+pub fn resolve_request_pricing(model: str, request_model: Option<str>, resolved_model: Option<str>, overrides: PricingOverrides) -> Option<ModelPricing> {
+    if is_openai_model(model) {
+        return resolve_model_pricing(model, overrides)
+    }
+    let key = request_key(model, request_model)
+    let normalized = normalize_model_key(key)
+    if overrides.has(normalized) {
+        return resolve_model_pricing(key, overrides)
+    }
+    if is_openai_model(key) {
+        if overrides.get(strip_openai_selector_suffix(normalized)) is .Some(o) {
+            return .Some(o)
+        }
+    }
+    if resolved_model is .Some(r) && !r.is_empty() {
+        let p = resolve_model_pricing(r, overrides)
+        if p.is_some() {
+            return p
+        }
+    }
+    if is_openai_model(key) {
+        return .None
+    }
+    resolve_model_pricing(key, overrides)
+}
+
+/// `ratesForPrompt`: the highest tier the prompt exceeds, else the base.
+pub fn rates_for_prompt(pricing: ModelPricing, prompt_tokens: f64) -> FlatRates {
+    let chosen = pricing.rates
+    let chosen_above: f64 = -1.0
+    if pricing.context_tiers is .Some(tiers) {
+        for t in tiers {
+            if prompt_tokens > t.above_input_tokens && t.above_input_tokens > chosen_above {
+                chosen = t.rates
+                chosen_above = t.above_input_tokens
+            }
+        }
+    }
+    chosen
+}
+
+/// The token counts of one request (`RequestTokens`); `.None` is absent.
+@derive(Copy, Eq, Show)
+pub struct RequestTokens {
+    pub input_tokens: Option<i64> = .None
+    pub output_tokens: Option<i64> = .None
+    pub cache_read_input_tokens: Option<i64> = .None
+    pub cache_creation_input_tokens: Option<i64> = .None
+}
+
+priv fn or_zero(x: Option<i64>) -> f64 {
+    if x is .Some(v) {
+        return v.to_f64()
+    }
+    0.0
+}
+
+/// `estimateRequestCostUsd`.
+pub fn estimate_request_cost_usd(t: RequestTokens, pricing: ModelPricing) -> f64 {
+    let input = or_zero(t.input_tokens)
+    let cache_read = or_zero(t.cache_read_input_tokens)
+    let cache_write = or_zero(t.cache_creation_input_tokens)
+    let prompt = input + cache_read + cache_write
+    let r = if pricing.tier_policy && prompt > 100000.0 {
+        haiku_55_long()
+    } else if pricing.tier_policy {
+        pricing.rates
+    } else {
+        rates_for_prompt(pricing, prompt)
+    }
+    (input / 1e6) * r.input_per_mtok + (or_zero(t.output_tokens) / 1e6) * r.output_per_mtok + (cache_read / 1e6) * r.cache_read_per_mtok + (cache_write / 1e6) * r.cache_write_per_mtok
+}
+
+/// `roundUsd`: micro-dollars.
+pub fn round_usd(x: f64) -> f64 {
+    js_round(x * 1e6) / 1e6
+}
+
+/// `ModelCostBreakdown`. `estimated_usd` is `null` while every request of
+/// the key so far was unpriced.
+@derive(Copy, Eq, Show)
+pub struct ModelCostBreakdown {
+    pub requests: i64 = 0
+    pub input_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub cache_read_tokens: i64 = 0
+    pub cache_creation_tokens: i64 = 0
+    pub estimated_usd: Option<f64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProfileCost {
+    pub requests: i64 = 0
+    pub estimated_usd: f64 = 0.0
+}
+
+/// `CostEstimate`. The keyed parts keep insertion order; `write_json`
+/// enumerates them as a JavaScript object would.
+pub struct CostEstimate {
+    pub total_usd: f64
+    pub by_model: KeyIndex
+    pub by_model_values: Vec<ModelCostBreakdown>
+    pub unpriced_request_count: i64
+    pub by_profile: KeyIndex
+    pub by_profile_values: Vec<ProfileCost>
+}
+
+pub fn CostEstimate.empty() -> CostEstimate {
+    CostEstimate {
+        total_usd: 0.0,
+        by_model: KeyIndex.new(),
+        by_model_values: [],
+        unpriced_request_count: 0,
+        by_profile: KeyIndex.new(),
+        by_profile_values: [],
+    }
+}
+
+/// What `computeCostEstimate` reads from one row.
+@derive(Eq, Show)
+pub struct CostRow {
+    pub model: str
+    pub request_model: Option<str> = .None
+    pub resolved_model: Option<str> = .None
+    pub profile_id: Option<str> = .None
+    pub tokens: RequestTokens
+}
+
+pub fn CostRow.of(m: blood_meridian.telemetry.RequestMetric) -> CostRow {
+    CostRow {
+        model: m.model.clone(),
+        request_model: m.request_model.clone(),
+        resolved_model: m.resolved_model.clone(),
+        profile_id: m.profile_id.clone(),
+        tokens: RequestTokens {
+            input_tokens: m.input_tokens,
+            output_tokens: m.output_tokens,
+            cache_read_input_tokens: m.cache_read_input_tokens,
+            cache_creation_input_tokens: m.cache_creation_input_tokens,
+        },
+    }
+}
+
+priv fn add_tokens(x: i64, y: Option<i64>) -> i64 {
+    if y is .Some(v) {
+        return x + v
+    }
+    x
+}
+
+/// `computeCostEstimate`. Groups by `requestModel || model`, as
+/// `computeSummary`'s `byModel` does, and by `profileId ?? "default"`.
+pub fn compute_cost_estimate(rows: [blood_meridian.telemetry.RequestMetric], overrides: PricingOverrides) -> CostEstimate {
+    let est = CostEstimate.empty()
+    let total: f64 = 0.0
+    for m in rows {
+        let row = CostRow.of(m)
+        let key = request_key(row.model, row.request_model)
+        let pricing = resolve_request_pricing(row.model, row.request_model, row.resolved_model, overrides)
+        let profile = row.profile_id.clone() ?? "default"
+        let pi = est.by_profile.slot(profile)
+        if pi == est.by_profile_values.len() {
+            est.by_profile_values.push(ProfileCost {})
+        }
+        est.by_profile_values[pi].requests += 1
+        let mi = est.by_model.slot(key)
+        if mi == est.by_model_values.len() {
+            let start: Option<f64> = if pricing.is_some() { .Some(0.0) } else { .None }
+            est.by_model_values.push(ModelCostBreakdown { estimated_usd: start })
+        }
+        let t = row.tokens
+        est.by_model_values[mi].requests += 1
+        est.by_model_values[mi].input_tokens = add_tokens(est.by_model_values[mi].input_tokens, t.input_tokens)
+        est.by_model_values[mi].output_tokens = add_tokens(est.by_model_values[mi].output_tokens, t.output_tokens)
+        est.by_model_values[mi].cache_read_tokens = add_tokens(est.by_model_values[mi].cache_read_tokens, t.cache_read_input_tokens)
+        est.by_model_values[mi].cache_creation_tokens = add_tokens(est.by_model_values[mi].cache_creation_tokens, t.cache_creation_input_tokens)
+        let .Some(p) = pricing else {
+            est.unpriced_request_count += 1
+            continue
+        }
+        let cost = estimate_request_cost_usd(t, p)
+        let prev = est.by_model_values[mi].estimated_usd ?? 0.0
+        est.by_model_values[mi].estimated_usd = .Some(prev + cost)
+        est.by_profile_values[pi].estimated_usd += cost
+        total += cost
+    }
+    for p in mut est.by_profile_values {
+        p.estimated_usd = round_usd(p.estimated_usd)
+    }
+    for e in mut est.by_model_values {
+        if e.estimated_usd is .Some(v) {
+            e.estimated_usd = .Some(round_usd(v))
+        }
+    }
+    est.total_usd = round_usd(total)
+    est
+}
+
+/// The JSON of a `CostEstimate`, as `JSON.stringify` writes it.
+pub fn CostEstimate.write_json(e: CostEstimate, mut j: JsonOut) {
+    j.open_obj()
+    j.key("totalUsd")
+    j.num(e.total_usd)
+    j.key("byModel")
+    j.open_obj()
+    for i in e.by_model.order() {
+        let b = e.by_model_values[i]
+        j.key(e.by_model.keys[i])
+        j.open_obj()
+        j.key("requests")
+        j.int(b.requests)
+        j.key("inputTokens")
+        j.int(b.input_tokens)
+        j.key("outputTokens")
+        j.int(b.output_tokens)
+        j.key("cacheReadTokens")
+        j.int(b.cache_read_tokens)
+        j.key("cacheCreationTokens")
+        j.int(b.cache_creation_tokens)
+        j.key("estimatedUsd")
+        j.num_opt(b.estimated_usd)
+        j.close_obj()
+    }
+    j.close_obj()
+    j.key("unpricedRequestCount")
+    j.int(e.unpriced_request_count)
+    j.key("byProfile")
+    j.open_obj()
+    for i in e.by_profile.order() {
+        let p = e.by_profile_values[i]
+        j.key(e.by_profile.keys[i])
+        j.open_obj()
+        j.key("requests")
+        j.int(p.requests)
+        j.key("estimatedUsd")
+        j.num(p.estimated_usd)
+        j.close_obj()
+    }
+    j.close_obj()
+    j.close_obj()
+}
+
+pub fn FlatRates.write_json_fields(r: FlatRates, mut j: JsonOut) {
+    j.key("inputPerMTok")
+    j.num(r.input_per_mtok)
+    j.key("outputPerMTok")
+    j.num(r.output_per_mtok)
+    j.key("cacheReadPerMTok")
+    j.num(r.cache_read_per_mtok)
+    j.key("cacheWritePerMTok")
+    j.num(r.cache_write_per_mtok)
+}
+
+/// A `ModelPricing` object: the four rates, then `contextTiers` when set.
+pub fn ModelPricing.write_json(p: ModelPricing, mut j: JsonOut) {
+    j.open_obj()
+    p.rates.write_json_fields(mut j)
+    if p.context_tiers is .Some(tiers) {
+        j.key("contextTiers")
+        j.open_arr()
+        for t in tiers {
+            j.open_obj()
+            j.key("aboveInputTokens")
+            j.num(t.above_input_tokens)
+            t.rates.write_json_fields(mut j)
+            j.close_obj()
+        }
+        j.close_arr()
+    }
+    j.close_obj()
+}
+
+/// `JSON.stringify(BUILTIN_MODEL_PRICING)`.
+pub fn builtin_model_pricing_json(mut j: JsonOut) {
+    j.open_obj()
+    let keys: Vec<str> = []
+    for k in BUILTIN_MODEL_KEYS {
+        keys.push(k.clone())
+    }
+    for i in js_key_order(keys) {
+        j.key(keys[i])
+        let .Some(p) = builtin_model_pricing(keys[i]) else { continue }
+        p.write_json(mut j)
+    }
+    j.close_obj()
+}
+
+/// `JSON.stringify(overrides)`.
+pub fn PricingOverrides.write_json(o: PricingOverrides, mut j: JsonOut) {
+    j.open_obj()
+    for i in o.index.order() {
+        j.key(o.index.keys[i])
+        o.values[i].write_json(mut j)
+    }
+    j.close_obj()
+}
+
+/// One `OFFICIAL_OPENAI_PRICING` entry (`OfficialOpenAiRates`).
+@derive(Eq, Show)
+pub struct OfficialOpenAiRates {
+    pub model: str
+    pub input: f64
+    pub cached_input: f64
+    pub output: f64
+    pub long_context: Option<OfficialLongContext> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct OfficialLongContext {
+    pub above_input_tokens: f64
+    pub input: f64
+    pub cached_input: f64
+    pub output: f64
+}

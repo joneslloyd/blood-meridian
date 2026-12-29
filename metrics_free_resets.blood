@@ -1,0 +1,588 @@
+namespace blood_meridian.metrics
+
+// A Claude account's banked free resets as `/` and `/profiles` show them
+// (src/telemetry/freeResets.ts). Upstream serialises these two functions
+// into the pages' inline scripts, so the browser runs them; this port keeps
+// the same logic for server-side use and for checking the pages. Inputs are
+// raw JSON, as the browser hands them over. `format_time` stands in for
+// `new Date(ms).toLocaleString()`, which depends on the browser's locale.
+
+/// `obj[key]` on parsed JSON (the last duplicate wins). Arrays and other
+/// values have no such property.
+pub fn json_prop(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    let found: Option<std.json.Value> = .None
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            found = .Some(values[i].clone())
+        }
+    }
+    found
+}
+
+priv fn num_of(v: Option<std.json.Value>) -> Option<f64> {
+    if v is .Some(.Number { value }) {
+        return blood_meridian.config.js_number(value.text)
+    }
+    .None
+}
+
+priv fn finite_num(v: Option<std.json.Value>) -> Option<f64> {
+    if num_of(v) is .Some(x) && !x.is_nan() && !x.is_infinite() {
+        return .Some(x)
+    }
+    .None
+}
+
+priv fn str_of(v: Option<std.json.Value>) -> Option<str> {
+    if v is .Some(.Str { value }) {
+        return .Some(value.clone())
+    }
+    .None
+}
+
+priv fn is_true(v: Option<std.json.Value>) -> bool {
+    v is .Some(.Bool { value }) && value
+}
+
+priv fn is_obj(v: std.json.Value) -> bool {
+    match v {
+        .Object { .. } => true,
+        .List { .. } => true,
+        _ => false,
+    }
+}
+
+/// `text(v)`: a string with something besides whitespace, trimmed.
+priv fn text_of(v: Option<std.json.Value>) -> Option<str> {
+    let .Some(s) = str_of(v) else { return .None }
+    let t = blood_meridian.config.js_trim(s)
+    if t.is_empty() {
+        return .None
+    }
+    .Some(t)
+}
+
+/// `FreeResetKind`.
+@derive(Copy, Eq, Show)
+pub enum FreeResetKind {
+    Full
+    Fable
+    Unknown
+}
+
+pub fn FreeResetKind.name(k: FreeResetKind) -> str {
+    match k {
+        .Full => "full",
+        .Fable => "fable",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn kind_rank(k: FreeResetKind) -> u64 {
+    match k {
+        .Full => 0,
+        .Fable => 1,
+        .Unknown => 2,
+    }
+}
+
+@derive(Eq, Show)
+priv struct Live {
+    id: Option<str>
+    left: f64
+    expires_at: Option<f64>
+    usable: bool
+    description: Option<str>
+    fable_pct: Option<f64>
+    five_hour: bool
+}
+
+@derive(Eq, Show)
+priv struct Bucket {
+    kind: FreeResetKind
+    key: str
+    label: Option<str>
+    grants: Vec<Live>
+}
+
+/// `FreeResetGroup`.
+@derive(Eq, Show)
+pub struct FreeResetGroup {
+    pub kind: FreeResetKind
+    pub name: str
+    pub short_name: str
+    pub provider_label: Option<str>
+    pub available: f64
+    pub usable: f64
+    pub expires_at: Option<f64>
+    pub grant_id: Option<str>
+    pub grant_name: Option<str>
+    pub fable_used: Option<str>
+    pub clears_five_hour: bool
+    pub reason: Option<str>
+    pub muted: bool
+    pub value: str
+    pub note: str
+    pub title: str
+}
+
+/// `FreeResetView`.
+@derive(Eq, Show)
+pub struct FreeResetView {
+    pub available: f64
+    pub usable: f64
+    pub groups: Vec<FreeResetGroup>
+}
+
+priv fn is_launch_fable_id(id: str) -> bool {
+    id == "launch-2610-fable" || id == "launch-2610-fable-6mo" || id == "launch-2610-fable-12mo"
+}
+
+priv fn is_safe_integer(x: f64) -> bool {
+    !x.is_nan() && !x.is_infinite() && std.f64.floor(x) == x && x <= 9007199254740991.0 && x >= -9007199254740991.0
+}
+
+/// `within(ms)`.
+priv fn within(ms: f64) -> str {
+    let minutes = std.f64.max(1.0, std.f64.floor(ms / 60000.0))
+    if minutes < 60.0 {
+        return "${blood_meridian.pricing.js_num(minutes)}m"
+    }
+    let hours = std.f64.floor(minutes / 60.0)
+    if hours < 24.0 {
+        return "${blood_meridian.pricing.js_num(hours)}h"
+    }
+    "${blood_meridian.pricing.js_num(std.f64.floor(hours / 24.0))}d"
+}
+
+priv fn n(x: f64) -> str {
+    blood_meridian.pricing.js_num(x)
+}
+
+/// `JSON.stringify([a, b])` / `[null, null, id]` for an unrecognised
+/// grant's bucket key.
+priv fn json_opt(s: Option<str>) -> str {
+    if s is .Some(v) {
+        return blood_meridian.pricing.json_str(v)
+    }
+    "null"
+}
+
+/// `freeResetView(raw, nowMs, quota)`.
+pub fn free_reset_view(raw: std.json.Value, now_ms: f64, quota: Option<std.json.Value>, format_time: f64 -> str) -> Option<FreeResetView> {
+    if !is_obj(raw) {
+        return .None
+    }
+    if !is_true(json_prop(raw, "eligible")) {
+        return .None
+    }
+    let .Some(.List { items }) = json_prop(raw, "grants") else { return .None }
+    let next_grant_id = json_prop(raw, "nextGrantId")
+    let buckets: Vec<Bucket> = []
+    let seen: Set<str> = Set.new()
+    for ii in 0..items.len() {
+        let item = items[ii]
+        if !is_obj(item) {
+            continue
+        }
+        let g = item
+        let .Some(left) = num_of(json_prop(g, "resetsLeft")) else { continue }
+        if !is_safe_integer(left) || left <= 0.0 {
+            continue
+        }
+        let expires_at = finite_num(json_prop(g, "expiresAt"))
+        if expires_at is .Some(e) && e <= now_ms {
+            continue
+        }
+        let id: Option<str> = match str_of(json_prop(g, "id")) {
+            .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+            .None => .None,
+        }
+        if id is .Some(i) {
+            if seen.contains(i) {
+                continue
+            }
+            let _ = seen.insert(i.clone())
+        }
+        let starts_at = finite_num(json_prop(g, "startsAt"))
+        let raw_kind = json_prop(g, "kind")
+        let kind: FreeResetKind = match str_of(raw_kind) {
+            .Some("full") => .Full,
+            .Some("fable") => .Fable,
+            .Some(_) => .Unknown,
+            .None => if raw_kind.is_some() {
+                .Unknown
+            } else if id is .Some(i) && i == "full-reset-2611" {
+                .Full
+            } else if id is .Some(i) && is_launch_fable_id(i) {
+                .Fable
+            } else {
+                .Unknown
+            },
+        }
+        let provider_type = text_of(json_prop(g, "providerType"))
+        let description = text_of(json_prop(g, "description"))
+        let used: Option<std.json.Value> = match json_prop(g, "percentUsed") {
+            .Some(p) => if is_obj(p) { json_prop(p, "seven_day_overage_included") } else { .None },
+            .None => .None,
+        }
+        let named = provider_type.is_some() || description.is_some()
+        let key = if kind != FreeResetKind.Unknown {
+            kind.name()
+        } else if named {
+            "[${json_opt(provider_type)},${json_opt(description)}]"
+        } else {
+            "[null,null,${json_opt(id)}]"
+        }
+        let at: Option<u64> = .None
+        for bi in 0..buckets.len() {
+            if at.is_none() && buckets[bi].key == key {
+                at = .Some(bi)
+            }
+        }
+        if at.is_none() {
+            let label: Option<str> = if description is .Some(d) {
+                let pt = if provider_type is .Some(t) { " (type $t)" } else { "" }
+                .Some("\u{201c}$d\u{201d}$pt")
+            } else if provider_type is .Some(t) {
+                .Some("type $t")
+            } else if id is .Some(i) {
+                .Some("id $i")
+            } else {
+                .None
+            }
+            buckets.push(Bucket { kind, key: key.clone(), label: if kind == FreeResetKind.Unknown { label } else { .None }, grants: [] })
+            at = .Some(buckets.len() - 1)
+        }
+        let pct: Option<f64> = match finite_num(used) {
+            .Some(x) => if x >= 0.0 && x <= 100.0 { .Some(x) } else { .None },
+            .None => .None,
+        }
+        let five_hour = false
+        if json_prop(g, "clears") is .Some(.List { items: cl }) {
+            for ci in 0..cl.len() {
+                let c = cl[ci]
+                if c is .Str { value } && value == "five_hour" {
+                    five_hour = true
+                }
+            }
+        }
+        let usable = is_true(json_prop(g, "usableNow")) && !is_true(json_prop(g, "paused")) && (starts_at is .None || (starts_at ?? 0.0) <= now_ms)
+        buckets[at ?? 0].grants.push(Live { id, left, expires_at, usable, description, fable_pct: pct, five_hour })
+    }
+    if buckets.is_empty() {
+        return .None
+    }
+    // Array#sort is stable: an insertion sort by kind keeps that.
+    let sorted: Vec<Bucket> = []
+    for b in move buckets {
+        sorted.push(b)
+        let pos = sorted.len() - 1
+        while pos > 0 && kind_rank(sorted[pos - 1].kind) > kind_rank(sorted[pos].kind) {
+            sorted.swap(pos - 1, pos)
+            pos -= 1
+        }
+    }
+    let reading: std.json.Value = std.json.Value.Null
+    if quota is .Some(q) && is_obj(q) {
+        reading = q.clone()
+    }
+    let stale = is_true(json_prop(reading, "stale"))
+    let fable_window: Option<f64> = .None
+    if json_prop(reading, "windows") is .Some(.List { items: ws }) {
+        for wi in 0..ws.len() {
+            let w = ws[wi]
+            if !is_obj(w) {
+                continue
+            }
+            if str_of(json_prop(w, "type")) == .Some("seven_day_fable") {
+                if finite_num(json_prop(w, "utilization")) is .Some(u) {
+                    fable_window = .Some(std.f64.max(0.0, std.f64.min(1.0, u)) * 100.0)
+                }
+            }
+        }
+    }
+    let groups: Vec<FreeResetGroup> = []
+    for bucket in sorted {
+        groups.push(group_of(bucket, now_ms, next_grant_id, stale, fable_window, format_time))
+    }
+    let available: f64 = 0.0
+    let usable: f64 = 0.0
+    for g in groups {
+        available = available + g.available
+        usable = usable + g.usable
+    }
+    .Some(FreeResetView { available, usable, groups })
+}
+
+priv fn group_of(bucket: Bucket, now_ms: f64, next_grant_id: Option<std.json.Value>, stale: bool, fable_window: Option<f64>, format_time: f64 -> str) -> FreeResetGroup {
+    let available: f64 = 0.0
+    let usable: f64 = 0.0
+    let expires_at: Option<f64> = .None
+    let soonest: Option<u64> = .None
+    let next: Option<u64> = .None
+    let next_id = str_of(next_grant_id)
+    for gi in 0..bucket.grants.len() {
+        let g = bucket.grants[gi]
+        available = available + g.left
+        if g.expires_at is .Some(e) {
+            if expires_at is .None || e < (expires_at ?? 0.0) {
+                expires_at = .Some(e)
+            }
+        }
+        if !g.usable {
+            continue
+        }
+        usable = usable + g.left
+        if g.id is .Some(i) && next_id is .Some(want) && i == want {
+            next = .Some(gi)
+        }
+        if g.id.is_some() {
+            let replace = if soonest is .Some(si) {
+                let s_exp = bucket.grants[si].expires_at
+                g.expires_at is .Some(e) && (s_exp is .None || e < (s_exp ?? 0.0))
+            } else {
+                true
+            }
+            if replace {
+                soonest = .Some(gi)
+            }
+        }
+    }
+    let pick: Option<u64> = if next.is_some() { next } else { soonest }
+    let kind = bucket.kind
+    let fable_pct: Option<f64> = .None
+    if kind == FreeResetKind.Fable {
+        let stated: Option<f64> = .None
+        for g in bucket.grants {
+            if stated.is_none() && g.fable_pct.is_some() {
+                stated = g.fable_pct
+            }
+        }
+        let from_pick: Option<f64> = if pick is .Some(p) { bucket.grants[p].fable_pct } else { .None }
+        fable_pct = if from_pick.is_some() { from_pick } else if stated.is_some() { stated } else { fable_window }
+    }
+    let fable_used: Option<str> = if kind != FreeResetKind.Fable || stale {
+        .None
+    } else if fable_pct is .Some(p) {
+        if p > 0.0 && p < 1.0 { .Some("<1%") } else { .Some("${n(blood_meridian.pricing.js_round(p))}%") }
+    } else {
+        .None
+    }
+    let reason: Option<str> = if kind == FreeResetKind.Unknown {
+        .Some("not recognised, none offered")
+    } else if kind == FreeResetKind.Fable && !stale && fable_pct == .Some(0.0) {
+        .Some("no Fable usage to give back right now")
+    } else if kind == FreeResetKind.Fable && usable > 0.0 {
+        if stale {
+            .Some("Fable usage not confirmed: the last reading is stale")
+        } else if fable_pct.is_none() {
+            .Some("Fable usage unknown")
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let grant_id: Option<str> = if pick is .Some(p) && reason.is_none() { bucket.grants[p].id.clone() } else { .None }
+    let noun = match kind {
+        .Full => "full reset",
+        .Fable => "Fable reset",
+        .Unknown => "unrecognised reset",
+    }
+    let plural = "${n(available)} $noun${if available == 1.0 { "" } else { "s" }}"
+    let status = if usable == 0.0 { "none usable now" } else if usable == available { "all usable now" } else { "${n(usable)} usable now" }
+    let expiry: str = if expires_at is .Some(e) {
+        let lead = if available == 1.0 { "expires in " } else { "next expires in " }
+        "$lead${within(e - now_ms)}"
+    } else {
+        ""
+    }
+    let held = available - usable
+    let clears_five_hour = if pick is .Some(p) {
+        bucket.grants[p].five_hour
+    } else {
+        let all = true
+        for g in bucket.grants {
+            if !g.five_hour {
+                all = false
+            }
+        }
+        all
+    }
+    let five_hour = if clears_five_hour { " It also clears the 5-hour window." } else { "" }
+    let effect: str = match kind {
+        .Full => " Redeeming one clears this account's weekly usage.$five_hour",
+        .Fable => " Redeeming one gives back only Fable usage to the weekly allowance; the rest of the week's usage stays as it is.$five_hour",
+        .Unknown => {
+            let as_label = if bucket.label is .Some(l) { " as $l" } else { "" }
+            " Anthropic lists ${if available == 1.0 { "it" } else { "them" }}$as_label, but Meridian does not know what one clears, so it offers no redeem."
+        },
+    }
+    let parts: Vec<str> = []
+    if bucket.label is .Some(l) && !l.is_empty() {
+        parts.push(l.clone())
+    }
+    parts.push(reason.clone() ?? status.clone())
+    if reason.is_none() && fable_used is .Some(u) {
+        parts.push("Fable $u used")
+    }
+    if !expiry.is_empty() {
+        parts.push(expiry.clone())
+    }
+    let held_text = if held > 0.0 { ", ${n(held)} held back by Anthropic (paused, not started yet, or blocked until a limit is hit)" } else { "" }
+    let soonest_text = if expires_at is .Some(e) { ". The soonest expires ${format_time(e)}." } else { "." }
+    let not_offered = if kind == FreeResetKind.Fable && reason is .Some(r) { " Not offered: $r." } else { "" }
+    let grant_name: Option<str> = if grant_id is .Some(gid) && pick is .Some(p) {
+        if bucket.grants[p].description is .Some(d) { .Some("$d ($gid)") } else { .Some(gid.clone()) }
+    } else {
+        .None
+    }
+    FreeResetGroup {
+        kind,
+        name: match kind {
+            .Full => "Full reset",
+            .Fable => "Fable reset",
+            .Unknown => "Unrecognised reset",
+        },
+        short_name: if kind == FreeResetKind.Unknown { "other reset" } else { noun },
+        provider_label: bucket.label.clone(),
+        available,
+        usable,
+        expires_at,
+        grant_id,
+        grant_name,
+        fable_used,
+        clears_five_hour: kind != FreeResetKind.Unknown && clears_five_hour,
+        muted: usable == 0.0 || reason.is_some(),
+        reason,
+        value: n(available),
+        note: std.text.join(parts, " \u{b7} "),
+        title: "$plural banked; ${n(usable)} can be redeemed now$held_text$soonest_text$effect$not_offered",
+    }
+}
+
+priv fn put_opt_str(mut j: blood_meridian.pricing.JsonOut, s: Option<str>) {
+    j.string_opt(s)
+}
+
+/// `JSON.stringify(view)`.
+pub fn FreeResetView.to_json(v: FreeResetView) -> str {
+    let j = blood_meridian.pricing.JsonOut.new()
+    j.open_obj()
+    j.key("available")
+    j.num(v.available)
+    j.key("usable")
+    j.num(v.usable)
+    j.key("groups")
+    j.open_arr()
+    for g in v.groups {
+        j.open_obj()
+        j.key("kind")
+        j.string(g.kind.name())
+        j.key("name")
+        j.string(g.name)
+        j.key("shortName")
+        j.string(g.short_name)
+        j.key("providerLabel")
+        put_opt_str(mut j, g.provider_label)
+        j.key("available")
+        j.num(g.available)
+        j.key("usable")
+        j.num(g.usable)
+        j.key("expiresAt")
+        j.num_opt(g.expires_at)
+        j.key("grantId")
+        put_opt_str(mut j, g.grant_id)
+        j.key("grantName")
+        put_opt_str(mut j, g.grant_name)
+        j.key("fableUsed")
+        put_opt_str(mut j, g.fable_used)
+        j.key("clearsFiveHour")
+        j.boolean(g.clears_five_hour)
+        j.key("reason")
+        put_opt_str(mut j, g.reason)
+        j.key("muted")
+        j.boolean(g.muted)
+        j.key("value")
+        j.string(g.value)
+        j.key("note")
+        j.string(g.note)
+        j.key("title")
+        j.string(g.title)
+        j.close_obj()
+    }
+    j.close_arr()
+    j.close_obj()
+    j.text
+}
+
+/// `freeResetOutcomeText`'s answer.
+@derive(Eq, Show)
+pub struct FreeResetOutcome {
+    pub ok: bool
+    pub text: str
+}
+
+priv fn why_not(result: str) -> Option<str> {
+    match result {
+        "not_limited" => .Some("Anthropic says this account is not rate limited, so there is nothing to reset yet"),
+        "already_used" => .Some("this grant has already been used"),
+        "cooldown" => .Some("Anthropic asks to wait before redeeming another reset on this account"),
+        "ineligible" => .Some("Anthropic says this account cannot redeem resets"),
+        "unavailable" => .Some("Anthropic has no reset to redeem on this account right now"),
+        _ => .None,
+    }
+}
+
+/// `freeResetOutcomeText(status, body, label)`: what `/profiles` says after
+/// `POST /v1/usage/quota/reset` answers. `label` names a cleared window;
+/// pass `{ w => w.clone() }` where upstream passes no label.
+pub fn free_reset_outcome_text(status: i64, body: Option<std.json.Value>, label: str -> str) -> FreeResetOutcome {
+    let answer: std.json.Value = std.json.Value.Null
+    if body is .Some(b) && is_obj(b) {
+        answer = b.clone()
+    }
+    let result_value = json_prop(answer, "result")
+    let ok2xx = status >= 200 && status < 300
+    if ok2xx && str_of(result_value) == .Some("reset") {
+        let cleared: Vec<str> = []
+        if json_prop(answer, "cleared") is .Some(.List { items }) {
+            for ci in 0..items.len() {
+                let c = items[ci]
+                if c is .Str { value } {
+                    cleared.push(label(value))
+                }
+            }
+        }
+        let text: str = "Reset redeemed"
+        if !cleared.is_empty() {
+            text.push(": cleared ")
+            text.push(std.text.join(cleared, ", "))
+        }
+        text.push(".")
+        if num_of(json_prop(answer, "resetsLeft")) is .Some(left) {
+            text.push(" ${n(left)} left on that grant.")
+        }
+        return FreeResetOutcome { ok: true, text }
+    }
+    if ok2xx {
+        let result = str_of(result_value) ?? ""
+        let why = why_not(result) ?? "Anthropic answered ${if result.is_empty() { "nothing" } else { result }}"
+        return FreeResetOutcome { ok: false, text: "Not redeemed: $why." }
+    }
+    if status == 0 {
+        return FreeResetOutcome { ok: false, text: "Not redeemed: Meridian did not answer." }
+    }
+    let error = match str_of(json_prop(answer, "error")) {
+        .Some(e) => if e.is_empty() { "Meridian answered $status" } else { e },
+        .None => "Meridian answered $status",
+    }
+    let tail = if is_true(json_prop(answer, "indeterminate")) { " It may have gone through - check the figures before trying again." } else { "" }
+    FreeResetOutcome { ok: false, text: "Not redeemed: $error.$tail" }
+}
+
+pub fn FreeResetOutcome.to_json(o: FreeResetOutcome) -> str {
+    "{\"ok\":${if o.ok { "true" } else { "false" }},\"text\":${blood_meridian.pricing.json_str(o.text)}}"
+}

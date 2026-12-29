@@ -1,0 +1,644 @@
+namespace blood_meridian.metrics
+
+// The telemetry JSON API (src/telemetry/routes.ts) as pure functions: each
+// route's query parsing into the store read it makes, and the response body
+// it serves. The caller owns the store (telemetry_memory.blood or the SQLite
+// store) and the clock: it runs the `RecentQuery` / `LogQuery` built here
+// through the store's `get_recent`, and passes the rows and `now` back in.
+// The route-chain fold (src/telemetry/routeChain.ts) lives here too.
+
+/// `limit` of the `/routes` read: the memory ring's default capacity.
+pub const ROUTE_SUMMARY_MAX_ROWS: i64 = 1000
+pub const DEFAULT_SUMMARY_WINDOW_MS: f64 = 3600000.0
+
+/// `Number.parseInt(raw || fallback, 10)`; `NaN` when no digits lead.
+pub fn parse_int_or(raw: Option<str>, fallback: str) -> f64 {
+    let text: str = fallback.clone()
+    if raw is .Some(r) && !r.is_empty() {
+        text = r.clone()
+    }
+    blood_meridian.config.js_parse_int(text) ?? std.f64.NAN
+}
+
+/// A JavaScript number used as a store bound, as the in-memory store tests
+/// it: `NaN` and `0` are falsy, so no bound. A fractional bound compares
+/// against integer timestamps exactly as its ceiling does.
+pub fn bound_of(x: f64) -> Option<i64> {
+    if x.is_nan() || x == 0.0 {
+        return .None
+    }
+    if x.is_infinite() {
+        return .Some(if x > 0.0 { std.i64.MAX } else { std.i64.MIN })
+    }
+    .Some(std.f64.ceil(x).to_i64())
+}
+
+/// A `limit` as the stores use it: `results.length < limit` never holds
+/// for `NaN`, so that reads nothing.
+priv fn limit_of(x: f64) -> i64 {
+    if x.is_nan() {
+        return 0
+    }
+    if x > 9.0e18 {
+        return std.i64.MAX
+    }
+    if x < -9.0e18 {
+        return std.i64.MIN
+    }
+    x.to_i64()
+}
+
+/// `Math.min(parseInt(limit || def), 500)`.
+priv fn capped_limit(raw: Option<str>, fallback: str) -> i64 {
+    let n = parse_int_or(raw, fallback)
+    limit_of(if n.is_nan() { n } else { std.f64.min(n, 500.0) })
+}
+
+/// `query ? parseInt(query) : undefined`.
+priv fn since_of(raw: Option<str>) -> Option<i64> {
+    let .Some(r) = raw else { return .None }
+    if r.is_empty() {
+        return .None
+    }
+    bound_of(blood_meridian.config.js_parse_int(r) ?? std.f64.NAN)
+}
+
+priv fn non_empty(raw: Option<str>) -> Option<str> {
+    if raw is .Some(r) && !r.is_empty() {
+        return .Some(r.clone())
+    }
+    .None
+}
+
+/// The store read of `GET /telemetry/requests?limit&since&model`.
+pub fn requests_query(limit: Option<str>, since: Option<str>, model: Option<str>) -> blood_meridian.telemetry.RecentQuery {
+    blood_meridian.telemetry.RecentQuery {
+        limit: capped_limit(limit, "50"),
+        since: since_of(since),
+        model: non_empty(model),
+    }
+}
+
+/// The store read of `GET /telemetry/logs?limit&since&category`.
+pub fn logs_query(limit: Option<str>, since: Option<str>, category: Option<str>) -> blood_meridian.telemetry.LogQuery {
+    blood_meridian.telemetry.LogQuery {
+        limit: capped_limit(limit, "100"),
+        since: since_of(since),
+        category: non_empty(category),
+    }
+}
+
+/// `GET /telemetry/summary?window`: the window `summarize` gets, `NaN`
+/// included.
+pub fn summary_window(window: Option<str>) -> f64 {
+    parse_int_or(window, "3600000")
+}
+
+/// The read `summarize(windowMs)` makes at `now`: `limit` is the memory
+/// ring's capacity, or 100,000 for SQLite.
+pub fn summary_query(window_ms: f64, now: i64, limit: i64) -> blood_meridian.telemetry.RecentQuery {
+    blood_meridian.telemetry.RecentQuery { limit, since: bound_of(now.to_f64() - window_ms) }
+}
+
+/// `GET /telemetry/routes?window`: a positive finite window, else one hour.
+pub fn routes_window(window: Option<str>) -> f64 {
+    let raw = parse_int_or(window, "3600000")
+    if !raw.is_nan() && !raw.is_infinite() && raw > 0.0 {
+        return raw
+    }
+    DEFAULT_SUMMARY_WINDOW_MS
+}
+
+pub fn routes_query(window_ms: f64, now: i64) -> blood_meridian.telemetry.RecentQuery {
+    blood_meridian.telemetry.RecentQuery { limit: ROUTE_SUMMARY_MAX_ROWS, since: bound_of(now.to_f64() - window_ms) }
+}
+
+/// `RouteHop`.
+@derive(Eq, Show)
+pub struct RouteHop {
+    pub profile_id: str
+    pub ok: bool
+    pub status: i64
+    pub error: Option<str>
+    pub refused_bucket: Option<str> = .None
+}
+
+/// A row as the requests view serves it: the stored metric, plus what the
+/// fold derives (`routeKind` replaced, `routeChain` added).
+@derive(Eq, Show)
+pub struct ServedMetric {
+    pub metric: blood_meridian.telemetry.RequestMetric
+    pub route_chain: Option<Vec<RouteHop>> = .None
+}
+
+priv fn truthy(s: Option<str>) -> Option<str> {
+    if s is .Some(v) && !v.is_empty() {
+        return .Some(v.clone())
+    }
+    .None
+}
+
+/// `toHop`.
+pub fn to_hop(m: blood_meridian.telemetry.RequestMetric) -> RouteHop {
+    RouteHop {
+        profile_id: m.profile_id.clone() ?? "default",
+        ok: m.error.is_none() && m.status < 400,
+        status: m.status,
+        error: m.error.clone(),
+        refused_bucket: truthy(m.route_refused_bucket),
+    }
+}
+
+priv fn by_attempt(a: blood_meridian.telemetry.RequestMetric, b: blood_meridian.telemetry.RequestMetric) -> Ordering {
+    let d = (a.route_attempt ?? 0) - (b.route_attempt ?? 0)
+    if d != 0 {
+        return if d < 0 { Ordering.Less } else { Ordering.Greater }
+    }
+    a.timestamp.cmp(b.timestamp)
+}
+
+priv fn collapse_group(move hops: Vec<blood_meridian.telemetry.RequestMetric>) -> ServedMetric {
+    let ordered = hops
+    if ordered.len() > 1 {
+        // Array#sort is stable, and so is a merge of the sorted halves.
+        ordered = stable_sort(move ordered)
+    }
+    let chain: Vec<RouteHop> = []
+    for h in ordered {
+        chain.push(to_hop(h))
+    }
+    let answering = ordered[ordered.len() - 1].clone()
+    let kind = if answering.route_kind is .Some(k) && k == "active+priority-hop" { "active+priority" } else { "priority" }
+    answering.route_kind = .Some(kind)
+    ServedMetric { metric: answering, route_chain: .Some(chain) }
+}
+
+/// A stable insertion sort by attempt then timestamp (groups are a handful
+/// of hops).
+priv fn stable_sort(move v: Vec<blood_meridian.telemetry.RequestMetric>) -> Vec<blood_meridian.telemetry.RequestMetric> {
+    let out: Vec<blood_meridian.telemetry.RequestMetric> = []
+    for m in move v {
+        out.push(m)
+        let at = out.len() - 1
+        while at > 0 && by_attempt(out[at - 1], out[at]) == Ordering.Greater {
+            out.swap(at - 1, at)
+            at -= 1
+        }
+    }
+    out
+}
+
+/// `collapseRouteChains`: one row per client request, newest first, each
+/// group at its newest position.
+pub fn collapse_route_chains(metrics: [blood_meridian.telemetry.RequestMetric]) -> Vec<ServedMetric> {
+    let groups = blood_meridian.pricing.KeyIndex.new()
+    let members: Vec<Vec<blood_meridian.telemetry.RequestMetric>> = []
+    for m in metrics {
+        if truthy(m.route_group_id) is .Some(g) {
+            let i = groups.slot(g)
+            if i == members.len() {
+                members.push([])
+            }
+            members[i].push(m.clone())
+        }
+    }
+    let out: Vec<ServedMetric> = []
+    let emitted: Set<str> = Set.new()
+    for m in metrics {
+        let .Some(g) = truthy(m.route_group_id) else {
+            out.push(ServedMetric { metric: m.clone() })
+            continue
+        }
+        if emitted.contains(g) {
+            continue
+        }
+        let _ = emitted.insert(g.clone())
+        let i = groups.find(g) ?? 0
+        out.push(collapse_group(members[i].clone()))
+    }
+    out
+}
+
+/// `RouteProfileTally`.
+pub struct RouteProfileTally {
+    pub served: i64 = 0
+    pub refused: i64 = 0
+    pub refused_buckets: blood_meridian.pricing.KeyIndex
+    pub refused_bucket_counts: Vec<i64> = []
+}
+
+/// `RouteSummary`.
+pub struct RouteSummary {
+    pub requests: i64 = 0
+    pub failed_over: i64 = 0
+    pub unserved: i64 = 0
+    pub by_kind: blood_meridian.pricing.KeyIndex
+    pub by_kind_counts: Vec<i64> = []
+    pub by_profile: blood_meridian.pricing.KeyIndex
+    pub by_profile_tallies: Vec<RouteProfileTally> = []
+}
+
+priv fn is_account_refusal(error: Option<str>) -> bool {
+    if error is .Some(e) {
+        return e == "rate_limit_error" || e == "billing_error"
+    }
+    false
+}
+
+/// `summarizeRoutes(collapsed)`.
+pub fn summarize_routes(collapsed: [ServedMetric]) -> RouteSummary {
+    let s = RouteSummary { by_kind: blood_meridian.pricing.KeyIndex.new(), by_profile: blood_meridian.pricing.KeyIndex.new() }
+    for row in collapsed {
+        if row.metric.is_cache_keepalive() {
+            continue
+        }
+        s.requests += 1
+        if truthy(row.metric.route_kind) is .Some(k) {
+            let i = s.by_kind.slot(k)
+            if i == s.by_kind_counts.len() {
+                s.by_kind_counts.push(0)
+            }
+            s.by_kind_counts[i] += 1
+        }
+        let chain = row.route_chain.clone() ?? [to_hop(row.metric)]
+        if chain.len() > 1 {
+            s.failed_over += 1
+        }
+        if !chain[chain.len() - 1].ok {
+            s.unserved += 1
+        }
+        for hop in chain {
+            let i = s.by_profile.slot(hop.profile_id)
+            if i == s.by_profile_tallies.len() {
+                s.by_profile_tallies.push(RouteProfileTally { refused_buckets: blood_meridian.pricing.KeyIndex.new() })
+            }
+            if hop.ok {
+                s.by_profile_tallies[i].served += 1
+                continue
+            }
+            if !is_account_refusal(hop.error) {
+                continue
+            }
+            s.by_profile_tallies[i].refused += 1
+            if truthy(hop.refused_bucket) is .Some(b) {
+                let bi = s.by_profile_tallies[i].refused_buckets.slot(b)
+                if bi == s.by_profile_tallies[i].refused_bucket_counts.len() {
+                    s.by_profile_tallies[i].refused_bucket_counts.push(0)
+                }
+                s.by_profile_tallies[i].refused_bucket_counts[bi] += 1
+            }
+        }
+    }
+    s
+}
+
+priv fn write_counts(ix: blood_meridian.pricing.KeyIndex, counts: Vec<i64>, mut j: blood_meridian.pricing.JsonOut) {
+    j.open_obj()
+    for i in ix.order() {
+        j.key(ix.keys[i])
+        j.int(counts[i])
+    }
+    j.close_obj()
+}
+
+/// The body of `GET /telemetry/routes`: `{ windowMs, ...summary }`.
+pub fn routes_json(window_ms: f64, s: RouteSummary) -> str {
+    let j = blood_meridian.pricing.JsonOut.new()
+    j.open_obj()
+    j.key("windowMs")
+    j.num(window_ms)
+    j.key("requests")
+    j.int(s.requests)
+    j.key("failedOver")
+    j.int(s.failed_over)
+    j.key("unserved")
+    j.int(s.unserved)
+    j.key("byKind")
+    write_counts(s.by_kind, s.by_kind_counts, mut j)
+    j.key("byProfile")
+    j.open_obj()
+    for i in s.by_profile.order() {
+        let t = s.by_profile_tallies[i]
+        j.key(s.by_profile.keys[i])
+        j.open_obj()
+        j.key("served")
+        j.int(t.served)
+        j.key("refused")
+        j.int(t.refused)
+        j.key("refusedBuckets")
+        write_counts(t.refused_buckets, t.refused_bucket_counts, mut j)
+        j.close_obj()
+    }
+    j.close_obj()
+    j.close_obj()
+    j.text
+}
+
+/// The keys `rowToMetric` (src/telemetry/sqlite.ts:414) builds, in order:
+/// the shape of every SQLite row. Rows the in-memory store holds keep the
+/// key order of the `telemetryStore.record({...})` call that wrote them,
+/// which differs per call site, so that writer passes its own list.
+pub const SQLITE_METRIC_KEYS: [str; 43] = [
+    "requestId", "timestamp", "adapter", "requestSource", "model", "requestModel", "resolvedModel",
+    "mode", "isResume", "isPassthrough", "lineageType", "hasDeferredTools", "deferredToolCount",
+    "toolCount", "discoveredTools", "sessionDiscoveredCount", "messageCount", "sdkSessionId",
+    "status", "queueWaitMs", "sessionQueueWaitMs", "sdkQueueWaitMs", "proxyOverheadMs", "ttfbMs",
+    "upstreamDurationMs", "totalDurationMs", "contentBlocks", "textEvents", "error", "inputTokens",
+    "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "cacheHitRate", "profileId",
+    "envelopeViolations", "routeKind", "routeGroupId", "routeAttempt", "routeRefusedBucket",
+    "reasoningOutputTokens", "fallbackFromModel", "routeChain",
+]
+
+priv fn opt_str(mut j: blood_meridian.pricing.JsonOut, k: str, v: Option<str>) {
+    if v is .Some(s) {
+        j.key(k)
+        j.string(s)
+    }
+}
+
+priv fn opt_int(mut j: blood_meridian.pricing.JsonOut, k: str, v: Option<i64>) {
+    if v is .Some(x) {
+        j.key(k)
+        j.int(x)
+    }
+}
+
+priv fn opt_num(mut j: blood_meridian.pricing.JsonOut, k: str, v: Option<f64>) {
+    if v is .Some(x) {
+        j.key(k)
+        j.num(x)
+    }
+}
+
+priv fn opt_strs(mut j: blood_meridian.pricing.JsonOut, k: str, v: Option<Vec<str>>) {
+    if v is .Some(items) {
+        j.key(k)
+        j.open_arr()
+        for s in items {
+            j.string(s)
+        }
+        j.close_arr()
+    }
+}
+
+/// Write one field of a served row; `.None` (JavaScript `undefined`) is
+/// left out. `ttfbMs` and `error` are `null` when absent.
+priv fn write_field(mut j: blood_meridian.pricing.JsonOut, r: ServedMetric, k: str) {
+    let m = r.metric
+    match k {
+        "requestId" => {
+            j.key(k)
+            j.string(m.request_id)
+        },
+        "timestamp" => {
+            j.key(k)
+            j.int(m.timestamp)
+        },
+        "adapter" => opt_str(mut j, k, m.adapter),
+        "requestSource" => opt_str(mut j, k, m.request_source),
+        "model" => {
+            j.key(k)
+            j.string(m.model)
+        },
+        "requestModel" => opt_str(mut j, k, m.request_model),
+        "resolvedModel" => opt_str(mut j, k, m.resolved_model),
+        "profileId" => opt_str(mut j, k, m.profile_id),
+        "routeKind" => opt_str(mut j, k, m.route_kind),
+        "routeRefusedBucket" => opt_str(mut j, k, m.route_refused_bucket),
+        "routeGroupId" => opt_str(mut j, k, m.route_group_id),
+        "routeAttempt" => opt_int(mut j, k, m.route_attempt),
+        "routeChain" => {
+            if r.route_chain is .Some(chain) {
+                j.key(k)
+                j.open_arr()
+                for h in chain {
+                    j.open_obj()
+                    j.key("profileId")
+                    j.string(h.profile_id)
+                    j.key("ok")
+                    j.boolean(h.ok)
+                    j.key("status")
+                    j.int(h.status)
+                    j.key("error")
+                    j.string_opt(h.error)
+                    if h.refused_bucket is .Some(b) {
+                        j.key("refusedBucket")
+                        j.string(b)
+                    }
+                    j.close_obj()
+                }
+                j.close_arr()
+            }
+        },
+        "mode" => {
+            j.key(k)
+            j.string(m.mode)
+        },
+        "envelopeViolations" => opt_strs(mut j, k, m.envelope_violations),
+        "isResume" => {
+            j.key(k)
+            j.boolean(m.is_resume)
+        },
+        "isPassthrough" => {
+            j.key(k)
+            j.boolean(m.is_passthrough)
+        },
+        "lineageType" => opt_str(mut j, k, m.lineage_type),
+        "hasDeferredTools" => {
+            if m.has_deferred_tools is .Some(b) {
+                j.key(k)
+                j.boolean(b)
+            }
+        },
+        "deferredToolCount" => opt_int(mut j, k, m.deferred_tool_count),
+        "toolCount" => opt_int(mut j, k, m.tool_count),
+        "discoveredTools" => opt_strs(mut j, k, m.discovered_tools),
+        "sessionDiscoveredCount" => opt_int(mut j, k, m.session_discovered_count),
+        "messageCount" => opt_int(mut j, k, m.message_count),
+        "sdkSessionId" => opt_str(mut j, k, m.sdk_session_id),
+        "status" => {
+            j.key(k)
+            j.int(m.status)
+        },
+        "queueWaitMs" => {
+            j.key(k)
+            j.num(m.queue_wait_ms)
+        },
+        "sessionQueueWaitMs" => opt_num(mut j, k, m.session_queue_wait_ms),
+        "sdkQueueWaitMs" => opt_num(mut j, k, m.sdk_queue_wait_ms),
+        "proxyOverheadMs" => {
+            j.key(k)
+            j.num(m.proxy_overhead_ms)
+        },
+        "ttfbMs" => {
+            j.key(k)
+            j.num_opt(m.ttfb_ms)
+        },
+        "upstreamDurationMs" => {
+            j.key(k)
+            j.num(m.upstream_duration_ms)
+        },
+        "totalDurationMs" => {
+            j.key(k)
+            j.num(m.total_duration_ms)
+        },
+        "contentBlocks" => {
+            j.key(k)
+            j.int(m.content_blocks)
+        },
+        "textEvents" => {
+            j.key(k)
+            j.int(m.text_events)
+        },
+        "error" => {
+            j.key(k)
+            j.string_opt(m.error)
+        },
+        "inputTokens" => opt_int(mut j, k, m.input_tokens),
+        "outputTokens" => opt_int(mut j, k, m.output_tokens),
+        "cacheReadInputTokens" => opt_int(mut j, k, m.cache_read_input_tokens),
+        "cacheCreationInputTokens" => opt_int(mut j, k, m.cache_creation_input_tokens),
+        "cacheHitRate" => opt_num(mut j, k, m.cache_hit_rate),
+        "reasoningOutputTokens" => opt_int(mut j, k, m.reasoning_output_tokens),
+        "fallbackFromModel" => opt_str(mut j, k, m.fallback_from_model),
+        _ => {},
+    }
+}
+
+/// A served row as `JSON.stringify` writes it, its own keys in `keys`
+/// order. A collapsed row's `routeKind` keeps its place when the stored
+/// row had the key (`{ ...answering, routeKind, routeChain }`), else it
+/// follows the others; `routeChain` always comes last.
+pub fn ServedMetric.write_json(r: ServedMetric, keys: [str], mut j: blood_meridian.pricing.JsonOut) {
+    j.open_obj()
+    let has_kind = false
+    for k in keys {
+        if k == "routeChain" {
+            continue
+        }
+        if k == "routeKind" {
+            has_kind = true
+        }
+        write_field(mut j, r, k)
+    }
+    if r.route_chain.is_some() {
+        if !has_kind {
+            write_field(mut j, r, "routeKind")
+        }
+        write_field(mut j, r, "routeChain")
+    }
+    j.close_obj()
+}
+
+/// The body of `GET /telemetry/requests`: the store's rows (newest first),
+/// folded into one row per client request unless `hops=1`. `keys` is the
+/// rows' key order: `SQLITE_METRIC_KEYS` for SQLite rows.
+pub fn requests_json(rows: [blood_meridian.telemetry.RequestMetric], hops: Option<str>, keys: [str]) -> str {
+    let raw = hops is .Some(h) && h == "1"
+    let served: Vec<ServedMetric> = []
+    if raw {
+        for m in rows {
+            served.push(ServedMetric { metric: m.clone() })
+        }
+    } else {
+        served = collapse_route_chains(rows)
+    }
+    let j = blood_meridian.pricing.JsonOut.new()
+    j.open_arr()
+    for r in served {
+        r.write_json(keys, mut j)
+    }
+    j.close_arr()
+    j.text
+}
+
+/// Key order of a diagnostic log entry: the memory ring writes
+/// `{ ...entry, timestamp }`, SQLite reads its columns back.
+@derive(Copy, Eq, Show)
+pub enum LogShape {
+    Memory
+    Sqlite
+}
+
+/// The body of `GET /telemetry/logs`.
+pub fn logs_json(logs: [blood_meridian.telemetry.DiagnosticLog], shape: LogShape) -> str {
+    let j = blood_meridian.pricing.JsonOut.new()
+    j.open_arr()
+    for e in logs {
+        j.open_obj()
+        if shape == LogShape.Sqlite {
+            j.key("timestamp")
+            j.int(e.timestamp)
+            j.key("level")
+            j.string(e.level)
+            j.key("category")
+            j.string(e.category)
+            opt_str(mut j, "requestId", e.request_id)
+            j.key("message")
+            j.string(e.message)
+        } else {
+            j.key("level")
+            j.string(e.level)
+            j.key("category")
+            j.string(e.category)
+            j.key("message")
+            j.string(e.message)
+            opt_str(mut j, "requestId", e.request_id)
+            j.key("timestamp")
+            j.int(e.timestamp)
+        }
+        j.close_obj()
+    }
+    j.close_arr()
+    j.text
+}
+
+/// A `JsValue` as `JSON.stringify` writes it inside an object; `.None` when
+/// the key is dropped (`undefined`).
+priv fn js_value_json(v: blood_meridian.config.JsValue) -> Option<str> {
+    match v {
+        .Undefined => .None,
+        .Null => .Some("null"),
+        .Bool(b) => .Some(if b { "true" } else { "false" }),
+        .Num(x) => .Some(blood_meridian.pricing.json_num(x)),
+        .Str(s) => .Some(blood_meridian.pricing.json_str(s)),
+        .Json(x) => .Some("$x"),
+    }
+}
+
+/// `describe()`'s object, keys in the store's own order.
+pub fn retention_write_fields(r: blood_meridian.telemetry.TelemetryRetention, mut j: blood_meridian.pricing.JsonOut) {
+    j.key("kind")
+    j.string(r.kind)
+    j.key("held")
+    j.int(r.held)
+    opt_int(mut j, "capacity", r.capacity)
+    if r.retention_days is .Some(d) {
+        if js_value_json(d) is .Some(text) {
+            j.key("retentionDays")
+            j.raw(text)
+        }
+    }
+    opt_str(mut j, "dbPath", r.db_path)
+    if r.db_bytes is .Some(b) {
+        j.key("dbBytes")
+        j.int(b.to_i64())
+    }
+    j.key("oldestTimestamp")
+    if r.oldest_timestamp is .Some(t) {
+        j.int(t)
+    } else {
+        j.null()
+    }
+}
+
+/// The body of `GET /telemetry/retention`: `{ ...describe(), asOf }`.
+pub fn retention_json(r: blood_meridian.telemetry.TelemetryRetention, now: i64) -> str {
+    let j = blood_meridian.pricing.JsonOut.new()
+    j.open_obj()
+    retention_write_fields(r, mut j)
+    j.key("asOf")
+    j.int(now)
+    j.close_obj()
+    j.text
+}

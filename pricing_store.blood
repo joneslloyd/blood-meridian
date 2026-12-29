@@ -1,0 +1,375 @@
+namespace blood_meridian.pricing
+
+// User-defined model pricing overrides (src/telemetry/pricingStore.ts),
+// persisted to model-pricing.json (`Paths.pricing_file`). The parsing,
+// validation and serialisation are pure; `PricingStore` keeps upstream's
+// five-second read cache with the clock passed in, and the file I/O needs
+// `std.sys.Fs`.
+
+pub const MAX_MODEL_KEY_LENGTH: u64 = 200
+pub const PRICING_CACHE_TTL_MS: i64 = 5000
+
+/// `Object.entries(JSON.parse(text))` for a parsed value: an object's own
+/// keys with JSON.parse's duplicate rule (the last value, at the first
+/// key's position) in enumeration order; an array's indices; nothing for
+/// anything else. (A string would list its characters, none of which is a
+/// valid pricing object, so the result is the same.)
+pub fn js_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            out.push(("$i", items[i].clone()))
+        }
+        return out
+    }
+    let .Object { keys, values } = v else { return out }
+    let ix = KeyIndex.new()
+    let vals: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        let at = ix.slot(keys[i])
+        if at < vals.len() {
+            let _ = std.mem.replace(mut vals[at], values[i].clone())
+        } else {
+            vals.push(values[i].clone())
+        }
+    }
+    for i in ix.order() {
+        out.push((ix.keys[i].clone(), vals[i].clone()))
+    }
+    out
+}
+
+/// `obj[key]` on a parsed JSON object: the last duplicate wins.
+priv fn own_prop(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    let found: Option<std.json.Value> = .None
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            found = .Some(values[i].clone())
+        }
+    }
+    found
+}
+
+/// Why `validatePricingUpdate` or `validateModelKey` threw: `message` is
+/// the `Error`'s message, which the routes return as `{"error": message}`.
+@derive(Eq, Show)
+pub struct PricingInputError {
+    pub message: str
+}
+
+priv fn read_rate(input: std.json.Value, key: str, required: bool) -> Option<f64> fails { PricingInputError } {
+    let v = own_prop(input, key)
+    let missing = match v {
+        .None => true,
+        .Some(.Null) => true,
+        .Some(.Str { value }) => value.is_empty(),
+        _ => false,
+    }
+    if missing {
+        if required {
+            fail PricingInputError { message: "$key is required" }
+        }
+        return .None
+    }
+    if v is .Some(.Number { value }) {
+        let n = blood_meridian.config.js_number(value.text) ?? std.f64.NAN
+        if !n.is_nan() && !n.is_infinite() && n >= 0.0 {
+            return .Some(n)
+        }
+    }
+    fail PricingInputError { message: "$key must be a non-negative finite number" }
+}
+
+/// `validatePricingUpdate`: input and output rates required; cache rates
+/// default to 0.1x and 1.25x the input rate.
+pub fn validate_pricing_update(raw: std.json.Value) -> ModelPricing fails { PricingInputError } {
+    let is_object = match raw {
+        .Object { .. } => true,
+        _ => false,
+    }
+    if !is_object {
+        fail PricingInputError { message: "body must be a JSON object" }
+    }
+    let input = read_rate(raw, "inputPerMTok", true)? ?? 0.0
+    let output = read_rate(raw, "outputPerMTok", true)? ?? 0.0
+    let cache_read = read_rate(raw, "cacheReadPerMTok", false)? ?? input * CACHE_READ_MULTIPLIER
+    let cache_write = read_rate(raw, "cacheWritePerMTok", false)? ?? input * CACHE_WRITE_MULTIPLIER
+    ModelPricing {
+        rates: FlatRates {
+            input_per_mtok: input,
+            output_per_mtok: output,
+            cache_read_per_mtok: cache_read,
+            cache_write_per_mtok: cache_write,
+        },
+    }
+}
+
+/// A string's `length` in UTF-16 code units.
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        n += if d.c >= 0x10000 { 2 } else { 1 }
+        at += d.len
+    }
+    n
+}
+
+/// `validateModelKey`: the normalised key, non-empty and at most 200
+/// UTF-16 units.
+pub fn validate_model_key(model: str) -> str fails { PricingInputError } {
+    let normalized = normalize_model_key(model)
+    let n = utf16_len(normalized)
+    if n == 0 {
+        fail PricingInputError { message: "model must be a non-empty string" }
+    }
+    if n > MAX_MODEL_KEY_LENGTH {
+        fail PricingInputError { message: "model must be at most $MAX_MODEL_KEY_LENGTH characters" }
+    }
+    normalized
+}
+
+/// What `readOverrides` makes of the file's text (`.None` when the file
+/// does not exist or cannot be read): each entry keyed by its normalised
+/// model, malformed entries skipped, anything unparsable `{}`.
+pub fn parse_pricing_overrides(text: Option<str>) -> PricingOverrides {
+    let out = PricingOverrides.new()
+    let .Some(t) = text else { return out }
+    let .Ok(v) = try std.json.Value.parse(t) else { return out }
+    for e in js_entries(v) {
+        let .Ok(p) = try validate_pricing_update(e.1) else { continue }
+        out.set(normalize_model_key(e.0), p)
+    }
+    out
+}
+
+priv fn push_indent(mut out: str, depth: u64) {
+    for _ in 0..depth {
+        out.push("  ")
+    }
+}
+
+priv fn push_rate_lines(mut out: str, r: FlatRates, depth: u64, more: bool) {
+    let names = ["inputPerMTok", "outputPerMTok", "cacheReadPerMTok", "cacheWritePerMTok"]
+    let vals = [r.input_per_mtok, r.output_per_mtok, r.cache_read_per_mtok, r.cache_write_per_mtok]
+    for i in 0..4 {
+        push_indent(mut out, depth)
+        push_json_str(mut out, names[i])
+        out.push(": ")
+        out.push(json_num(vals[i]))
+        if i < 3 || more {
+            out.push(",")
+        }
+        out.push("\n")
+    }
+}
+
+/// `JSON.stringify(overrides, null, 2)`, the file's exact text (no
+/// trailing newline).
+pub fn pricing_overrides_file_text(o: PricingOverrides) -> str {
+    let order = o.index.order()
+    if order.is_empty() {
+        return "{}"
+    }
+    let out: str = "{\n"
+    for n in 0..order.len() {
+        let i = order[n]
+        let p = o.values[i]
+        out.push("  ")
+        push_json_str(mut out, o.index.keys[i])
+        out.push(": {\n")
+        let tiers = p.context_tiers.clone() ?? []
+        let has_tiers = p.context_tiers.is_some()
+        push_rate_lines(mut out, p.rates, 2, has_tiers)
+        if has_tiers {
+            if tiers.is_empty() {
+                out.push("    \"contextTiers\": []\n")
+            } else {
+                out.push("    \"contextTiers\": [\n")
+                for t in 0..tiers.len() {
+                    out.push("      {\n        \"aboveInputTokens\": ")
+                    out.push(json_num(tiers[t].above_input_tokens))
+                    out.push(",\n")
+                    push_rate_lines(mut out, tiers[t].rates, 4, false)
+                    out.push(if t + 1 < tiers.len() { "      },\n" } else { "      }\n" })
+                }
+                out.push("    ]\n")
+            }
+        }
+        out.push(if n + 1 < order.len() { "  },\n" } else { "  }\n" })
+    }
+    out.push("}")
+    out
+}
+
+/// `getPricingOverrides`' cache: the last read, for whichever path it read.
+pub struct PricingStore {
+    priv cached: Option<PricingOverrides> = .None
+    priv cached_path: Option<str> = .None
+    priv last_read_time: i64 = 0
+}
+
+pub fn PricingStore.new() -> PricingStore {
+    PricingStore {}
+}
+
+/// `resetPricingOverridesCache`.
+pub fn PricingStore.reset(mut s: PricingStore) {
+    s.cached = .None
+    s.cached_path = .None
+    s.last_read_time = 0
+}
+
+/// Whether a read at `now` of `path` is answered from the cache.
+pub fn PricingStore.fresh(s: PricingStore, path: str, now: i64) -> bool {
+    if s.cached.is_none() {
+        return false
+    }
+    if s.cached_path is .Some(p) && p == path {
+        return now - s.last_read_time < PRICING_CACHE_TTL_MS
+    }
+    false
+}
+
+/// Record a read (or a successful write) of `path` at `now`.
+pub fn PricingStore.remember(mut s: PricingStore, path: str, move o: PricingOverrides, now: i64) {
+    s.cached = .Some(o)
+    s.cached_path = .Some(path.clone())
+    s.last_read_time = now
+}
+
+pub fn PricingStore.cached(s: PricingStore) -> PricingOverrides {
+    if s.cached is .Some(o) {
+        return o.clone()
+    }
+    PricingOverrides.new()
+}
+
+/// The file's text, or `.None` when `existsSync` is false or the read
+/// throws. Invalid UTF-8 decodes with U+FFFD, as `readFileSync(.., "utf-8")`.
+pub fn read_pricing_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// `getPricingOverrides()` for `path` (`Paths.pricing_file`) at `now`.
+pub fn PricingStore.get(mut s: PricingStore, path: str, now: i64) -> PricingOverrides needs { std.sys.Fs } {
+    if s.fresh(path, now) {
+        return s.cached()
+    }
+    let o = parse_pricing_overrides(read_pricing_file(path))
+    s.remember(path, o.clone(), now)
+    o
+}
+
+/// `writeOverrides`: write `<path>.tmp`, then rename it over `path`. On
+/// failure upstream logs `[pricing] write failed: <message>` and keeps its
+/// cache; that line is returned for the caller to print to stderr.
+pub fn PricingStore.write(mut s: PricingStore, path: str, move o: PricingOverrides, now: i64) -> Option<str> needs { std.sys.Fs } {
+    let tmp = "$path.tmp"
+    let text = pricing_overrides_file_text(o)
+    let res = try {
+        let dir = blood_meridian.pricing.node_dirname(path)
+        if !(std.sys.Fs.exists(dir)?) {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.Fs.write(tmp, std.bytes.of_str(text))?
+        std.sys.Fs.rename(tmp, path)?
+    }
+    if res is .Err(e) {
+        return .Some("[pricing] write failed: ${io_message(e)}")
+    }
+    s.remember(path, o, now)
+    .None
+}
+
+priv fn io_message(e: std.sys.IoError) -> str {
+    "$e"
+}
+
+/// `path.dirname` for the POSIX paths the config layer produces.
+pub fn node_dirname(p: str) -> str {
+    if p.is_empty() {
+        return "."
+    }
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 && p.byte(i - 1) != '/' {
+        i -= 1
+    }
+    if i == 0 {
+        return "."
+    }
+    let j = i
+    while j > 1 && p.byte(j - 1) == '/' {
+        j -= 1
+    }
+    if j == 1 && p.byte(0) == '/' {
+        return "/"
+    }
+    p[0..j].clone()
+}
+
+/// `setPricingOverride(model, pricing)`: the key is validated before the
+/// file is read.
+pub fn PricingStore.set_override(mut s: PricingStore, path: str, model: str, move pricing: ModelPricing, now: i64) -> Option<str> needs { std.sys.Fs } fails { PricingInputError } {
+    let key = validate_model_key(model)?
+    let o = s.get(path, now)
+    o.set(key, pricing)
+    s.write(path, o, now)
+}
+
+/// `deletePricingOverride(model)`.
+pub fn PricingStore.delete_override(mut s: PricingStore, path: str, model: str, now: i64) -> Option<str> needs { std.sys.Fs } fails { PricingInputError } {
+    let key = validate_model_key(model)?
+    let o = s.get(path, now).remove(key)
+    s.write(path, o, now)
+}
+
+/// The body of `GET /settings/api/pricing`:
+/// `{"builtin": BUILTIN_MODEL_PRICING, "overrides": …}`.
+pub fn pricing_settings_json(overrides: PricingOverrides) -> str {
+    let j = JsonOut.new()
+    j.open_obj()
+    j.key("builtin")
+    builtin_model_pricing_json(mut j)
+    j.key("overrides")
+    overrides.write_json(mut j)
+    j.close_obj()
+    j.text
+}
+
+/// `PUT /settings/api/pricing/:model` after the body parsed: validate the
+/// body first (it is evaluated before `setPricingOverride` runs), then the
+/// key. `.Err(message)` is the 400 body's `error`; `.Ok(log)` carries a
+/// write failure line upstream prints while still answering `{"ok":true}`.
+pub fn put_pricing_override(mut s: PricingStore, path: str, model: str, body: std.json.Value, now: i64) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let r = try {
+        let p = validate_pricing_update(body)?
+        s.set_override(path, model, p, now)?
+    }
+    match move r {
+        .Ok(log) => .Ok(log),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+/// `DELETE /settings/api/pricing/:model`.
+pub fn delete_pricing_override(mut s: PricingStore, path: str, model: str, now: i64) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let r = try s.delete_override(path, model, now)
+    match move r {
+        .Ok(log) => .Ok(log),
+        .Err(e) => .Err(e.message),
+    }
+}

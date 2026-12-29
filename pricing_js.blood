@@ -1,0 +1,370 @@
+namespace blood_meridian.pricing
+
+// The JavaScript semantics the telemetry JSON and Prometheus text depend on:
+// `Number#toString`, `Math.round`, `JSON.stringify` string escaping and the
+// key order of a plain object (array-index keys first, ascending, then the
+// rest in insertion order).
+
+/// `Number#toString()` (ECMA-262 Number::toString, radix 10), which is also
+/// what `JSON.stringify` writes for a finite number and what a template
+/// literal interpolates.
+pub fn js_num(x: f64) -> str {
+    if x.is_nan() {
+        return "NaN"
+    }
+    if x.is_infinite() {
+        return if x < 0.0 { "-Infinity" } else { "Infinity" }
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    let neg = x < 0.0
+    let a = if neg { 0.0 - x } else { x }
+    let out = std.bytes.Bytes.new()
+    if neg {
+        out.push_byte('-')
+    }
+    if a < 9007199254740992.0 && std.f64.floor(a) == a {
+        out.push_u64(a.to_u64())
+        return out.to_str() ?? ""
+    }
+    // Blood prints the shortest round-trip digits; lay them out again by
+    // ECMAScript's rules.
+    let shown = "$a"
+    let digits = std.bytes.Bytes.new()
+    let int_digits: i64 = 0
+    let exp: i64 = 0
+    let seen_point = false
+    for i in 0..shown.len() {
+        let c = shown.byte(i)
+        if c == '.' {
+            seen_point = true
+        } else if c == 'e' || c == 'E' {
+            exp = parse_exponent(shown[i + 1..])
+            break
+        } else if c >= '0' && c <= '9' {
+            digits.push_byte(c)
+            if !seen_point {
+                int_digits += 1
+            }
+        }
+    }
+    let ds = digits.to_str() ?? ""
+    let lead: u64 = 0
+    while lead < ds.len() && ds.byte(lead) == '0' {
+        lead += 1
+    }
+    let trail: u64 = ds.len()
+    while trail > lead && ds.byte(trail - 1) == '0' {
+        trail -= 1
+    }
+    let d: view str = ds[lead..trail]
+    let k = d.len().to_i64()
+    let n = int_digits + exp - lead.to_i64()
+    if k <= n && n <= 21 {
+        out.push_str(d)
+        for _ in 0..(n - k).to_u64() {
+            out.push_byte('0')
+        }
+    } else if 0 < n && n <= 21 {
+        out.push_str(d[0..n.to_u64()])
+        out.push_byte('.')
+        out.push_str(d[n.to_u64()..])
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.")
+        for _ in 0..(0 - n).to_u64() {
+            out.push_byte('0')
+        }
+        out.push_str(d)
+    } else {
+        let e = n - 1
+        out.push_str(d[0..1])
+        if k > 1 {
+            out.push_byte('.')
+            out.push_str(d[1..])
+        }
+        out.push_byte('e')
+        out.push_byte(if e < 0 { '-' } else { '+' })
+        out.push_u64((if e < 0 { 0 - e } else { e }).to_u64())
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_exponent(s: view str) -> i64 {
+    let neg = s.len() > 0 && s.byte(0) == '-'
+    let from: u64 = if s.len() > 0 && (s.byte(0) == '-' || s.byte(0) == '+') { 1 } else { 0 }
+    let n: i64 = 0
+    for i in from..s.len() {
+        n = n * 10 + (s.byte(i) - '0').to_i64()
+    }
+    if neg { 0 - n } else { n }
+}
+
+/// A number as `JSON.stringify` writes it: `null` when it is not finite.
+pub fn json_num(x: f64) -> str {
+    if x.is_nan() || x.is_infinite() {
+        return "null"
+    }
+    js_num(x)
+}
+
+/// `Math.round(x)`: the nearest integer, halves rounded up (towards
+/// +Infinity). `x - floor(x)` is exact for every double, so this has none of
+/// the `floor(x + 0.5)` errors near 0.5.
+pub fn js_round(x: f64) -> f64 {
+    if x.is_nan() || x.is_infinite() {
+        return x
+    }
+    let f = std.f64.floor(x)
+    if x - f >= 0.5 {
+        return f + 1.0
+    }
+    // -0.4 rounds to -0, which prints as 0 either way.
+    f
+}
+
+/// `JSON.stringify(s)` for a string.
+pub fn json_str(s: str) -> str {
+    let out: str = ""
+    push_json_str(mut out, s)
+    out
+}
+
+pub fn push_json_str(mut out: str, s: str) {
+    let hex = "0123456789abcdef"
+    out.push("\"")
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x20 || c == '"' || c == '\\' {
+            out.push(s[start..i])
+            if c == '"' {
+                out.push("\\\"")
+            } else if c == '\\' {
+                out.push("\\\\")
+            } else if c == '\n' {
+                out.push("\\n")
+            } else if c == '\r' {
+                out.push("\\r")
+            } else if c == '\t' {
+                out.push("\\t")
+            } else if c == 0x08 {
+                out.push("\\b")
+            } else if c == 0x0c {
+                out.push("\\f")
+            } else {
+                let hi = (c >> 4).to_u64()
+                let lo = (c & 15).to_u64()
+                out.push("\\u00")
+                out.push(hex[hi..hi + 1])
+                out.push(hex[lo..lo + 1])
+            }
+            start = i + 1
+        }
+    }
+    out.push(s[start..])
+    out.push("\"")
+}
+
+/// Whether `k` is an array index (a canonical integer below 2^32 - 1). A
+/// plain JavaScript object lists those keys first, in ascending order.
+pub fn is_array_index_key(k: str) -> bool {
+    if k.is_empty() || k.len() > 10 {
+        return false
+    }
+    if k.len() > 1 && k.byte(0) == '0' {
+        return false
+    }
+    let n: u64 = 0
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n < 4294967295
+}
+
+priv fn index_key_value(k: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..k.len() {
+        n = n * 10 + (k.byte(i) - '0').to_u64()
+    }
+    n
+}
+
+/// The order `Object.keys` lists `keys` in, given in insertion order:
+/// positions into `keys`.
+pub fn js_key_order(keys: [str]) -> Vec<u64> {
+    let index_keys: Vec<(u64, u64)> = []
+    let rest: Vec<u64> = []
+    for i in 0..keys.len() {
+        if is_array_index_key(keys[i]) {
+            index_keys.push((index_key_value(keys[i]), i))
+        } else {
+            rest.push(i)
+        }
+    }
+    index_keys.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<u64> = []
+    for p in index_keys {
+        out.push(p.1)
+    }
+    for i in rest {
+        out.push(i)
+    }
+    out
+}
+
+/// An insertion-ordered string-keyed table, the shape of the `Record`s
+/// Meridian builds with `obj[key] ??= …`. `order()` gives the positions in
+/// JavaScript's enumeration order.
+pub struct KeyIndex {
+    pub keys: Vec<str>
+    priv at: Map<str, u64>
+}
+
+pub fn KeyIndex.new() -> KeyIndex {
+    KeyIndex { keys: [], at: Map.new() }
+}
+
+/// The position of `key`, adding it at the end when new.
+pub fn KeyIndex.slot(mut ix: KeyIndex, key: str) -> u64 {
+    if ix.at.get_view(key) is .Some(i) {
+        return i
+    }
+    let i = ix.keys.len()
+    ix.keys.push(key.clone())
+    ix.at.insert(key.clone(), i)
+    i
+}
+
+pub fn KeyIndex.find(ix: KeyIndex, key: str) -> Option<u64> {
+    if ix.at.get_view(key) is .Some(i) {
+        return .Some(i)
+    }
+    .None
+}
+
+pub fn KeyIndex.len(ix: KeyIndex) -> u64 {
+    ix.keys.len()
+}
+
+pub fn KeyIndex.order(ix: KeyIndex) -> Vec<u64> {
+    js_key_order(ix.keys)
+}
+
+/// A compact JSON writer (`JSON.stringify` with no indent). The caller
+/// writes keys and values in the order JavaScript would enumerate them.
+pub struct JsonOut {
+    pub text: str = ""
+    priv need_comma: Vec<bool> = []
+}
+
+pub fn JsonOut.new() -> JsonOut {
+    JsonOut {}
+}
+
+priv fn JsonOut.sep(mut j: JsonOut) {
+    let n = j.need_comma.len()
+    if n == 0 {
+        return
+    }
+    if j.need_comma[n - 1] {
+        j.text.push(",")
+    }
+    j.need_comma[n - 1] = true
+}
+
+pub fn JsonOut.open_obj(mut j: JsonOut) {
+    j.sep()
+    j.text.push("{")
+    j.need_comma.push(false)
+}
+
+pub fn JsonOut.close_obj(mut j: JsonOut) {
+    j.text.push("}")
+    j.need_comma.truncate(j.need_comma.len() - 1)
+}
+
+pub fn JsonOut.open_arr(mut j: JsonOut) {
+    j.sep()
+    j.text.push("[")
+    j.need_comma.push(false)
+}
+
+pub fn JsonOut.close_arr(mut j: JsonOut) {
+    j.text.push("]")
+    j.need_comma.truncate(j.need_comma.len() - 1)
+}
+
+/// A key; the value written next belongs to it.
+pub fn JsonOut.key(mut j: JsonOut, k: str) {
+    j.sep()
+    push_json_str(mut j.text, k)
+    j.text.push(":")
+    // The value that follows must not add another comma.
+    let n = j.need_comma.len()
+    j.need_comma[n - 1] = false
+}
+
+priv fn JsonOut.after_value(mut j: JsonOut) {
+    let n = j.need_comma.len()
+    if n > 0 {
+        j.need_comma[n - 1] = true
+    }
+}
+
+pub fn JsonOut.num(mut j: JsonOut, x: f64) {
+    j.sep()
+    j.text.push(json_num(x))
+    j.after_value()
+}
+
+pub fn JsonOut.int(mut j: JsonOut, x: i64) {
+    j.sep()
+    std.text.push_i64(mut j.text, x)
+    j.after_value()
+}
+
+pub fn JsonOut.string(mut j: JsonOut, s: str) {
+    j.sep()
+    push_json_str(mut j.text, s)
+    j.after_value()
+}
+
+pub fn JsonOut.boolean(mut j: JsonOut, b: bool) {
+    j.sep()
+    j.text.push(if b { "true" } else { "false" })
+    j.after_value()
+}
+
+pub fn JsonOut.null(mut j: JsonOut) {
+    j.sep()
+    j.text.push("null")
+    j.after_value()
+}
+
+/// Already-serialised JSON text as the next value.
+pub fn JsonOut.raw(mut j: JsonOut, text: str) {
+    j.sep()
+    j.text.push(text)
+    j.after_value()
+}
+
+pub fn JsonOut.num_opt(mut j: JsonOut, x: Option<f64>) {
+    if x is .Some(v) {
+        j.num(v)
+    } else {
+        j.null()
+    }
+}
+
+pub fn JsonOut.string_opt(mut j: JsonOut, s: Option<str>) {
+    if s is .Some(v) {
+        j.string(v)
+    } else {
+        j.null()
+    }
+}

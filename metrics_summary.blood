@@ -1,0 +1,384 @@
+namespace blood_meridian.metrics
+
+// Shared percentile and summary computation (src/telemetry/percentiles.ts)
+// and the JSON of `GET /telemetry/summary`. Pure. Arithmetic follows
+// upstream's operand order and uses doubles where upstream does, so every
+// rounded figure matches.
+
+/// `PhaseTiming`.
+@derive(Copy, Eq, Show)
+pub struct PhaseTiming {
+    pub p50: f64 = 0.0
+    pub p95: f64 = 0.0
+    pub p99: f64 = 0.0
+    pub min: f64 = 0.0
+    pub max: f64 = 0.0
+    pub avg: f64 = 0.0
+}
+
+priv fn index_at(len: u64, q: f64) -> u64 {
+    std.f64.floor(len.to_f64() * q).to_u64()
+}
+
+/// `computePercentiles`: nearest-rank on the ascending sort, `avg` rounded.
+pub fn compute_percentiles(values: [f64]) -> PhaseTiming {
+    if values.is_empty() {
+        return PhaseTiming {}
+    }
+    let sorted: Vec<f64> = []
+    for v in values {
+        sorted.push(v)
+    }
+    sorted.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let sum: f64 = 0.0
+    for v in sorted {
+        sum = sum + v
+    }
+    let n = sorted.len()
+    PhaseTiming {
+        p50: sorted[index_at(n, 0.5)],
+        p95: sorted[index_at(n, 0.95)],
+        p99: sorted[index_at(n, 0.99)],
+        min: sorted[0],
+        max: sorted[n - 1],
+        avg: blood_meridian.pricing.js_round(sum / n.to_f64()),
+    }
+}
+
+/// `isCacheKeepaliveMetric`.
+pub fn is_keepalive(m: blood_meridian.telemetry.RequestMetric) -> bool {
+    m.is_cache_keepalive()
+}
+
+/// `CacheKeepaliveSummary`.
+@derive(Copy, Eq, Show)
+pub struct CacheKeepaliveSummary {
+    pub beats: i64 = 0
+    pub reached: i64 = 0
+    pub not_reached: i64 = 0
+    pub input_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub cache_read_tokens: i64 = 0
+    pub cache_creation_tokens: i64 = 0
+    pub estimated_usd: f64 = 0.0
+}
+
+/// One `byModel` / `byMode` entry: `{ count, avgTotalMs }`.
+@derive(Copy, Eq, Show)
+pub struct CountAvg {
+    pub count: i64
+    pub avg_total_ms: f64
+}
+
+/// `TelemetrySummary.tokenUsage`.
+@derive(Copy, Eq, Show)
+pub struct TokenUsage {
+    pub total_input_tokens: i64 = 0
+    pub total_output_tokens: i64 = 0
+    pub total_cache_read_tokens: i64 = 0
+    pub total_cache_creation_tokens: i64 = 0
+    pub avg_cache_hit_rate: f64 = 0.0
+    pub cache_miss_on_resume_count: i64 = 0
+}
+
+/// `TelemetrySummary`. `window_ms` is a double because the route passes
+/// `parseInt` straight through, `NaN` included (written as `null`).
+pub struct TelemetrySummary {
+    pub window_ms: f64
+    pub total_requests: i64 = 0
+    pub error_count: i64 = 0
+    pub envelope_violation_count: i64 = 0
+    pub requests_per_minute: f64 = 0.0
+    pub queue_wait: PhaseTiming = PhaseTiming {}
+    pub session_queue_wait: PhaseTiming = PhaseTiming {}
+    pub sdk_queue_wait: PhaseTiming = PhaseTiming {}
+    pub proxy_overhead: PhaseTiming = PhaseTiming {}
+    pub ttfb: PhaseTiming = PhaseTiming {}
+    pub upstream_duration: PhaseTiming = PhaseTiming {}
+    pub total_duration: PhaseTiming = PhaseTiming {}
+    pub by_model: blood_meridian.pricing.KeyIndex
+    pub by_model_values: Vec<CountAvg> = []
+    pub by_mode: blood_meridian.pricing.KeyIndex
+    pub by_mode_values: Vec<CountAvg> = []
+    pub token_usage: TokenUsage = TokenUsage {}
+    pub cost_estimate: blood_meridian.pricing.CostEstimate
+    pub cache_keepalive: CacheKeepaliveSummary
+}
+
+/// `SessionTreeSummary`, which the proxy injects into `/telemetry/summary`.
+@derive(Copy, Eq, Show)
+pub struct SessionTreeSummary {
+    pub tracked: i64
+    pub linked: i64
+    pub propagations: i64
+    pub cancelled_descendants: i64
+}
+
+priv fn add(x: i64, y: Option<i64>) -> i64 {
+    if y is .Some(v) {
+        return x + v
+    }
+    x
+}
+
+priv fn summarize_cache_keepalive(beats: [blood_meridian.telemetry.RequestMetric], overrides: blood_meridian.pricing.PricingOverrides) -> CacheKeepaliveSummary {
+    let s = CacheKeepaliveSummary { beats: beats.len().to_i64() }
+    if !beats.is_empty() {
+        s.estimated_usd = blood_meridian.pricing.compute_cost_estimate(beats, overrides).total_usd
+    }
+    for b in beats {
+        if b.status == 200 {
+            s.reached += 1
+        } else {
+            s.not_reached += 1
+        }
+        s.input_tokens = add(s.input_tokens, b.input_tokens)
+        s.output_tokens = add(s.output_tokens, b.output_tokens)
+        s.cache_read_tokens = add(s.cache_read_tokens, b.cache_read_input_tokens)
+        s.cache_creation_tokens = add(s.cache_creation_tokens, b.cache_creation_input_tokens)
+    }
+    s
+}
+
+priv fn tally(mut ix: blood_meridian.pricing.KeyIndex, mut counts: Vec<i64>, mut totals: Vec<f64>, key: str, ms: f64) {
+    let i = ix.slot(key)
+    if i == counts.len() {
+        counts.push(0)
+        totals.push(0.0)
+    }
+    counts[i] += 1
+    totals[i] = totals[i] + ms
+}
+
+priv fn averages(counts: Vec<i64>, totals: Vec<f64>) -> Vec<CountAvg> {
+    let out: Vec<CountAvg> = []
+    for i in 0..counts.len() {
+        out.push(CountAvg { count: counts[i], avg_total_ms: blood_meridian.pricing.js_round(totals[i] / counts[i].to_f64()) })
+    }
+    out
+}
+
+/// `computeSummary(allMetrics, windowMs, pricingOverrides)`. `all` is newest
+/// first, as every store's `getRecent` returns it.
+pub fn compute_summary(all: [blood_meridian.telemetry.RequestMetric], window_ms: f64, overrides: blood_meridian.pricing.PricingOverrides) -> TelemetrySummary {
+    let metrics: Vec<blood_meridian.telemetry.RequestMetric> = []
+    let beats: Vec<blood_meridian.telemetry.RequestMetric> = []
+    for m in all {
+        if m.is_cache_keepalive() {
+            beats.push(m.clone())
+        } else {
+            metrics.push(m.clone())
+        }
+    }
+    let keepalive = summarize_cache_keepalive(beats, overrides)
+    let s = TelemetrySummary {
+        window_ms,
+        by_model: blood_meridian.pricing.KeyIndex.new(),
+        by_mode: blood_meridian.pricing.KeyIndex.new(),
+        cost_estimate: blood_meridian.pricing.CostEstimate.empty(),
+        cache_keepalive: keepalive,
+    }
+    if metrics.is_empty() {
+        return s
+    }
+    let n = metrics.len()
+    let errors: i64 = 0
+    let violations: i64 = 0
+    let queue: Vec<f64> = []
+    let session_queue: Vec<f64> = []
+    let sdk_queue: Vec<f64> = []
+    let overhead: Vec<f64> = []
+    let ttfb: Vec<f64> = []
+    let upstream: Vec<f64> = []
+    let total: Vec<f64> = []
+    let model_counts: Vec<i64> = []
+    let model_totals: Vec<f64> = []
+    let mode_counts: Vec<i64> = []
+    let mode_totals: Vec<f64> = []
+    let tu = TokenUsage {}
+    let hit_sum: f64 = 0.0
+    let hit_count: i64 = 0
+    for m in metrics {
+        if m.error.is_some() {
+            errors += 1
+        }
+        if m.envelope_violations is .Some(v) {
+            violations += v.len().to_i64()
+        }
+        queue.push(m.queue_wait_ms)
+        session_queue.push(m.session_queue_wait_ms ?? 0.0)
+        sdk_queue.push(m.sdk_queue_wait_ms ?? 0.0)
+        overhead.push(m.proxy_overhead_ms)
+        if m.ttfb_ms is .Some(t) {
+            ttfb.push(t)
+        }
+        upstream.push(m.upstream_duration_ms)
+        total.push(m.total_duration_ms)
+        tally(mut s.by_model, mut model_counts, mut model_totals, blood_meridian.pricing.request_key(m.model, m.request_model), m.total_duration_ms)
+        tu.total_input_tokens = add(tu.total_input_tokens, m.input_tokens)
+        tu.total_output_tokens = add(tu.total_output_tokens, m.output_tokens)
+        tu.total_cache_read_tokens = add(tu.total_cache_read_tokens, m.cache_read_input_tokens)
+        tu.total_cache_creation_tokens = add(tu.total_cache_creation_tokens, m.cache_creation_input_tokens)
+        if m.cache_hit_rate is .Some(r) {
+            hit_sum = hit_sum + r
+            hit_count += 1
+            if m.is_resume && r == 0.0 {
+                tu.cache_miss_on_resume_count += 1
+            }
+        }
+    }
+    // byMode is built in a second pass upstream; its key order is the same.
+    for m in metrics {
+        tally(mut s.by_mode, mut mode_counts, mut mode_totals, m.mode, m.total_duration_ms)
+    }
+    let oldest = metrics[n - 1].timestamp
+    let newest = metrics[0].timestamp
+    let span = std.f64.max((newest - oldest).to_f64(), 1.0)
+    let rpm = (n.to_f64() / span) * 60000.0
+    if hit_count > 0 {
+        tu.avg_cache_hit_rate = blood_meridian.pricing.js_round((hit_sum / hit_count.to_f64()) * 100.0) / 100.0
+    }
+    s.total_requests = n.to_i64()
+    s.error_count = errors
+    s.envelope_violation_count = violations
+    s.requests_per_minute = blood_meridian.pricing.js_round(rpm * 100.0) / 100.0
+    s.queue_wait = compute_percentiles(queue)
+    s.session_queue_wait = compute_percentiles(session_queue)
+    s.sdk_queue_wait = compute_percentiles(sdk_queue)
+    s.proxy_overhead = compute_percentiles(overhead)
+    s.ttfb = compute_percentiles(ttfb)
+    s.upstream_duration = compute_percentiles(upstream)
+    s.total_duration = compute_percentiles(total)
+    s.by_model_values = averages(model_counts, model_totals)
+    s.by_mode_values = averages(mode_counts, mode_totals)
+    s.token_usage = tu
+    s.cost_estimate = blood_meridian.pricing.compute_cost_estimate(metrics, overrides)
+    s
+}
+
+pub fn PhaseTiming.write_json(p: PhaseTiming, mut j: blood_meridian.pricing.JsonOut) {
+    j.open_obj()
+    j.key("p50")
+    j.num(p.p50)
+    j.key("p95")
+    j.num(p.p95)
+    j.key("p99")
+    j.num(p.p99)
+    j.key("min")
+    j.num(p.min)
+    j.key("max")
+    j.num(p.max)
+    j.key("avg")
+    j.num(p.avg)
+    j.close_obj()
+}
+
+priv fn write_count_avgs(ix: blood_meridian.pricing.KeyIndex, vals: Vec<CountAvg>, mut j: blood_meridian.pricing.JsonOut) {
+    j.open_obj()
+    for i in ix.order() {
+        j.key(ix.keys[i])
+        j.open_obj()
+        j.key("count")
+        j.int(vals[i].count)
+        j.key("avgTotalMs")
+        j.num(vals[i].avg_total_ms)
+        j.close_obj()
+    }
+    j.close_obj()
+}
+
+pub fn CacheKeepaliveSummary.write_json(k: CacheKeepaliveSummary, mut j: blood_meridian.pricing.JsonOut) {
+    j.open_obj()
+    j.key("beats")
+    j.int(k.beats)
+    j.key("reached")
+    j.int(k.reached)
+    j.key("notReached")
+    j.int(k.not_reached)
+    j.key("inputTokens")
+    j.int(k.input_tokens)
+    j.key("outputTokens")
+    j.int(k.output_tokens)
+    j.key("cacheReadTokens")
+    j.int(k.cache_read_tokens)
+    j.key("cacheCreationTokens")
+    j.int(k.cache_creation_tokens)
+    j.key("estimatedUsd")
+    j.num(k.estimated_usd)
+    j.close_obj()
+}
+
+/// The summary object, then `sessionTree` when the proxy supplies one
+/// (`{ ...summary, sessionTree }`).
+pub fn TelemetrySummary.write_json(s: TelemetrySummary, session_tree: Option<SessionTreeSummary>, mut j: blood_meridian.pricing.JsonOut) {
+    j.open_obj()
+    j.key("windowMs")
+    j.num(s.window_ms)
+    j.key("totalRequests")
+    j.int(s.total_requests)
+    j.key("errorCount")
+    j.int(s.error_count)
+    j.key("envelopeViolationCount")
+    j.int(s.envelope_violation_count)
+    j.key("requestsPerMinute")
+    j.num(s.requests_per_minute)
+    j.key("queueWait")
+    s.queue_wait.write_json(mut j)
+    j.key("sessionQueueWait")
+    s.session_queue_wait.write_json(mut j)
+    j.key("sdkQueueWait")
+    s.sdk_queue_wait.write_json(mut j)
+    j.key("proxyOverhead")
+    s.proxy_overhead.write_json(mut j)
+    j.key("ttfb")
+    s.ttfb.write_json(mut j)
+    j.key("upstreamDuration")
+    s.upstream_duration.write_json(mut j)
+    j.key("totalDuration")
+    s.total_duration.write_json(mut j)
+    j.key("byModel")
+    write_count_avgs(s.by_model, s.by_model_values, mut j)
+    j.key("byMode")
+    write_count_avgs(s.by_mode, s.by_mode_values, mut j)
+    let t = s.token_usage
+    j.key("tokenUsage")
+    j.open_obj()
+    j.key("totalInputTokens")
+    j.int(t.total_input_tokens)
+    j.key("totalOutputTokens")
+    j.int(t.total_output_tokens)
+    j.key("totalCacheReadTokens")
+    j.int(t.total_cache_read_tokens)
+    j.key("totalCacheCreationTokens")
+    j.int(t.total_cache_creation_tokens)
+    j.key("avgCacheHitRate")
+    j.num(t.avg_cache_hit_rate)
+    j.key("cacheMissOnResumeCount")
+    j.int(t.cache_miss_on_resume_count)
+    j.close_obj()
+    j.key("costEstimate")
+    s.cost_estimate.write_json(mut j)
+    j.key("cacheKeepalive")
+    s.cache_keepalive.write_json(mut j)
+    if session_tree is .Some(st) {
+        j.key("sessionTree")
+        j.open_obj()
+        j.key("tracked")
+        j.int(st.tracked)
+        j.key("linked")
+        j.int(st.linked)
+        j.key("propagations")
+        j.int(st.propagations)
+        j.key("cancelledDescendants")
+        j.int(st.cancelled_descendants)
+        j.close_obj()
+    }
+    j.close_obj()
+}
+
+/// The body of `GET /telemetry/summary`.
+pub fn summary_json(s: TelemetrySummary, session_tree: Option<SessionTreeSummary>) -> str {
+    let j = blood_meridian.pricing.JsonOut.new()
+    s.write_json(session_tree, mut j)
+    j.text
+}

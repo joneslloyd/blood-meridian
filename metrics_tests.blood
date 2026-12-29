@@ -1,0 +1,348 @@
+namespace blood_meridian.metrics
+
+// Ported from upstream src/__tests__/: telemetry-prometheus.test.ts,
+// telemetry-route-chain.test.ts, telemetry-routes.test.ts (JSON bodies and
+// query parsing, without HTTP), telemetry-timeseries.test.ts,
+// telemetry-cache-keepalive.test.ts, telemetry-store.test.ts (summarize) and
+// cached-facts.test.ts. Byte-for-byte output is in metrics_golden_tests.blood.
+
+priv fn mk(id: str, ts: i64) -> blood_meridian.telemetry.RequestMetric {
+    blood_meridian.telemetry.RequestMetric {
+        request_id: id.clone(),
+        timestamp: ts,
+        model: "sonnet",
+        mode: "stream",
+        status: 200,
+        queue_wait_ms: 5.0,
+        proxy_overhead_ms: 12.0,
+        ttfb_ms: .Some(120.0),
+        upstream_duration_ms: 800.0,
+        total_duration_ms: 850.0,
+        content_blocks: 3,
+        text_events: 10,
+    }
+}
+
+priv fn no_overrides() -> blood_meridian.pricing.PricingOverrides {
+    blood_meridian.pricing.PricingOverrides.new()
+}
+
+priv fn hop(id: str, ts: i64, group: str, attempt: i64, profile: str, error: Option<str>) -> blood_meridian.telemetry.RequestMetric {
+    let m = mk(id, ts)
+    m.route_group_id = .Some(group.clone())
+    m.route_attempt = .Some(attempt)
+    m.route_kind = .Some("priority-hop")
+    m.profile_id = .Some(profile.clone())
+    if error is .Some(e) {
+        m.error = .Some(e.clone())
+        m.status = 429
+    }
+    m
+}
+
+// telemetry-prometheus.test.ts
+
+test "prometheus: returns valid output for empty store" {
+    let rows: Vec<blood_meridian.telemetry.RequestMetric> = []
+    let out = render_prometheus_metrics(rows)
+    assert out.contains("# HELP meridian_requests_total")
+    assert out.contains("# TYPE meridian_request_duration_ms histogram")
+    assert !out.contains("NaN")
+    assert !out.contains("undefined")
+}
+
+test "prometheus: counts requests by model, mode, status; histogram buckets, +Inf, _count, _sum" {
+    let a = mk("1", 1)
+    let b = mk("2", 2)
+    let c = mk("3", 3)
+    c.model = "opus"
+    c.mode = "non-stream"
+    let d = mk("4", 4)
+    d.status = 500
+    d.error = .Some("api_error")
+    let out = render_prometheus_metrics([d, c, b, a])
+    assert out.contains("meridian_requests_total{model=\"sonnet\",mode=\"stream\",status=\"200\"} 2")
+    assert out.contains("meridian_requests_total{model=\"opus\",mode=\"non-stream\",status=\"200\"} 1")
+    assert out.contains("meridian_requests_total{model=\"sonnet\",mode=\"stream\",status=\"500\"} 1")
+    let x = mk("5", 5)
+    x.total_duration_ms = 50.0
+    let y = mk("6", 6)
+    y.total_duration_ms = 150.0
+    let h = render_prometheus_metrics([y, x])
+    assert h.contains("meridian_request_duration_ms_bucket{phase=\"total\",le=\"+Inf\"} 2")
+    assert h.contains("meridian_request_duration_ms_count{phase=\"total\"} 2")
+    assert h.contains("meridian_request_duration_ms_sum{phase=\"total\"} 200")
+    assert h.contains("meridian_request_duration_ms_bucket{phase=\"total\",le=\"50\"} 1")
+    assert h.contains("meridian_request_duration_ms_bucket{phase=\"total\",le=\"250\"} 2")
+}
+
+test "prometheus: skips null ttfb values, escapes labels, one HELP and TYPE per family" {
+    let a = mk("1", 1)
+    a.ttfb_ms = .None
+    let b = mk("2", 2)
+    b.ttfb_ms = .Some(100.0)
+    let out = render_prometheus_metrics([b, a])
+    assert out.contains("meridian_request_duration_ms_count{phase=\"ttfb\"} 1")
+    assert out.contains("meridian_request_duration_ms_sum{phase=\"ttfb\"} 100")
+    for phase in ["queue_wait", "session_queue_wait", "sdk_queue_wait", "proxy_overhead", "ttfb", "upstream", "total"] {
+        assert out.contains("phase=\"$phase\"")
+    }
+    let q = mk("3", 3)
+    q.model = "sonnet\"special"
+    assert render_prometheus_metrics([q]).contains("model=\"sonnet\\\"special\"")
+    let help: u64 = 0
+    for line in out.lines() {
+        if line.starts_with("# HELP") {
+            help += 1
+        }
+    }
+    assert help == 2
+}
+
+// telemetry-cache-keepalive.test.ts
+
+priv fn beat(id: str, ts: i64, reached: bool) -> blood_meridian.telemetry.RequestMetric {
+    let m = mk(id, ts)
+    m.request_source = .Some("cache-keepalive")
+    m.input_tokens = .Some(3)
+    m.cache_read_input_tokens = .Some(1000)
+    if !reached {
+        m.status = 0
+        m.error = .Some("no_session")
+    }
+    m
+}
+
+test "cache-keepalive: excludes beats from requests, errors and cost, and totals them apart" {
+    let r = mk("r", 10)
+    r.input_tokens = .Some(100)
+    let s = compute_summary([beat("b1", 12, true), r, beat("b2", 8, false)], 3600000.0, no_overrides())
+    assert s.total_requests == 1
+    assert s.error_count == 0
+    assert s.token_usage.total_input_tokens == 100
+    assert s.cache_keepalive.beats == 2
+    assert s.cache_keepalive.reached == 1
+    assert s.cache_keepalive.not_reached == 1
+    assert s.cache_keepalive.input_tokens == 6
+    assert s.cache_keepalive.cache_read_tokens == 2000
+    assert s.cache_keepalive.estimated_usd > 0.0
+}
+
+test "cache-keepalive: reports beats even when the window holds no requests; zero when none" {
+    let s = compute_summary([beat("b1", 1, true)], 3600000.0, no_overrides())
+    assert s.total_requests == 0
+    assert s.cache_keepalive.beats == 1
+    let rows: Vec<blood_meridian.telemetry.RequestMetric> = []
+    assert compute_summary(rows, 3600000.0, no_overrides()).cache_keepalive == CacheKeepaliveSummary {}
+}
+
+test "cache-keepalive: not a routed request, and kept out of meridian_requests_total" {
+    let rows = [beat("b1", 2, true), mk("r", 1)]
+    assert summarize_routes(collapse_route_chains(rows)).requests == 1
+    let out = render_prometheus_metrics(rows)
+    assert out.contains("meridian_requests_total{model=\"sonnet\",mode=\"stream\",status=\"200\"} 1")
+    assert out.contains("meridian_cache_keepalive_beats_total{outcome=\"reached\"} 1")
+    assert out.contains("meridian_cache_keepalive_beats_total{outcome=\"not_reached\"} 0")
+}
+
+// telemetry-route-chain.test.ts
+
+test "route-chain: folds a multi-hop failover into one row carrying the whole chain" {
+    let rows = [hop("b", 20, "g", 2, "acct-b", .None), hop("a", 10, "g", 1, "acct-a", .Some("rate_limit_error"))]
+    let out = collapse_route_chains(rows)
+    assert out.len() == 1
+    assert out[0].metric.request_id == "b"
+    assert out[0].metric.route_kind == .Some("priority")
+    let .Some(chain) = out[0].route_chain else { assert false; return }
+    assert chain.len() == 2
+    assert chain[0] == RouteHop { profile_id: "acct-a", ok: false, status: 429, error: .Some("rate_limit_error") }
+    assert chain[1].ok
+}
+
+test "route-chain: keeps which pool mode dispatched it, names refused allowances, orders by attempt" {
+    let a = hop("a", 10, "g", 1, "x", .Some("rate_limit_error"))
+    a.route_kind = .Some("active+priority-hop")
+    a.route_refused_bucket = .Some("five_hour")
+    let b = hop("b", 10, "g", 2, "y", .None)
+    b.route_kind = .Some("active+priority-hop")
+    // same millisecond, arriving out of order
+    let out = collapse_route_chains([a, b])
+    assert out[0].metric.route_kind == .Some("active+priority")
+    assert out[0].metric.request_id == "b"
+    let .Some(chain) = out[0].route_chain else { assert false; return }
+    assert chain[0].refused_bucket == .Some("five_hour")
+    assert chain[1].refused_bucket == .None
+}
+
+test "route-chain: leaves ungrouped rows as they were and keeps newest-first order" {
+    let loose = mk("loose", 30)
+    let rows = [hop("g2", 40, "g2", 1, "a", .None), loose, hop("g1b", 20, "g1", 2, "b", .None), hop("g1a", 10, "g1", 1, "a", .Some("x"))]
+    let out = collapse_route_chains(rows)
+    assert out.len() == 3
+    assert out[0].metric.request_id == "g2"
+    assert out[1].metric.request_id == "loose"
+    assert out[1].route_chain.is_none()
+    assert out[2].metric.request_id == "g1b"
+    let p = mk("p", 1)
+    p.profile_id = .None
+    p.route_group_id = .Some("solo")
+    assert (collapse_route_chains([p])[0].route_chain ?? [])[0].profile_id == "default"
+}
+
+test "route-chain: summarizeRoutes counts a failover once and does not blame an outage" {
+    let rows = [hop("b", 20, "g", 2, "acct-b", .None), hop("a", 10, "g", 1, "acct-a", .Some("rate_limit_error"))]
+    let s = summarize_routes(collapse_route_chains(rows))
+    assert s.requests == 1
+    assert s.failed_over == 1
+    assert s.unserved == 0
+    assert s.by_kind.keys == ["priority"]
+    let outage = mk("o", 1)
+    outage.error = .Some("overloaded_error")
+    outage.status = 529
+    outage.profile_id = .Some("acct")
+    let t = summarize_routes(collapse_route_chains([outage]))
+    assert t.unserved == 1
+    assert t.by_profile_tallies[0].refused == 0
+    assert t.by_profile_tallies[0].served == 0
+    let empty: Vec<ServedMetric> = []
+    assert routes_json(3600000.0, summarize_routes(empty)) == "{\"windowMs\":3600000,\"requests\":0,\"failedOver\":0,\"unserved\":0,\"byKind\":{},\"byProfile\":{}}"
+}
+
+// telemetry-routes.test.ts (query parsing and bodies)
+
+test "routes: requests and logs queries cap limit at 500 and drop falsy filters" {
+    assert requests_query(.None, .None, .None) == blood_meridian.telemetry.RecentQuery { limit: 50 }
+    assert requests_query(.Some("9999"), .Some("123"), .Some("opus")) == blood_meridian.telemetry.RecentQuery { limit: 500, since: .Some(123), model: .Some("opus") }
+    assert requests_query(.Some("abc"), .Some("x"), .Some("")).limit == 0
+    assert requests_query(.Some("abc"), .Some("x"), .Some("")).since == .None
+    assert logs_query(.None, .None, .Some("token")) == blood_meridian.telemetry.LogQuery { limit: 100, category: .Some("token") }
+    assert routes_window(.Some("-5")) == 3600000.0
+    assert routes_window(.Some("60000")) == 60000.0
+    assert summary_window(.Some("bad")).is_nan()
+    assert summary_query(60000.0, 1000000, 1000) == blood_meridian.telemetry.RecentQuery { limit: 1000, since: .Some(940000) }
+}
+
+test "routes: retention reports what the store holds, and asOf" {
+    let s = blood_meridian.telemetry.MemoryTelemetryStore.new(10)
+    assert retention_json(s.describe(), 5) == "{\"kind\":\"memory\",\"held\":0,\"capacity\":10,\"oldestTimestamp\":null,\"asOf\":5}"
+    s.record(mk("a", 1000))
+    assert retention_json(s.describe(), 6) == "{\"kind\":\"memory\",\"held\":1,\"capacity\":10,\"oldestTimestamp\":1000,\"asOf\":6}"
+}
+
+test "routes: logs JSON in the memory ring's and SQLite's key order" {
+    let e = blood_meridian.telemetry.DiagnosticLog { timestamp: 7, level: "warn", category: "token", request_id: .Some("r1"), message: "m" }
+    assert logs_json([e.clone()], LogShape.Memory) == "[{\"level\":\"warn\",\"category\":\"token\",\"message\":\"m\",\"requestId\":\"r1\",\"timestamp\":7}]"
+    assert logs_json([e], LogShape.Sqlite) == "[{\"timestamp\":7,\"level\":\"warn\",\"category\":\"token\",\"requestId\":\"r1\",\"message\":\"m\"}]"
+}
+
+// telemetry-store.test.ts (summarize)
+
+test "store: summarize computes correct percentiles over the memory ring" {
+    let s = blood_meridian.telemetry.MemoryTelemetryStore.new(100)
+    for i in 1..101 {
+        let m = mk("r", 1000)
+        m.total_duration_ms = i.to_f64()
+        m.queue_wait_ms = i.to_f64()
+        s.record(m)
+    }
+    let sum = compute_summary(s.get_recent(summary_query(3600000.0, 2000, s.capacity())), 3600000.0, no_overrides())
+    assert sum.total_requests == 100
+    assert sum.total_duration == PhaseTiming { p50: 51.0, p95: 96.0, p99: 100.0, min: 1.0, max: 100.0, avg: 51.0 }
+}
+
+test "store: summarize counts errors, breaks down by model and mode, respects window, skips null TTFB" {
+    let s = blood_meridian.telemetry.MemoryTelemetryStore.new(100)
+    let old = mk("old", 1000)
+    old.model = "opus"
+    old.total_duration_ms = 300.0
+    old.ttfb_ms = .None
+    s.record(old)
+    let a = mk("a", 200000)
+    a.total_duration_ms = 100.0
+    a.ttfb_ms = .None
+    s.record(a)
+    let b = mk("b", 200001)
+    b.total_duration_ms = 200.0
+    b.error = .Some("api_error")
+    b.mode = "non-stream"
+    b.ttfb_ms = .Some(100.0)
+    s.record(b)
+    let all = compute_summary(s.get_recent(summary_query(3600000.0, 200002, 100)), 3600000.0, no_overrides())
+    assert all.error_count == 1
+    assert all.by_model.keys == ["sonnet", "opus"]
+    assert all.by_model_values[0] == CountAvg { count: 2, avg_total_ms: 150.0 }
+    assert all.by_mode.keys == ["non-stream", "stream"]
+    assert all.ttfb.p50 == 100.0
+    let recent = compute_summary(s.get_recent(summary_query(60000.0, 200002, 100)), 60000.0, no_overrides())
+    assert recent.total_requests == 2
+    let rows: Vec<blood_meridian.telemetry.RequestMetric> = []
+    let empty = compute_summary(rows, 3600000.0, no_overrides())
+    assert empty.total_requests == 0
+    assert empty.requests_per_minute == 0.0
+}
+
+// telemetry-timeseries.test.ts
+
+const HOUR: f64 = 3600000.0
+const T0: f64 = 1793060220000.0
+
+test "timeseries: returns every bucket of an empty range, zeroed with null rates" {
+    let rows: Vec<blood_meridian.telemetry.RequestMetric> = []
+    let t = build_timeseries(rows, TimeseriesRange { start: T0, end: T0 + 3.0 * HOUR, bucket_ms: HOUR }, TimeseriesCoverage {}, no_overrides())
+    assert !t.truncated
+    assert t.buckets.len() == 3
+    assert t.buckets[2] == TimeseriesBucket { start: T0 + 2.0 * HOUR }
+}
+
+test "timeseries: edges go to the later bucket; rows at end or before start are dropped" {
+    let r = TimeseriesRange { start: T0, end: T0 + 2.0 * HOUR, bucket_ms: HOUR }
+    let edge = mk("edge", (T0 + HOUR).to_i64())
+    let at_end = mk("end", (T0 + 2.0 * HOUR).to_i64())
+    let before = mk("before", T0.to_i64() - 1)
+    let t = build_timeseries([at_end, edge, before], r, TimeseriesCoverage {}, no_overrides())
+    assert t.buckets[0].requests == 0
+    assert t.buckets[1].requests == 1
+}
+
+test "timeseries: flags truncation; retentionTruncates for memory and SQLite" {
+    let r = TimeseriesRange { start: T0, end: T0 + HOUR, bucket_ms: HOUR }
+    let rows: Vec<blood_meridian.telemetry.RequestMetric> = []
+    assert build_timeseries(rows, r, TimeseriesCoverage { limit_reached: true }, no_overrides()).truncated
+    let ring = blood_meridian.telemetry.TelemetryRetention { kind: "memory", held: 10, capacity: .Some(10), oldest_timestamp: .Some(T0.to_i64() + 1) }
+    let now = T0 + 10.0 * 86400000.0
+    assert retention_truncates(ring, T0, now)
+    assert !retention_truncates(ring, T0 + 1.0, now)
+    let part = blood_meridian.telemetry.TelemetryRetention { kind: "memory", held: 3, capacity: .Some(10), oldest_timestamp: .Some(now.to_i64() - 1) }
+    assert !retention_truncates(part, T0, now)
+    let db = blood_meridian.telemetry.TelemetryRetention { kind: "sqlite", held: 5, retention_days: .Some(blood_meridian.config.JsValue.Num(7.0)), oldest_timestamp: .Some((now - 7.0 * 86400000.0).to_i64() + 1) }
+    assert !retention_truncates(db, now - 2.0 * 86400000.0, now)
+    assert retention_truncates(db, now - 8.0 * 86400000.0, now)
+}
+
+test "timeseries: parseTimeseriesQuery defaults, window, and rejections" {
+    let now = T0 + 86400000.0
+    assert parse_timeseries_query(.None, .None, .None, .None, now) == .Ok(TimeseriesRange { start: now - 86400000.0, end: now, bucket_ms: HOUR })
+    assert parse_timeseries_query(.None, .None, .Some("7200000"), .Some("60000"), now) == .Ok(TimeseriesRange { start: now - 7200000.0, end: now, bucket_ms: 60000.0 })
+    assert parse_timeseries_query(.None, .Some("Infinity"), .None, .None, now).is_err()
+    assert parse_timeseries_query(.None, .None, .None, .Some(""), now).is_err()
+    assert parse_timeseries_query(.None, .None, .Some("NaN"), .None, now).is_err()
+    assert parse_timeseries_query(.None, .None, .Some("86400000"), .Some("60000"), now).is_err()
+    assert parse_timeseries_query(.None, .None, .Some("60000000"), .Some("60000"), now).is_ok()
+    assert parse_timeseries_query(.None, .None, .Some("2678400000"), .Some("86400000"), now).is_ok()
+}
+
+// cached-facts.test.ts
+
+test "cached-facts: provenance and rendering" {
+    assert fact_provenance(.Some("a"), false) == FactProvenance.Live
+    assert fact_provenance(.Some("a"), true) == FactProvenance.Cached
+    assert fact_provenance(.None, true) == FactProvenance.Never
+    assert fact_provenance(.Some(""), false) == FactProvenance.Never
+    assert cached_tag(FactProvenance.Cached) == "<span class=\"cached-tag\">(cached)</span>"
+    assert cached_tag(FactProvenance.Live) == ""
+    assert render_fact_value(.Some("max"), false, "") == .Some("<span class=\"detail-value\">max</span>")
+    assert render_fact_value(.None, false, "") == .None
+    assert render_fact_value(.None, true, "") == .Some("<span class=\"detail-value detail-unknown\">never read</span>")
+    assert render_fact_value(.Some("ok"), false, "status-ok") == .Some("<span class=\"detail-value status-ok\">ok</span>")
+    assert render_fact_value(.Some("<a&b>"), true, "") == .Some("<span class=\"detail-value\">&lt;a&amp;b&gt;<span class=\"cached-tag\">(cached)</span></span>")
+}

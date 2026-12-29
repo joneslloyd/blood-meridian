@@ -1,0 +1,276 @@
+namespace blood_meridian.metrics
+
+// Bucketed request history for `GET /telemetry/timeseries`
+// (src/telemetry/timeseries.ts). Pure: the caller reads the store with
+// `timeseries_query(range)` and passes the rows, `describe()` and `now` in.
+// Range values are doubles, as upstream's are: `start=1.5` is legal.
+
+pub const TIMESERIES_MIN_BUCKET_MS: f64 = 60000.0
+pub const TIMESERIES_DEFAULT_BUCKET_MS: f64 = 3600000.0
+pub const TIMESERIES_DEFAULT_WINDOW_MS: f64 = 86400000.0
+pub const TIMESERIES_MAX_RANGE_MS: f64 = 2678400000.0
+pub const TIMESERIES_MAX_BUCKETS: f64 = 1000.0
+pub const TIMESERIES_MAX_ROWS: i64 = 100000
+const DAY_MS: f64 = 86400000.0
+
+@derive(Copy, Eq, Show)
+pub struct TimeseriesRange {
+    pub start: f64
+    pub end: f64
+    pub bucket_ms: f64
+}
+
+/// `parseMs`: absent is `.None`; blank or unparsable is `NaN`.
+priv fn parse_ms(raw: Option<str>) -> Option<f64> {
+    let .Some(r) = raw else { return .None }
+    if blood_meridian.config.js_trim(r).is_empty() {
+        return .Some(std.f64.NAN)
+    }
+    .Some(blood_meridian.config.js_number(r) ?? std.f64.NAN)
+}
+
+priv fn finite(x: f64) -> bool {
+    !x.is_nan() && !x.is_infinite()
+}
+
+/// `bucketCount`.
+pub fn bucket_count(r: TimeseriesRange) -> f64 {
+    std.f64.ceil((r.end - r.start) / r.bucket_ms)
+}
+
+/// `parseTimeseriesQuery`: the range, or the 400 body's `error`.
+pub fn parse_timeseries_query(start: Option<str>, end: Option<str>, window: Option<str>, bucket: Option<str>, now: f64) -> Result<TimeseriesRange, str> {
+    let e = parse_ms(end) ?? now
+    let window_ms = parse_ms(window) ?? TIMESERIES_DEFAULT_WINDOW_MS
+    let explicit_start = parse_ms(start)
+    let s = explicit_start ?? e - window_ms
+    let bucket_ms = parse_ms(bucket) ?? TIMESERIES_DEFAULT_BUCKET_MS
+    if !finite(e) {
+        return .Err("end must be a finite epoch-ms number")
+    }
+    if explicit_start.is_none() && !finite(window_ms) {
+        return .Err("window must be a finite number of ms")
+    }
+    if !finite(s) {
+        return .Err("start must be a finite epoch-ms number")
+    }
+    if !finite(bucket_ms) {
+        return .Err("bucket must be a finite number of ms")
+    }
+    if s >= e {
+        return .Err("start must be before end")
+    }
+    if bucket_ms < TIMESERIES_MIN_BUCKET_MS {
+        return .Err("bucket must be at least 60000 ms")
+    }
+    if e - s > TIMESERIES_MAX_RANGE_MS {
+        return .Err("range must not exceed 31 days")
+    }
+    let r = TimeseriesRange { start: s, end: e, bucket_ms }
+    if bucket_count(r) > TIMESERIES_MAX_BUCKETS {
+        return .Err("range must not exceed 1000 buckets")
+    }
+    .Ok(r)
+}
+
+/// The 400 body for a refused query.
+pub fn timeseries_error_json(message: str) -> str {
+    "{\"error\":${blood_meridian.pricing.json_str(message)}}"
+}
+
+/// The read the route makes: `since` inclusive, `until` exclusive.
+pub fn timeseries_query(r: TimeseriesRange) -> blood_meridian.telemetry.RecentQuery {
+    blood_meridian.telemetry.RecentQuery {
+        limit: TIMESERIES_MAX_ROWS,
+        since: bound_of(r.start),
+        until: .Some(std.f64.ceil(r.end).to_i64()),
+    }
+}
+
+/// `retentionTruncates`.
+pub fn retention_truncates(ret: blood_meridian.telemetry.TelemetryRetention, start: f64, now: f64) -> bool {
+    let may_have_dropped = if ret.kind == "memory" {
+        ret.capacity is .Some(c) && ret.held >= c
+    } else {
+        let days: f64 = match ret.retention_days {
+            .None => std.f64.NAN,
+            .Some(.Undefined) => std.f64.NAN,
+            .Some(.Num(x)) => x,
+            .Some(.Null) => 0.0,
+            .Some(.Bool(b)) => if b { 1.0 } else { 0.0 },
+            .Some(.Str(s)) => blood_meridian.config.js_number(s) ?? std.f64.NAN,
+            .Some(.Json(_)) => std.f64.NAN,
+        }
+        start < now - days * DAY_MS
+    }
+    if !may_have_dropped {
+        return false
+    }
+    if ret.oldest_timestamp is .Some(t) {
+        return t.to_f64() > start
+    }
+    true
+}
+
+/// `TimeseriesBucket`.
+@derive(Eq, Show)
+pub struct TimeseriesBucket {
+    pub start: f64
+    pub requests: i64 = 0
+    pub errors: i64 = 0
+    pub input_tokens: i64 = 0
+    pub cache_read_tokens: i64 = 0
+    pub cache_creation_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub cache_hit_rate: Option<f64> = .None
+    pub p50_total_ms: Option<f64> = .None
+    pub p50_ttfb_ms: Option<f64> = .None
+    pub cost_usd: Option<f64> = .Some(0.0)
+    pub unpriced_requests: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct TimeseriesResponse {
+    pub start: f64
+    pub end: f64
+    pub bucket_ms: f64
+    pub truncated: bool
+    pub buckets: Vec<TimeseriesBucket>
+}
+
+priv fn add_opt(x: i64, y: Option<i64>) -> i64 {
+    if y is .Some(v) {
+        return x + v
+    }
+    x
+}
+
+priv fn aggregate_bucket(start: f64, rows: [blood_meridian.telemetry.RequestMetric], overrides: blood_meridian.pricing.PricingOverrides) -> TimeseriesBucket {
+    let b = TimeseriesBucket { start }
+    if rows.is_empty() {
+        return b
+    }
+    let hit_sum: f64 = 0.0
+    let hit_count: i64 = 0
+    let totals: Vec<f64> = []
+    let ttfbs: Vec<f64> = []
+    for row in rows {
+        b.requests += 1
+        if row.error.is_some() {
+            b.errors += 1
+        }
+        b.input_tokens = add_opt(b.input_tokens, row.input_tokens)
+        b.cache_read_tokens = add_opt(b.cache_read_tokens, row.cache_read_input_tokens)
+        b.cache_creation_tokens = add_opt(b.cache_creation_tokens, row.cache_creation_input_tokens)
+        b.output_tokens = add_opt(b.output_tokens, row.output_tokens)
+        if row.cache_hit_rate is .Some(r) {
+            hit_sum = hit_sum + r
+            hit_count += 1
+        }
+        totals.push(row.total_duration_ms)
+        if row.ttfb_ms is .Some(t) {
+            ttfbs.push(t)
+        }
+    }
+    if hit_count > 0 {
+        b.cache_hit_rate = .Some(blood_meridian.pricing.js_round((hit_sum / hit_count.to_f64()) * 100.0) / 100.0)
+    }
+    b.p50_total_ms = .Some(compute_percentiles(totals).p50)
+    if !ttfbs.is_empty() {
+        b.p50_ttfb_ms = .Some(compute_percentiles(ttfbs).p50)
+    }
+    let cost = blood_meridian.pricing.compute_cost_estimate(rows, overrides)
+    b.unpriced_requests = cost.unpriced_request_count
+    b.cost_usd = if cost.unpriced_request_count == rows.len().to_i64() { .None } else { .Some(cost.total_usd) }
+    b
+}
+
+/// What the route knows about coverage (`buildTimeseries`' `coverage`).
+pub struct TimeseriesCoverage {
+    pub limit_reached: bool = false
+    pub retention: Option<blood_meridian.telemetry.TelemetryRetention> = .None
+    pub now: Option<f64> = .None
+}
+
+/// `buildTimeseries`: every bucket of `[start, end)`, keepalive beats and
+/// rows outside the range ignored.
+pub fn build_timeseries(rows: [blood_meridian.telemetry.RequestMetric], r: TimeseriesRange, coverage: TimeseriesCoverage, overrides: blood_meridian.pricing.PricingOverrides) -> TimeseriesResponse {
+    let count = bucket_count(r).to_u64()
+    let grouped: Vec<Vec<blood_meridian.telemetry.RequestMetric>> = []
+    for _ in 0..count {
+        grouped.push([])
+    }
+    for row in rows {
+        if row.is_cache_keepalive() {
+            continue
+        }
+        let ts = row.timestamp.to_f64()
+        if ts < r.start || ts >= r.end {
+            continue
+        }
+        let i = std.f64.floor((ts - r.start) / r.bucket_ms).to_u64()
+        grouped[i].push(row.clone())
+    }
+    let truncated = coverage.limit_reached || (coverage.retention is .Some(ret) && coverage.now is .Some(now) && retention_truncates(ret, r.start, now))
+    let buckets: Vec<TimeseriesBucket> = []
+    for i in 0..count {
+        buckets.push(aggregate_bucket(r.start + i.to_f64() * r.bucket_ms, grouped[i], overrides))
+    }
+    TimeseriesResponse { start: r.start, end: r.end, bucket_ms: r.bucket_ms, truncated, buckets }
+}
+
+pub fn TimeseriesResponse.to_json(t: TimeseriesResponse) -> str {
+    let j = blood_meridian.pricing.JsonOut.new()
+    j.open_obj()
+    j.key("start")
+    j.num(t.start)
+    j.key("end")
+    j.num(t.end)
+    j.key("bucketMs")
+    j.num(t.bucket_ms)
+    j.key("truncated")
+    j.boolean(t.truncated)
+    j.key("buckets")
+    j.open_arr()
+    for b in t.buckets {
+        j.open_obj()
+        j.key("start")
+        j.num(b.start)
+        j.key("requests")
+        j.int(b.requests)
+        j.key("errors")
+        j.int(b.errors)
+        j.key("inputTokens")
+        j.int(b.input_tokens)
+        j.key("cacheReadTokens")
+        j.int(b.cache_read_tokens)
+        j.key("cacheCreationTokens")
+        j.int(b.cache_creation_tokens)
+        j.key("outputTokens")
+        j.int(b.output_tokens)
+        j.key("cacheHitRate")
+        j.num_opt(b.cache_hit_rate)
+        j.key("p50TotalMs")
+        j.num_opt(b.p50_total_ms)
+        j.key("p50TtfbMs")
+        j.num_opt(b.p50_ttfb_ms)
+        j.key("costUsd")
+        j.num_opt(b.cost_usd)
+        j.key("unpricedRequests")
+        j.int(b.unpriced_requests)
+        j.close_obj()
+    }
+    j.close_arr()
+    j.close_obj()
+    j.text
+}
+
+/// The whole of `GET /telemetry/timeseries` after the read: status and body.
+pub fn timeseries_response(rows: [blood_meridian.telemetry.RequestMetric], r: TimeseriesRange, retention: blood_meridian.telemetry.TelemetryRetention, now: f64, overrides: blood_meridian.pricing.PricingOverrides) -> str {
+    let coverage = TimeseriesCoverage {
+        limit_reached: rows.len().to_i64() >= TIMESERIES_MAX_ROWS,
+        retention: .Some(retention.clone()),
+        now: .Some(now),
+    }
+    build_timeseries(rows, r, coverage, overrides).to_json()
+}
