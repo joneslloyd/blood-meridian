@@ -1,0 +1,394 @@
+namespace bsqlite_spike
+
+// A small script driver over the bsqlite library API, so shell tests can run
+// upstream Meridian's statements from Blood against real SQLite files.
+//
+// Script format: blocks separated by a line holding only `;;`. The first
+// line of the script is `open MODE PATH` (MODE: ro, rw, rwt, writer). Each
+// later block starts with a verb line; the remaining lines are the SQL, then
+// optionally a line `--params` followed by one parameter per line
+// (`n`, `i:42`, `r:1.5`, `t:text`).
+//
+// Verbs: exec, query, returning, busy MS, sleep MS, print TEXT,
+// waitfile PATH, touch PATH, loopexec N MS (binds ?1 to the counter),
+// loopquery N MS (prints the first cell whenever it changes).
+
+/// One parsed block of a script.
+pub struct Block {
+    pub head: Vec<str>
+    pub sql: str
+    pub params: Vec<bsqlite.OwnedVal>
+}
+
+/// Splits a line into words on single spaces, dropping empty words.
+pub fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.trim().split(" ") {
+        if !w.is_empty() {
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+/// Parses one parameter line.
+pub fn parse_param(line: str) -> bsqlite.OwnedVal {
+    let t = line.trim()
+    if t == "n" {
+        return .Null
+    }
+    if t.len() < 2 {
+        return .Text(std.bytes.of_str(t))
+    }
+    let tag: view str = t[0..2]
+    let rest: view str = t[2..]
+    if tag == "i:" {
+        return .Int(std.num.parse_i64(rest) ?? 0)
+    }
+    if tag == "r:" {
+        return .Real(std.num.parse_f64(rest) ?? 0.0)
+    }
+    if tag == "t:" {
+        return .Text(std.bytes.of_str(rest))
+    }
+    if tag == "h:" {
+        return .Text(unhex(rest))
+    }
+    if tag == "b:" {
+        return .Blob(unhex(rest))
+    }
+    .Text(std.bytes.of_str(t))
+}
+
+priv fn nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' {
+        return c - '0'
+    }
+    if c >= 'a' && c <= 'f' {
+        return c - 'a' + 10
+    }
+    0
+}
+
+/// Decodes lowercase hex (`h:` and `b:` parameters, for text with newlines).
+pub fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        out.push((nibble(s.byte(i)) << 4) | nibble(s.byte(i + 1)))
+        i += 2
+    }
+    out
+}
+
+/// Builds one block from its lines.
+pub fn make_block(lines: Vec<str>) -> Block {
+    let head = if lines.is_empty() { [] } else { words(lines[0]) }
+    let sql = ""
+    let params: Vec<bsqlite.OwnedVal> = []
+    let in_params = false
+    for i in 1..lines.len() {
+        let l = lines[i]
+        if l.trim() == "--params" {
+            in_params = true
+        } else if in_params {
+            if !l.trim().is_empty() {
+                params.push(parse_param(l))
+            }
+        } else {
+            sql.push(l)
+            sql.push("\n")
+        }
+    }
+    Block { head, sql, params }
+}
+
+/// Splits a script into blocks on `;;` lines.
+pub fn parse_script(text: str) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    let cur: Vec<str> = []
+    for l in text.lines() {
+        if l.trim() == ";;" {
+            if !cur.is_empty() {
+                blocks.push(make_block(cur))
+                cur = []
+            }
+        } else if !(cur.is_empty() && l.trim().is_empty()) {
+            cur.push(l.clone())
+        }
+    }
+    if !cur.is_empty() {
+        blocks.push(make_block(cur))
+    }
+    blocks
+}
+
+priv fn hex(b: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let s = "x'"
+    for c in b {
+        let hi = (c >> 4).to_u64()
+        let lo = (c & 15).to_u64()
+        s.push(digits[hi..hi + 1])
+        s.push(digits[lo..lo + 1])
+    }
+    s.push("'")
+    s
+}
+
+/// Renders one value the way `sqlite3 -nullvalue NULL` prints it.
+pub fn render(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(n) => "$n"
+        .Real(x) => "$x"
+        .Text(b) => std.text.from_utf8_lossy(b)
+        .Blob(b) => hex(b)
+    }
+}
+
+priv fn render_rows(rs: bsqlite.RowSet) -> str {
+    let out = ""
+    for r in rs.rows {
+        let first = true
+        for v in r.vals {
+            if !first {
+                out.push("|")
+            }
+            first = false
+            out.push(render(v))
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn header(rs: bsqlite.RowSet) -> str {
+    let names: Vec<str> = []
+    for c in rs.columns {
+        names.push(c.name.clone())
+    }
+    "cols: ${std.text.join(names, "|")}\n"
+}
+
+priv fn ms(n: u64) -> std.time.Duration {
+    std.time.Duration { ns: n.to_i64() * 1_000_000 }
+}
+
+priv fn arg_u64(b: Block, i: u64) -> u64 {
+    if b.head.len() <= i {
+        return 0
+    }
+    std.num.parse_u64(b.head[i]) ?? 0
+}
+
+priv fn first_cell(rs: bsqlite.RowSet) -> str {
+    if rs.rows.is_empty() {
+        return "<none>"
+    }
+    let r = rs.rows[0]
+    if r.vals.is_empty() {
+        return "<empty>"
+    }
+    render(r.vals[0])
+}
+
+/// Runs one block and returns what it printed.
+pub fn run_block(mut db: bsqlite.Database, b: Block) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if b.head.is_empty() {
+        return ""
+    }
+    let verb = b.head[0]
+    if verb == "print" {
+        let rest: Vec<str> = []
+        for i in 1..b.head.len() {
+            rest.push(b.head[i].clone())
+        }
+        return "== ${std.text.join(rest, " ")}\n"
+    }
+    if verb == "busy" {
+        db.set_busy_timeout(ms(arg_u64(b, 1)))
+        return ""
+    }
+    if verb == "sleep" {
+        std.sys.Clock.sleep(ms(arg_u64(b, 1)))
+        return ""
+    }
+    if verb == "waitfile" {
+        let p = b.head[1]
+        for _ in 0u64..60000 {
+            if std.sys.Fs.exists(p) catch { _ => false } {
+                return ""
+            }
+            std.sys.Clock.sleep(ms(5))
+        }
+        return "ERR waitfile timed out\n"
+    }
+    if verb == "touch" {
+        let p = b.head[1]
+        return match try std.sys.write_text(p, "1") {
+            .Ok(_) => ""
+            .Err(_) => "ERR touch failed\n"
+        }
+    }
+    if verb == "exec" {
+        if b.params.is_empty() {
+            return match try db.exec(b.sql) {
+                .Ok(o) => "ok changes=${o.changes} last_rowid=${o.last_insert_rowid}\n"
+                .Err(e) => "ERR ${bsqlite.error_text(e)}\n"
+            }
+        }
+        return match try db.exec_params(b.sql, b.params.view_of()) {
+            .Ok(n) => "ok changes=$n last_rowid=${db.last_insert_rowid()}\n"
+            .Err(e) => "ERR ${bsqlite.error_text(e)}\n"
+        }
+    }
+    if verb == "query" || verb == "returning" {
+        let res = if verb == "query" {
+            try db.query_params(b.sql, b.params.view_of())
+        } else {
+            try db.returning_params(b.sql, b.params.view_of())
+        }
+        return match res {
+            .Ok(rs) => {
+                let s = header(rs)
+                s.push(render_rows(rs))
+                s
+            }
+            .Err(e) => "ERR ${bsqlite.error_text(e)}\n"
+        }
+    }
+    if verb == "loopexec" {
+        let n = arg_u64(b, 1)
+        let pause = arg_u64(b, 2)
+        let ok: u64 = 0
+        let busy: u64 = 0
+        let other = ""
+        for i in 0..n {
+            let ps: Vec<bsqlite.OwnedVal> = [.Int(i.to_i64())]
+            match try db.exec_params(b.sql, ps.view_of()) {
+                .Ok(_) => {
+                    ok += 1
+                }
+                .Err(e) => {
+                    if e == bsqlite.Error.Busy {
+                        busy += 1
+                    } else {
+                        other = bsqlite.error_text(e)
+                    }
+                }
+            }
+            std.sys.Clock.sleep(ms(pause))
+        }
+        return "loopexec ok=$ok busy=$busy other=$other\n"
+    }
+    if verb == "loopquery" {
+        let n = arg_u64(b, 1)
+        let pause = arg_u64(b, 2)
+        let ok: u64 = 0
+        let busy: u64 = 0
+        let other = ""
+        let seen: Vec<str> = []
+        let last = ""
+        for _ in 0..n {
+            match try db.query_params(b.sql, b.params.view_of()) {
+                .Ok(rs) => {
+                    ok += 1
+                    let v = first_cell(rs)
+                    if v != last {
+                        seen.push(v.clone())
+                        last = v
+                    }
+                }
+                .Err(e) => {
+                    if e == bsqlite.Error.Busy {
+                        busy += 1
+                    } else {
+                        other = bsqlite.error_text(e)
+                    }
+                }
+            }
+            std.sys.Clock.sleep(ms(pause))
+        }
+        return "loopquery ok=$ok busy=$busy other=$other distinct=${seen.len()} last=$last\n"
+    }
+    "ERR unknown verb $verb\n"
+}
+
+priv fn open_db(mode: str, path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    if mode == "ro" {
+        return bsqlite.Database.open(path)?
+    }
+    if mode == "rwt" {
+        return bsqlite.Database.open_rw_trusted(path)?
+    }
+    if mode == "writer" {
+        let dir = std.path.parent(path) ?? "."
+        return bsqlite.Database.open_writer(path, dir)?
+    }
+    bsqlite.Database.open_rw(path)?
+}
+
+/// Runs a whole script file, printing each block's output as it goes.
+pub fn run(script_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(script_path) catch {
+        _ => {
+            std.sys.Stdio.eprintln("cannot read $script_path")
+            return 2
+        }
+    }
+    let blocks = parse_script(text)
+    if blocks.is_empty() || blocks[0].head.len() < 3 || blocks[0].head[0] != "open" {
+        std.sys.Stdio.eprintln("first block must be: open MODE PATH")
+        return 2
+    }
+    let mode = blocks[0].head[1].clone()
+    let path = blocks[0].head[2].clone()
+    let opened = try open_db(mode, path)
+    let db = match move opened {
+        .Ok(d) => d
+        .Err(e) => {
+            let _ = try std.sys.Stdio.write_out("ERR open: ${bsqlite.error_text(e)}\n")
+            return 1
+        }
+    }
+    for i in 1..blocks.len() {
+        let out = run_block(mut db, blocks[i])
+        let _ = try std.sys.Stdio.write_out(out)
+    }
+    bsqlite.Database.close(move db)
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let a = std.os.args()
+    if a.is_empty() {
+        std.sys.Stdio.eprintln("usage: bsqlite_spike SCRIPT")
+        return 2
+    }
+    run(a[0])
+}
+
+test "parses blocks and params" {
+    let bs = parse_script("open rw /x.db\n;;\nquery\nSELECT ?\n--params\ni:7\nt:hi\nn\n;;\nprint done\n")
+    assert bs.len() == 3
+    assert bs[1].head[0] == "query"
+    assert bs[1].sql == "SELECT ?\n"
+    assert bs[1].params.len() == 3
+    assert render(bs[1].params[0]) == "7"
+    assert render(bs[1].params[1]) == "hi"
+    assert render(bs[1].params[2]) == "NULL"
+    assert render(parse_param("h:610a62")) == "a\nb"
+    assert render(parse_param("b:00ff")) == "x'00ff'"
+}
+
+test "runs SQL against an in-memory database" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        let out = run_block(mut db, make_block(["exec", "CREATE TABLE t(a INTEGER, b TEXT)"]))
+        assert out.starts_with("ok")
+        let out2 = run_block(mut db, make_block(["query", "SELECT 1+1, 'x', NULL, 1.5"]))
+        assert out2 == "cols: 1+1|'x'|NULL|1.5\n2|x|NULL|1.5\n"
+        bsqlite.Database.close(move db)
+    }
+}

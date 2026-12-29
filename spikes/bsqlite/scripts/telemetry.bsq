@@ -1,0 +1,229 @@
+open rw @DB@
+;;
+print initializeDatabase pragmas
+;;
+exec
+PRAGMA busy_timeout = 1000
+;;
+query
+PRAGMA busy_timeout
+;;
+exec
+PRAGMA journal_mode = DELETE
+;;
+query
+PRAGMA journal_mode
+;;
+exec
+PRAGMA synchronous = NORMAL
+;;
+query
+PRAGMA synchronous
+;;
+print METRICS_SCHEMA (multi-statement exec, IF NOT EXISTS on an existing db)
+;;
+exec
+CREATE TABLE IF NOT EXISTS metrics (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id           TEXT    NOT NULL,
+  timestamp            INTEGER NOT NULL,
+  model                TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_metrics_ts    ON metrics(timestamp);
+CREATE INDEX IF NOT EXISTS idx_metrics_model ON metrics(model);
+CREATE INDEX IF NOT EXISTS idx_metrics_session_success ON metrics(sdk_session_id, timestamp DESC, id DESC);
+;;
+exec
+CREATE TABLE IF NOT EXISTS diagnostic_logs (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  timestamp  INTEGER NOT NULL,
+  level      TEXT    NOT NULL,
+  category   TEXT    NOT NULL,
+  request_id TEXT,
+  message    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_logs_ts  ON diagnostic_logs(timestamp);
+CREATE INDEX IF NOT EXISTS idx_logs_cat ON diagnostic_logs(category);
+;;
+print METRICS_MIGRATIONS on an up-to-date db (each must fail: duplicate column)
+;;
+exec
+ALTER TABLE metrics ADD COLUMN request_source TEXT
+;;
+exec
+ALTER TABLE metrics ADD COLUMN fallback_from_model TEXT
+;;
+print insert with upstream's named @params
+;;
+exec
+INSERT INTO diagnostic_logs (timestamp, level, category, request_id, message)
+VALUES (@timestamp, @level, @category, @requestId, @message)
+--params
+i:1798530900000
+t:info
+t:session
+t:req-blood
+t:named params from blood
+;;
+print record(): the full 42-column insert, positional ?NNN
+;;
+exec
+INSERT INTO metrics (
+  request_id, timestamp, adapter, request_source, model, request_model, resolved_model, mode,
+  is_resume, is_passthrough, lineage_type,
+  has_deferred_tools, deferred_tool_count, tool_count, discovered_tools, session_discovered_count,
+  message_count, sdk_session_id,
+  status, queue_wait_ms, session_queue_wait_ms, sdk_queue_wait_ms, proxy_overhead_ms, ttfb_ms,
+  upstream_duration_ms, total_duration_ms, content_blocks, text_events, error,
+  input_tokens, output_tokens, cache_read_input_tokens,
+  cache_creation_input_tokens, cache_hit_rate, profile_id, envelope_violations,
+  route_kind, route_group_id, route_attempt, route_refused_bucket,
+  reasoning_output_tokens, fallback_from_model
+) VALUES (
+  ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+  ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36,
+  ?37, ?38, ?39, ?40, ?41, ?42
+)
+--params
+t:req-blood-1
+i:1798530999000
+t:opencode
+n
+t:claude-sonnet-5-5
+t:sonnet
+t:claude-sonnet-5-5
+t:stream
+i:1
+i:0
+t:continuation
+i:1
+i:3
+i:9
+t:["Read","Bash","café ☕"]
+i:2
+i:12
+t:sdk-1
+i:200
+r:1.5
+r:0.25
+r:0
+r:3.75
+r:121.5
+r:950
+r:955.125
+i:2
+i:10
+n
+i:1234
+i:321
+i:5000
+i:100
+r:0.83
+t:profile-a
+t:["missing_y"]
+t:primary
+t:grp-blood
+i:1
+n
+i:42
+n
+;;
+query
+SELECT COUNT(*) as cnt FROM metrics
+;;
+query
+SELECT MIN(timestamp) as oldest FROM metrics
+;;
+print getRecent({limit: 3})
+;;
+query
+SELECT * FROM metrics  ORDER BY timestamp DESC, id DESC LIMIT ?
+--params
+i:3
+;;
+print getRecent({since, until, model, limit})
+;;
+query
+SELECT request_id, model, timestamp FROM metrics WHERE timestamp >= ? AND timestamp < ? AND model = ? ORDER BY timestamp DESC, id DESC LIMIT ?
+--params
+i:0
+i:9999999999999
+t:claude-opus-5-5
+i:5
+;;
+print getLastForSession(sdk-1)
+;;
+query
+SELECT request_id, error, request_source FROM metrics WHERE sdk_session_id = ? AND error IS NULL
+           AND (request_source IS NULL OR request_source != ?)
+         ORDER BY timestamp DESC, id DESC LIMIT 1
+--params
+t:sdk-1
+t:cache-keepalive
+;;
+print diagnostics getRecent({category: session})
+;;
+query
+SELECT * FROM diagnostic_logs WHERE category = ? ORDER BY timestamp DESC, id DESC LIMIT ?
+--params
+t:session
+i:100
+;;
+print instance import: columnsOf, presence, batch insert in BEGIN IMMEDIATE
+;;
+query
+PRAGMA table_info(metrics)
+;;
+query
+SELECT request_id FROM metrics WHERE timestamp BETWEEN ? AND ? ORDER BY request_id LIMIT 3
+--params
+i:0
+i:9999999999999
+;;
+exec
+PRAGMA busy_timeout = 30000
+;;
+exec
+BEGIN IMMEDIATE
+;;
+exec
+INSERT INTO diagnostic_logs (timestamp, level, category, request_id, message) VALUES (?, ?, ?, ?, ?)
+--params
+i:1798530900001
+t:warn
+t:lineage
+n
+t:imported in a batch
+;;
+exec
+COMMIT
+;;
+exec
+BEGIN IMMEDIATE
+;;
+exec
+INSERT INTO diagnostic_logs (timestamp, level, category, request_id, message) VALUES (1, 'x', 'y', NULL, 'rolled back')
+;;
+exec
+ROLLBACK
+;;
+print cleanup(): retention deletes and wal_checkpoint(TRUNCATE)
+;;
+exec
+DELETE FROM metrics WHERE timestamp < ?
+--params
+i:1798530830000
+;;
+exec
+DELETE FROM diagnostic_logs WHERE timestamp < ?
+--params
+i:100
+;;
+query
+PRAGMA wal_checkpoint(TRUNCATE)
+;;
+query
+SELECT COUNT(*) FROM metrics
+;;
+query
+PRAGMA integrity_check

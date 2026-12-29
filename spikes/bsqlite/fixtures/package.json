@@ -1,0 +1,7 @@
+{
+  "name": "bsqlite-spike-fixtures",
+  "private": true,
+  "dependencies": {
+    "libsql": "0.5.29"
+  }
+}

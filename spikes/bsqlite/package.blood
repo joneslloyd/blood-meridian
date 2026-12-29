@@ -1,0 +1,6 @@
+Package {
+    name: "bsqlite_spike"
+    version: "0.1.0"
+    entry: "bsqlite_spike.main"
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+}
