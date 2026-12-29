@@ -1,0 +1,277 @@
+namespace blood_meridian.routing
+
+// The OAuth usage snapshot as routing reads it: `buildSnapshot`'s windows
+// and Extra Usage block (src/proxy/oauthUsage.ts:298-432). Fetching,
+// caching, the 429 backoff and banked resets stay with the network layer.
+
+/// `OAuthExtraUsageInfo` (oauthUsage.ts:108).
+@derive(Eq, Show)
+pub struct ExtraUsageInfo {
+    pub is_enabled: bool
+    pub monthly_limit: f64
+    pub used_credits: f64
+    pub utilization: Option<f64>
+    pub currency: str
+    pub exponent: f64
+}
+
+/// `OAuthUsageSnapshot` (oauthUsage.ts:125), without `bankedResets`.
+@derive(Eq, Show)
+pub struct UsageSnapshot {
+    pub windows: Vec<UsageWindow>
+    pub extra_usage: Option<ExtraUsageInfo>
+    pub fetched_at: f64
+    pub stale: bool = false
+}
+
+/// `WINDOW_TYPES` (oauthUsage.ts:298), in snapshot order.
+pub const OAUTH_WINDOW_TYPES: [str; 7] = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps", "seven_day_cowork", "seven_day_omelette"]
+
+/// `normalizeUtilization` (oauthUsage.ts:373): 0..100 to 0..1, floored at 0.
+pub fn normalize_utilization(raw: Option<Js>) -> Option<f64> {
+    let .Some(n) = Js.num_of(raw) else { return .None }
+    if !n.is_finite() {
+        return .None
+    }
+    .Some((n / 100.0).max(0.0))
+}
+
+/// `parseIsoToMs` (oauthUsage.ts:308): `Date.parse` of a truthy string, for
+/// the ISO 8601 forms Anthropic sends. A date-time without an offset is read
+/// as UTC here (V8 reads it as host local time); other `Date.parse` formats
+/// are `.None`.
+pub fn parse_iso_to_ms(raw: Option<Js>) -> Option<f64> {
+    let .Some(s) = Js.str_of(raw) else { return .None }
+    if s.is_empty() {
+        return .None
+    }
+    parse_iso_ms(s)
+}
+
+priv fn digits_at(s: str, at: u64, n: u64) -> Option<i64> {
+    if at + n > s.len() {
+        return .None
+    }
+    let v: i64 = 0
+    for i in at..at + n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    .Some(v)
+}
+
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = (if yy >= 0 { yy } else { yy - 399 }) / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// V8's `Date.parse` (which accepts any day up to 31 and rolls it over,
+/// as it does `24:00`) for `YYYY-MM-DD` and `YYYY-MM-DDTHH:mm[:ss[.sss…]][Z|±HH:mm]`.
+pub fn parse_iso_ms(s: str) -> Option<f64> {
+    let .Some(y) = digits_at(s, 0, 4) else { return .None }
+    if s.len() < 10 || s.byte(4) != '-' || s.byte(7) != '-' {
+        return .None
+    }
+    let .Some(mo) = digits_at(s, 5, 2) else { return .None }
+    let .Some(d) = digits_at(s, 8, 2) else { return .None }
+    if mo < 1 || mo > 12 || d < 1 || d > 31 {
+        return .None
+    }
+    let day_ms = days_from_civil(y, mo, d).to_f64() * 86400000.0
+    if s.len() == 10 {
+        return .Some(day_ms)
+    }
+    if s.byte(10) != 'T' && s.byte(10) != 't' {
+        return .None
+    }
+    let .Some(h) = digits_at(s, 11, 2) else { return .None }
+    if s.len() < 16 || s.byte(13) != ':' {
+        return .None
+    }
+    let .Some(mi) = digits_at(s, 14, 2) else { return .None }
+    let at: u64 = 16
+    let sec: i64 = 0
+    let ms: i64 = 0
+    if at < s.len() && s.byte(at) == ':' {
+        let .Some(sv) = digits_at(s, at + 1, 2) else { return .None }
+        sec = sv
+        at += 3
+        if at < s.len() && s.byte(at) == '.' {
+            at += 1
+            let start = at
+            while at < s.len() && s.byte(at) >= '0' && s.byte(at) <= '9' {
+                if at - start < 3 {
+                    ms = ms * 10 + (s.byte(at) - '0').to_i64()
+                }
+                at += 1
+            }
+            if at == start {
+                return .None
+            }
+            let got = at - start
+            if got == 1 { ms *= 100 } else if got == 2 { ms *= 10 }
+        }
+    }
+    if h > 24 || mi > 59 || sec > 59 || (h == 24 && (mi > 0 || sec > 0 || ms > 0)) {
+        return .None
+    }
+    let offset_ms: i64 = 0
+    if at < s.len() {
+        let c = s.byte(at)
+        if (c == 'Z' || c == 'z') && at + 1 == s.len() {
+            offset_ms = 0
+        } else if (c == '+' || c == '-') && at + 6 == s.len() && s.byte(at + 3) == ':' {
+            let .Some(oh) = digits_at(s, at + 1, 2) else { return .None }
+            let .Some(om) = digits_at(s, at + 4, 2) else { return .None }
+            if oh > 23 || om > 59 {
+                return .None
+            }
+            offset_ms = (oh * 60 + om) * 60000
+            if c == '+' {
+                offset_ms = 0 - offset_ms
+            }
+        } else {
+            return .None
+        }
+    }
+    let t = day_ms + ((h * 3600 + mi * 60 + sec) * 1000 + ms + offset_ms).to_f64()
+    .Some(t)
+}
+
+/// `modelScopedWindowType` (oauthUsage.ts:379): `seven_day_<slug>` for a
+/// `weekly_scoped` limit naming a model.
+pub fn model_scoped_window_type(limit: Js) -> Option<str> {
+    if Js.str_of(Js.get(limit, "kind")) != .Some("weekly_scoped") {
+        return .None
+    }
+    let model: Js = match Js.get(limit, "scope") {
+        .Some(scope) => Js.get(scope, "model") ?? .Null,
+        .None => .Null,
+    }
+    let display = blood_meridian.config.js_trim(Js.str_of(Js.get(model, "display_name")) ?? "")
+    let name = if !display.is_empty() { display } else { blood_meridian.config.js_trim(Js.str_of(Js.get(model, "id")) ?? "") }
+    if name.is_empty() {
+        return .None
+    }
+    let lower = blood_meridian.config.js_lower(name)
+    let skip: u64 = 0
+    if lower.starts_with("claude") {
+        let at: u64 = 6
+        while at < lower.len() && (blood_meridian.config.is_js_space(lower.byte(at).to_u32()) || lower.byte(at) == '_' || lower.byte(at) == '-') {
+            at += 1
+        }
+        if at > 6 {
+            skip = at
+        }
+    }
+    let rest: str = lower[skip..]
+    let slug: str = ""
+    let in_run = false
+    for c in rest.chars() {
+        let keep = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if keep {
+            std.text.push_char(mut slug, c)
+            in_run = false
+        } else if !in_run {
+            slug.push("_")
+            in_run = true
+        }
+    }
+    let start: u64 = 0
+    while start < slug.len() && slug.byte(start) == '_' {
+        start += 1
+    }
+    let end = slug.len()
+    while end > start && slug.byte(end - 1) == '_' {
+        end -= 1
+    }
+    let trimmed: str = slug[start..end]
+    if trimmed.is_empty() {
+        return .None
+    }
+    .Some("seven_day_$trimmed")
+}
+
+/// `buildSnapshot` (oauthUsage.ts:394) without `bankedResets`, stamped with
+/// `fetched_at`.
+pub fn build_usage_snapshot(raw: Js, fetched_at: f64) -> UsageSnapshot {
+    let windows: Vec<UsageWindow> = []
+    for key in OAUTH_WINDOW_TYPES {
+        let .Some(w) = Js.get(raw, key) else { continue }
+        if !w.truthy() {
+            continue
+        }
+        let utilization = normalize_utilization(Js.get(w, "utilization"))
+        let resets_at = parse_iso_to_ms(Js.get(w, "resets_at"))
+        if utilization is .None && resets_at is .None {
+            continue
+        }
+        windows.push(UsageWindow { window_type: key.clone(), utilization, resets_at })
+    }
+    if Js.get(raw, "limits") is .Some(.Arr(limits)) {
+        for limit in limits {
+            let .Some(t) = model_scoped_window_type(limit) else { continue }
+            let seen = false
+            for w in windows {
+                if w.window_type == t {
+                    seen = true
+                }
+            }
+            if seen {
+                continue
+            }
+            let utilization = normalize_utilization(Js.get(limit, "percent"))
+            let resets_at = parse_iso_to_ms(Js.get(limit, "resets_at"))
+            if utilization is .None && resets_at is .None {
+                continue
+            }
+            windows.push(UsageWindow { window_type: t, utilization, resets_at })
+        }
+    }
+    let extra_usage: Option<ExtraUsageInfo> = .None
+    if Js.get(raw, "extra_usage") is .Some(extra) && extra.truthy() {
+        let exponent = extra_usage_exponent(Js.num_of(Js.get(extra, "decimal_places")))
+        extra_usage = .Some(ExtraUsageInfo {
+            is_enabled: (Js.get(extra, "is_enabled") ?? .Null).truthy(),
+            monthly_limit: minor_to_major(Js.num_of(Js.get(extra, "monthly_limit")), exponent),
+            used_credits: minor_to_major(Js.num_of(Js.get(extra, "used_credits")), exponent),
+            utilization: normalize_utilization(Js.get(extra, "utilization")),
+            currency: currency_of(Js.get(extra, "currency")),
+            exponent,
+        })
+    }
+    UsageSnapshot { windows, extra_usage, fetched_at }
+}
+
+priv fn currency_of(v: Option<Js>) -> str {
+    match v {
+        .None | .Some(.Null) => "USD",
+        .Some(.Str(s)) => s.clone(),
+        .Some(other) => js_display(other),
+    }
+}
+
+/// `extraUsageExponent` (oauthUsage.ts:365).
+pub fn extra_usage_exponent(raw: Option<f64>) -> f64 {
+    if raw is .Some(n) && n.is_finite() && n.trunc() == n && n >= 0.0 && n <= 4.0 {
+        return n
+    }
+    2.0
+}
+
+/// `minorToMajor` (oauthUsage.ts:369).
+pub fn minor_to_major(amount: Option<f64>, exponent: f64) -> f64 {
+    let .Some(a) = amount else { return 0.0 }
+    if !a.is_finite() {
+        return 0.0
+    }
+    a / std.f64.pow(10.0, exponent)
+}

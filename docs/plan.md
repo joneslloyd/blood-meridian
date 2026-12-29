@@ -36,7 +36,7 @@ Each item is done when the harness shows no differences for it:
 | J1 | Merge the four copies of the JavaScript JSON helpers (`config_js`, `messages_js`, `openai_js`, `session_json`, `errors_js`, `pricing_js`, `ui_js`, and P6a's `routing_json`) into one module. | P1c, P6a, P3. | todo |
 | P4 | `/v1/messages` (Anthropic), streaming and non-streaming. | P1, P1c, P2, P3, T1, H1. | todo |
 | P5 | OpenAI-compatible endpoints (`/v1/chat/completions`, Responses). | P4. | todo |
-| P6a | Profiles, routing, and rate-limit state as pure logic and file formats; login, token refresh, and usage calls excluded. | C1. | running |
+| P6a | Profiles, routing, and rate-limit state as pure logic and file formats; login, token refresh, and usage calls excluded. | C1. | done |
 | P6 | Profiles, auth, and routing: login, token refresh, usage polling, and wiring into requests. | P4, P6a. | todo |
 | T4a | Telemetry data, pricing, and the telemetry JSON and `/metrics` APIs, as pure logic. | C1. | done |
 | T4b | Server-rendered dashboard pages, as pure rendering. | C1. | done |

@@ -1,0 +1,558 @@
+namespace blood_meridian.routing
+
+// Cooldowns, per-model weekly buckets, the weekly reserve and Extra Usage
+// ordering (src/proxy/routing.ts:733-1137), plus the server's pure wrappers
+// that read them (src/proxy/server.ts:1954-2062).
+
+/// `WEEKLY_RESERVE_WINDOW` (routing.ts:886).
+pub const WEEKLY_RESERVE_WINDOW: str = "seven_day"
+
+/// `WEEKLY_RESERVE_UNKNOWN_RESET_MAX_AGE_MS` (routing.ts:889).
+pub const WEEKLY_RESERVE_UNKNOWN_RESET_MAX_AGE_MS: f64 = 3600000.0
+
+/// `PRIORITY_DEFAULT_COOLDOWN_MS` (server.ts): ten minutes.
+pub const PRIORITY_DEFAULT_COOLDOWN_MS: f64 = 600000.0
+
+/// `cooldownCapMs(type)` (routing.ts:771): 6 hours for `five_hour`, 8 days
+/// for `seven_day`.
+pub fn cooldown_cap_ms(window_type: str) -> f64 {
+    if window_type == "five_hour" {
+        return 21600000.0
+    }
+    691200000.0
+}
+
+/// `CooldownWindow` (routing.ts:776).
+@derive(Eq, Show)
+pub struct CooldownWindow {
+    pub window_type: str
+    pub resets_at: Option<f64>
+    pub exhausted: bool
+}
+
+priv fn exhausted_reset(windows: [CooldownWindow], t: str, now: f64) -> Option<f64> {
+    for w in windows {
+        if w.window_type == t && w.exhausted && (w.resets_at ?? 0.0) > now {
+            return w.resets_at
+        }
+    }
+    .None
+}
+
+/// `findCooldownReset` (routing.ts:816): the capped reset of the longest
+/// exhausted account-wide window (`seven_day` before `five_hour`).
+pub fn find_cooldown_reset(windows: [CooldownWindow], now: f64) -> Option<f64> {
+    for t in ["seven_day", "five_hour"] {
+        if exhausted_reset(windows, t, now) is .Some(r) && r != 0.0 {
+            return .Some(r.min(now + cooldown_cap_ms(t)))
+        }
+    }
+    .None
+}
+
+/// `resolveCooldownUntil` (routing.ts:798).
+pub fn resolve_cooldown_until(windows: [CooldownWindow], now: f64, default_ms: f64) -> f64 {
+    find_cooldown_reset(windows, now) ?? now + default_ms
+}
+
+/// `perModelBucketFamily` (routing.ts:840).
+pub fn per_model_bucket_family(bucket: Option<str>) -> Option<blood_meridian.models.ClaudeModelFamily> {
+    let .Some(b) = bucket else { return .None }
+    if b == "seven_day_opus" { return .Some(.Opus) }
+    if b == "seven_day_sonnet" { return .Some(.Sonnet) }
+    if b == "seven_day_fable" { return .Some(.Fable) }
+    .None
+}
+
+/// The parts of a `LimitDiagnosis` (limitDetection.ts:42) that routing reads.
+@derive(Eq, Show)
+pub struct LimitDiagnosisFacts {
+    pub bucket: Option<str>
+    pub reported: bool
+    pub resets_at: Option<f64>
+}
+
+/// `perModelRefusalFamily` (routing.ts:855): only a bucket Anthropic named,
+/// and only for the refused request's own family.
+pub fn per_model_refusal_family(diagnosis: Option<LimitDiagnosisFacts>, request_family: blood_meridian.models.ClaudeModelFamily) -> Option<blood_meridian.models.ClaudeModelFamily> {
+    let .Some(d) = diagnosis else { return .None }
+    if !d.reported {
+        return .None
+    }
+    let .Some(f) = per_model_bucket_family(d.bucket) else { return .None }
+    if f == request_family { .Some(f) } else { .None }
+}
+
+/// `findModelCooldownReset` (routing.ts:869).
+pub fn find_model_cooldown_reset(bucket: str, named_reset: Option<f64>, windows: [CooldownWindow], now: f64) -> Option<f64> {
+    let cap = now + cooldown_cap_ms("seven_day")
+    if named_reset is .Some(n) && n != 0.0 && n > now {
+        return .Some(n.min(cap))
+    }
+    if exhausted_reset(windows, bucket, now) is .Some(r) && r != 0.0 {
+        return .Some(r.min(cap))
+    }
+    .None
+}
+
+/// The windows the cooldown resolvers read from one profile's SDK entries
+/// (`profileCooldownWindows`, server.ts:2010).
+pub fn profile_cooldown_windows(entries: [RateLimitEntry]) -> Vec<CooldownWindow> {
+    let out: Vec<CooldownWindow> = []
+    for e in entries {
+        out.push(CooldownWindow {
+            window_type: e.rate_limit_type() ?? "",
+            resets_at: e.resets_at(),
+            exhausted: e.status() == .Some("rejected") || (e.utilization() ?? 0.0) >= 1.0,
+        })
+    }
+    out
+}
+
+/// `priorityCooldownDecision` result (server.ts:2020).
+@derive(Eq, Show)
+pub struct CooldownDecision {
+    pub until: f64
+    pub buckets: Vec<str>
+}
+
+/// `priorityCooldownDecision` (server.ts:2020): Anthropic's named
+/// `five_hour` reset, then the profile's own exhausted windows, then the
+/// ten-minute default. `spent` is the profile's last refusal diagnosis.
+pub fn priority_cooldown_decision(spent: Option<LimitDiagnosisFacts>, entries: [RateLimitEntry], now: f64) -> CooldownDecision {
+    if spent is .Some(d) && d.reported && d.bucket == .Some("five_hour") && (d.resets_at ?? 0.0) > now {
+        if d.resets_at is .Some(r) {
+            return CooldownDecision { until: r.min(now + cooldown_cap_ms("five_hour")), buckets: ["five_hour"] }
+        }
+    }
+    let windows = profile_cooldown_windows(entries)
+    if find_cooldown_reset(windows, now) is .Some(reset) {
+        let buckets: Vec<str> = []
+        for w in windows {
+            if (w.window_type == "seven_day" || w.window_type == "five_hour") && w.exhausted && (w.resets_at ?? 0.0) > now {
+                buckets.push(w.window_type.clone())
+            }
+        }
+        return CooldownDecision { until: reset, buckets }
+    }
+    let buckets: Vec<str> = []
+    if spent is .Some(d) && d.reported && d.bucket is .Some(b) && !b.is_empty() {
+        buckets.push(b.clone())
+    }
+    CooldownDecision { until: now + PRIORITY_DEFAULT_COOLDOWN_MS, buckets }
+}
+
+/// `observedResetAtMs` (server.ts:2052): when the account's own windows say
+/// it frees up, for `Retry-After`.
+pub fn observed_reset_at_ms(spent: Option<LimitDiagnosisFacts>, entries: [RateLimitEntry], now: f64) -> Option<f64> {
+    if spent is .Some(d) && d.reported && d.bucket == .Some("five_hour") && (d.resets_at ?? 0.0) > now {
+        return d.resets_at
+    }
+    find_cooldown_reset(profile_cooldown_windows(entries), now)
+}
+
+/// `WeeklyUsageReading` (routing.ts:892).
+@derive(Copy, Eq, Show)
+pub struct WeeklyUsageReading {
+    pub utilization: Option<f64>
+    pub resets_at: Option<f64>
+    pub observed_at: f64
+}
+
+/// `WeeklyReserveHold` (routing.ts:901).
+@derive(Copy, Eq, Show)
+pub struct WeeklyReserveHold {
+    pub utilization: f64
+    pub until: Option<f64>
+}
+
+/// `weeklyUsageReadings` (server.ts:1955): the SDK's `seven_day` entry,
+/// then the cached OAuth snapshot's `seven_day` window. Never fetches.
+pub fn weekly_usage_readings(sdk_seven_day: Option<RateLimitEntry>, oauth: Option<UsageSnapshot>) -> Vec<WeeklyUsageReading> {
+    let out: Vec<WeeklyUsageReading> = []
+    if sdk_seven_day is .Some(e) {
+        out.push(WeeklyUsageReading { utilization: e.utilization(), resets_at: e.resets_at(), observed_at: e.observed_at })
+    }
+    if oauth is .Some(o) {
+        for w in o.windows {
+            if w.window_type == WEEKLY_RESERVE_WINDOW {
+                out.push(WeeklyUsageReading { utilization: w.utilization, resets_at: w.resets_at, observed_at: o.fetched_at })
+                break
+            }
+        }
+    }
+    out
+}
+
+/// `weeklyReserveHold` (routing.ts:945): the newest reading that still
+/// describes the current window decides.
+pub fn weekly_reserve_hold(reserve_percent: f64, readings: [WeeklyUsageReading], now: f64) -> Option<WeeklyReserveHold> {
+    let newest: Option<WeeklyUsageReading> = .None
+    for r in readings {
+        let .Some(u) = r.utilization else { continue }
+        if u.is_nan() || u.is_infinite() {
+            continue
+        }
+        if r.resets_at is .Some(reset) {
+            if reset <= now {
+                continue
+            }
+        } else if now - r.observed_at > WEEKLY_RESERVE_UNKNOWN_RESET_MAX_AGE_MS {
+            continue
+        }
+        let newer = match newest {
+            .None => true,
+            .Some(n) => r.observed_at > n.observed_at,
+        }
+        if newer {
+            newest = .Some(r)
+        }
+    }
+    let .Some(n) = newest else { return .None }
+    let .Some(u) = n.utilization else { return .None }
+    if u < 1.0 - reserve_percent / 100.0 {
+        return .None
+    }
+    .Some(WeeklyReserveHold { utilization: u, until: n.resets_at })
+}
+
+/// `weeklyReserveHolds` (routing.ts:970): holds in `ids` order.
+pub fn weekly_reserve_holds(ids: [str], reserves: [(str, f64)], readings_for: str -> Vec<WeeklyUsageReading>, now: f64) -> Vec<(str, WeeklyReserveHold)> {
+    let holds: Vec<(str, WeeklyReserveHold)> = []
+    if reserves.len() == 0 {
+        return holds
+    }
+    for id in ids {
+        let pct: Option<f64> = .None
+        for r in reserves {
+            if r.0 == id {
+                pct = .Some(r.1)
+            }
+        }
+        let .Some(p) = pct else { continue }
+        if weekly_reserve_hold(p, readings_for(id), now) is .Some(h) {
+            let placed = false
+            for e in mut holds {
+                if e.0 == id {
+                    e.1 = h.clone()
+                    placed = true
+                }
+            }
+            if !placed {
+                holds.push((id.clone(), h))
+            }
+        }
+    }
+    holds
+}
+
+/// `WeeklyReserveEvent` (routing.ts:987).
+@derive(Eq, Show)
+pub enum WeeklyReserveEvent {
+    Held { profile: str, utilization: f64, until: Option<f64> }
+    Released(str)
+    Invalid(Vec<str>)
+    UnknownIds(Vec<str>)
+}
+
+/// The event name each variant logs under.
+pub fn WeeklyReserveEvent.name(e: WeeklyReserveEvent) -> str {
+    match e {
+        .Held { .. } => "priority.weekly_reserve_held",
+        .Released(_) => "priority.weekly_reserve_released",
+        .Invalid(_) => "priority.weekly_reserve_invalid",
+        .UnknownIds(_) => "priority.weekly_reserve_unknown_ids",
+    }
+}
+
+/// The event's `data` as `claudeLog` receives it.
+pub fn WeeklyReserveEvent.data(e: WeeklyReserveEvent) -> Js {
+    match e {
+        .Held { profile, utilization, until } => {
+            let fields: Vec<(str, Js)> = [("profile", .Str(profile.clone())), ("utilization", .Num(utilization))]
+            if until is .Some(u) {
+                fields.push(("until", .Num(u)))
+            }
+            .Obj(fields)
+        },
+        .Released(p) => .Obj([("profile", .Str(p.clone()))]),
+        .Invalid(xs) => .Obj([("invalid", str_list(xs))]),
+        .UnknownIds(xs) => .Obj([("unknown", str_list(xs))]),
+    }
+}
+
+pub fn str_list(xs: [str]) -> Js {
+    let out: Vec<Js> = []
+    for x in xs {
+        out.push(.Str(x.clone()))
+    }
+    .Arr(out)
+}
+
+/// `WeeklyReserveTracker` (routing.ts:997): which profiles are held, and
+/// which configuration problems have been reported.
+@derive(Eq, Show)
+pub struct WeeklyReserveTracker {
+    pub held: Vec<str>
+    pub last_invalid: str
+    pub last_unknown: str
+}
+
+pub fn WeeklyReserveTracker.new() -> WeeklyReserveTracker {
+    WeeklyReserveTracker { held: [], last_invalid: "", last_unknown: "" }
+}
+
+/// `evaluate` result.
+@derive(Eq, Show)
+pub struct WeeklyReserveEvaluation {
+    pub holds: Vec<(str, WeeklyReserveHold)>
+    pub events: Vec<WeeklyReserveEvent>
+}
+
+pub fn WeeklyReserveEvaluation.is_held(e: WeeklyReserveEvaluation, id: str) -> bool {
+    for h in e.holds {
+        if h.0 == id {
+            return true
+        }
+    }
+    false
+}
+
+/// `evaluate(input)` (routing.ts:1002): holds for `ids`, plus one event per
+/// transition and per distinct configuration problem.
+pub fn WeeklyReserveTracker.evaluate(mut t: WeeklyReserveTracker, ids: [str], known_ids: [str], parsed: blood_meridian.config.WeeklyReserves, readings_for: str -> Vec<WeeklyUsageReading>, now: f64) -> WeeklyReserveEvaluation {
+    let events: Vec<WeeklyReserveEvent> = []
+    let invalid_key = std.text.join(parsed.invalid, ",")
+    if !invalid_key.is_empty() && invalid_key != t.last_invalid {
+        events.push(.Invalid(parsed.invalid.clone()))
+    }
+    t.last_invalid = invalid_key
+    let unknown: Vec<str> = []
+    for r in parsed.reserves {
+        if !has(known_ids, r.0) {
+            unknown.push(r.0.clone())
+        }
+    }
+    let unknown_key = std.text.join(unknown, ",")
+    if !unknown_key.is_empty() && unknown_key != t.last_unknown {
+        events.push(.UnknownIds(unknown.clone()))
+    }
+    t.last_unknown = unknown_key
+    let holds = weekly_reserve_holds(ids, parsed.reserves, readings_for, now)
+    for h in holds {
+        if t.held.contains(h.0) {
+            continue
+        }
+        t.held.push(h.0.clone())
+        events.push(.Held { profile: h.0.clone(), utilization: h.1.utilization, until: h.1.until })
+    }
+    for id in ids {
+        let is_held = false
+        for h in holds {
+            if h.0 == id {
+                is_held = true
+            }
+        }
+        if is_held || !t.held.contains(id) {
+            continue
+        }
+        let kept: Vec<str> = []
+        for x in t.held {
+            if x != id {
+                kept.push(x.clone())
+            }
+        }
+        t.held = kept
+        events.push(.Released(id.clone()))
+    }
+    WeeklyReserveEvaluation { holds, events }
+}
+
+/// What has been observed about one account (`ExtraUsageEvidence`,
+/// routing.ts:1066): its SDK entries and the cached OAuth snapshot.
+@derive(Eq, Show)
+pub struct ExtraUsageEvidence {
+    pub sdk: Vec<RateLimitEntry>
+    pub oauth: Option<UsageSnapshot>
+}
+
+priv fn is_sdk_account_bucket(t: str) -> bool {
+    t == "five_hour" || t == "seven_day" || t == "default" || t == "overage"
+}
+
+/// `drawsExtraUsage` (routing.ts:1086): the newest observation decides.
+pub fn draws_extra_usage(evidence: ExtraUsageEvidence, now: f64) -> bool {
+    let newest: Option<(f64, bool)> = .None
+    for e in evidence.sdk {
+        let .Some(drawing) = e.is_using_overage() else { continue }
+        if e.rate_limit_type() is .Some(t) && !is_sdk_account_bucket(t) {
+            continue
+        }
+        let live = match e.resets_at() {
+            .Some(r) => r > now,
+            .None => now - e.observed_at <= WEEKLY_RESERVE_UNKNOWN_RESET_MAX_AGE_MS,
+        }
+        if live {
+            let newer = match newest {
+                .None => true,
+                .Some(n) => e.observed_at > n.0,
+            }
+            if newer {
+                newest = .Some((e.observed_at, drawing))
+            }
+        }
+    }
+    if evidence.oauth is .Some(o) {
+        let spent = false
+        for w in o.windows {
+            if (w.window_type == "five_hour" || w.window_type == "seven_day") && (w.utilization ?? 0.0) >= 1.0 && w.utilization is .Some(_) && (w.resets_at ?? 0.0) > now && w.resets_at is .Some(_) {
+                spent = true
+            }
+        }
+        let newer = match newest {
+            .None => true,
+            .Some(n) => o.fetched_at > n.0,
+        }
+        if newer {
+            newest = .Some((o.fetched_at, spent))
+        }
+    }
+    match newest {
+        .Some(n) => n.1,
+        .None => false,
+    }
+}
+
+/// `ExtraUsageOrder` (routing.ts:1109).
+@derive(Eq, Show)
+pub struct ExtraUsageOrder {
+    pub order: Vec<str>
+    pub last_resort: Vec<str>
+    pub refused: bool
+}
+
+/// `orderForExtraUsage` (routing.ts:1123).
+pub fn order_for_extra_usage(order: [str], policy: blood_meridian.config.ExtraUsagePolicy, drawing: str -> bool, available: str -> bool) -> ExtraUsageOrder {
+    let all: Vec<str> = []
+    for id in order {
+        all.push(id.clone())
+    }
+    let on_extra: Vec<str> = []
+    if !(policy is .Immediately) {
+        for id in order {
+            if drawing(id) {
+                on_extra.push(id.clone())
+            }
+        }
+    }
+    if on_extra.is_empty() {
+        return ExtraUsageOrder { order: all, last_resort: [], refused: false }
+    }
+    let on_plan: Vec<str> = []
+    for id in order {
+        if !on_extra.contains(id) {
+            on_plan.push(id.clone())
+        }
+    }
+    if policy is .Never {
+        let refused = on_plan.is_empty()
+        return ExtraUsageOrder { order: if refused { all } else { on_plan }, last_resort: [], refused }
+    }
+    let any_available = for id in on_plan {
+        if available(id) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_available {
+        return ExtraUsageOrder { order: all, last_resort: [], refused: false }
+    }
+    let joined = on_plan.clone()
+    for id in on_extra {
+        joined.push(id.clone())
+    }
+    ExtraUsageOrder { order: joined, last_resort: dedupe_ids(on_extra), refused: false }
+}
+
+priv fn dedupe_ids(ids: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids {
+        if !out.contains(id) {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+/// `earliestPlanReset` (server.ts:1978): the earliest future reset among the
+/// pool's observed plan windows, from SDK entries and cached snapshots.
+pub fn earliest_plan_reset(ids: [str], entries_for: str -> Vec<RateLimitEntry>, oauth_for: str -> Option<UsageSnapshot>, now: f64) -> Option<f64> {
+    let best: Option<f64> = .None
+    for id in ids {
+        let resets: Vec<Option<f64>> = []
+        for e in entries_for(id) {
+            if e.rate_limit_type() is .Some(t) && (t == "five_hour" || t == "seven_day") {
+                resets.push(e.resets_at())
+            }
+        }
+        if oauth_for(id) is .Some(o) {
+            for w in o.windows {
+                if w.window_type == "five_hour" || w.window_type == "seven_day" {
+                    resets.push(w.resets_at)
+                }
+            }
+        }
+        for r in resets {
+            if r is .Some(t) && t > now {
+                best = .Some(match best {
+                    .Some(b) => b.min(t),
+                    .None => t,
+                })
+            }
+        }
+    }
+    best
+}
+
+/// The `priority.extra_usage_last_resort` log key (server.ts:1989): the set
+/// of accounts sorted and comma-joined; logged only when it changes.
+pub fn extra_usage_last_resort_key(ids: [str]) -> str {
+    let sorted: Vec<str> = []
+    for id in ids {
+        sorted.push(id.clone())
+    }
+    sorted.sort_by { a, b => js_compare(a, b) }
+    std.text.join(sorted, ",")
+}
+
+/// `Array.prototype.sort`'s default order for strings: UTF-16 code units.
+pub fn js_compare(a: str, b: str) -> Ordering {
+    let ua = utf16_units(a)
+    let ub = utf16_units(b)
+    let n = if ua.len() < ub.len() { ua.len() } else { ub.len() }
+    for i in 0..n {
+        if ua[i] != ub[i] {
+            return ua[i].cmp(ub[i])
+        }
+    }
+    ua.len().cmp(ub.len())
+}
+
+priv fn utf16_units(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        if c >= 0x10000 {
+            let v = c - 0x10000
+            out.push(0xD800 + (v >> 10))
+            out.push(0xDC00 + (v & 0x3FF))
+        } else {
+            out.push(c)
+        }
+        at += d.len
+    }
+    out
+}

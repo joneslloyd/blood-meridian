@@ -1,0 +1,106 @@
+namespace blood_meridian.routing
+
+priv fn body(json: str) -> Js {
+    js_parse(json) ?? .Null
+}
+
+test "parseFollowTarget (follow-active.test.ts:62-90)" {
+    assert parse_follow_target(.None) == .Off
+    assert parse_follow_target(.Some("")) == .Off
+    assert parse_follow_target(.Some("   ")) == .Off
+    assert parse_follow_target(.Some("http://127.0.0.1:3456")) == .On("http://127.0.0.1:3456")
+    assert parse_follow_target(.Some("http://127.0.0.1:3456/")) == .On("http://127.0.0.1:3456")
+    assert parse_follow_target(.Some("http://127.0.0.1:3456/profiles/list")) == .On("http://127.0.0.1:3456")
+    assert parse_follow_target(.Some("127.0.0.1:3456")) == .On("http://127.0.0.1:3456")
+    assert parse_follow_target(.Some("meridian.internal:8080")) == .On("http://meridian.internal:8080")
+    assert parse_follow_target(.Some("https://meridian.example.com")) == .On("https://meridian.example.com")
+    assert parse_follow_target(.Some("ftp://host:21")) == .Invalid { raw: "ftp://host:21", message: "unsupported scheme \"ftp:\"" }
+    assert parse_follow_target(.Some("http://")) is .Invalid { .. }
+    assert parse_follow_target(.Some("HTTP://User:pw@Example.COM:80/x")) == .On("http://example.com")
+}
+
+test "isSelfTarget (follow-active.test.ts:94-115)" {
+    assert is_self_target("http://127.0.0.1:3456", "127.0.0.1", 3456)
+    assert is_self_target("http://localhost:3456", "127.0.0.1", 3456)
+    assert is_self_target("http://127.0.0.1:3456", "localhost", 3456)
+    assert is_self_target("http://[::1]:3456", "127.0.0.1", 3456)
+    assert !is_self_target("http://127.0.0.1:3456", "127.0.0.1", 3458)
+    assert !is_self_target("http://10.0.0.5:3456", "127.0.0.1", 3456)
+    assert is_self_target("https://localhost", "127.0.0.1", 443)
+    assert is_self_target("http://localhost", "127.0.0.1", 80)
+}
+
+test "readActiveProfile (follow-active.test.ts:119-132)" {
+    assert read_active_profile(body("{\"activeProfile\":\"work\"}")) == .Some("work")
+    assert read_active_profile(body("{\"activeProfile\":\"  work  \"}")) == .Some("work")
+    assert read_active_profile(.Null) == .None
+    assert read_active_profile(.Str("<html>502 Bad Gateway</html>")) == .None
+    assert read_active_profile(body("{}")) == .None
+    assert read_active_profile(body("{\"activeProfile\":42}")) == .None
+    assert read_active_profile(body("{\"activeProfile\":null}")) == .None
+    assert read_active_profile(body("{\"activeProfile\":\"\"}")) == .None
+    let long: str = ""
+    for _ in 0..500 {
+        long.push("x")
+    }
+    assert read_active_profile(.Obj([("activeProfile", .Str(long))])) == .None
+}
+
+test "decideFollowedProfile (follow-active.test.ts:135-174)" {
+    let now: f64 = 1000000.0
+    let good: Option<(str, f64)> = .Some(("work", now))
+    let st = FollowState { last_good: good }
+    let both: Vec<str> = ["personal", "work"]
+    assert decide_followed_profile(st, both, now, FOLLOW_STALE_AFTER_MS) == .Follow { profile_id: "work", stale: false }
+    assert decide_followed_profile(FollowState {}, both, now, FOLLOW_STALE_AFTER_MS) == .NoValue
+    assert decide_followed_profile(st, ["personal"], now, FOLLOW_STALE_AFTER_MS) == .UnknownProfile("work")
+    let aged: Option<(str, f64)> = .Some(("work", now - FOLLOW_STALE_AFTER_MS))
+    let old = FollowState { last_good: aged }
+    assert decide_followed_profile(old, ["work"], now, FOLLOW_STALE_AFTER_MS) == .Follow { profile_id: "work", stale: true }
+}
+
+test "readFollowedRoster (follow-active.test.ts:373-413)" {
+    assert read_followed_roster(.Null) == .None
+    assert read_followed_roster(body("{}")) == .None
+    assert read_followed_roster(body("{\"profiles\":\"nope\"}")) == .None
+    assert read_followed_roster(body("{\"profiles\":[{\"id\":\"personal\"},{\"id\":\"work\"}]}")) == .None
+    let r = read_followed_roster(body("{\"profiles\":[{\"id\":\"personal\",\"credentialDir\":\"/c/personal\"},{\"id\":\"api-only\",\"credentialDir\":null},{\"id\":\"work\",\"credentialDir\":\"/c/work\"}]}"))
+    assert r == .Some(FollowedRoster { adoptable: [FollowedProfile { id: "personal", credential_dir: "/c/personal" }, FollowedProfile { id: "work", credential_dir: "/c/work" }], unadoptable: ["api-only"] })
+    assert read_followed_roster(body("{\"profiles\":[{\"id\":\"api-only\",\"credentialDir\":null}]}")) == .Some(FollowedRoster { adoptable: [], unadoptable: ["api-only"] })
+    let long: str = "/"
+    for _ in 0..5000 {
+        long.push("x")
+    }
+    let g = read_followed_roster(.Obj([("profiles", .Arr([
+        .Obj([("id", .Str("ok")), ("credentialDir", .Str("/c/ok"))]),
+        .Obj([("id", .Num(7.0)), ("credentialDir", .Str("/c/seven"))]),
+        .Obj([("id", .Str("   ")), ("credentialDir", .Str("/c/blank"))]),
+        .Obj([("id", .Str("overlong")), ("credentialDir", .Str(long))]),
+        .Str("not an object"),
+    ]))]))
+    assert g == .Some(FollowedRoster { adoptable: [FollowedProfile { id: "ok", credential_dir: "/c/ok" }], unadoptable: ["overlong"] })
+}
+
+test "resolveActiveProfileId warns once per unknown followed value (profiles.ts:184)" {
+    let warned: Option<str> = .None
+    let a = resolve_active_profile_id(.Some("personal"), .Some(.UnknownProfile("gone")), mut warned)
+    assert a.active == .Some("personal") && a.warning is .Some(_)
+    assert resolve_active_profile_id(.Some("personal"), .Some(.UnknownProfile("gone")), mut warned).warning == .None
+    assert resolve_active_profile_id(.Some("personal"), .Some(.Follow { profile_id: "work", stale: true }), mut warned).active == .Some("work")
+    assert warned == .None
+    assert resolve_active_profile_id(.Some("personal"), .None, mut warned).active == .Some("personal")
+}
+
+test "followStatus and roster change lines (followActive.ts:229, 393)" {
+    let roster = FollowedRoster { adoptable: [FollowedProfile { id: "work", credential_dir: "/c/work" }], unadoptable: ["api-only"] }
+    let g: Option<(str, f64)> = .Some(("work", 5.0))
+    let lr: Option<(FollowedRoster, f64)> = .Some((roster.clone(), 5.0))
+    let le: Option<(str, f64)> = .Some(("HTTP 401", 6.0))
+    let st = FollowState { last_good: g, last_roster: lr, last_error: le }
+    assert js_stringify(follow_status_js("http://h:1", st, ["work"], 6.0), 0) == "{\"url\":\"http://h:1\",\"activeProfile\":\"work\",\"followedValue\":\"work\",\"reason\":null,\"stale\":false,\"lastSyncedAt\":5,\"lastError\":\"HTTP 401\",\"adoptedProfiles\":[\"work\"],\"unadoptableProfiles\":[\"api-only\"],\"rosterSyncedAt\":5}"
+    let lines = roster_change_lines(.None, roster, "http://h:1")
+    assert lines.len() == 2
+    assert lines[0] == "[PROXY] Profiles from http://h:1: now serving 1; added work."
+    let moved = FollowedRoster { adoptable: [FollowedProfile { id: "work", credential_dir: "/d/work" }], unadoptable: ["api-only"] }
+    assert roster_change_lines(.Some(roster), moved, "u") == ["[PROXY] Profiles from u: now serving 1; relocated work."]
+}

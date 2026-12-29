@@ -1,0 +1,138 @@
+namespace blood_meridian.routing
+
+priv const LH: f64 = 3600000.0
+priv const LD: f64 = 86400000.0
+priv const LT0: f64 = 1790000000000.0
+
+priv fn old_id() -> Option<str> { refresh_token_id(.Some("rt-old")) }
+priv fn new_id() -> Option<str> { refresh_token_id(.Some("rt-new")) }
+
+priv fn kinds(events: [Js]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events {
+        out.push(Js.str_of(Js.get(e, "kind")) ?? "")
+    }
+    out
+}
+
+/// `refusedGrant` (auth-lifecycle.test.ts:57).
+priv fn refused_grant(deadline: f64) -> AuthRecord {
+    let r = apply_login(.None, LT0 - LD, .Some(deadline), old_id()).record
+    let s = apply_refresh_succeeded(.Some(r), LT0 - LH, .Some(deadline), old_id()).record
+    apply_refresh_rejected(.Some(s), LT0 - 1000.0, .Some("invalid_grant"), old_id()).record
+}
+
+priv fn rec(json: str) -> AuthRecord {
+    let all = read_auth_lifecycles(js_parse("{\"k\":$json}") ?? .Null)
+    if all.len() == 1 { all[0].1.clone() } else { AuthRecord.empty() }
+}
+
+test "applyLogin (auth-lifecycle.test.ts:64-80)" {
+    let u = apply_login(.None, LT0, .Some(LT0 + 30.0 * LD), new_id())
+    assert u.record.num("authObtainedAt") == .Some(LT0)
+    assert u.record.text("authObtainedVia") == .Some("login")
+    assert u.record.text("refreshTokenId") == new_id()
+    assert kinds(u.events) == ["login"]
+    let again = apply_login(.Some(refused_grant(LT0 + 29.0 * LD)), LT0, .None, new_id()).record
+    assert again.num("lastRefreshAt") == .None && again.num("firstUnauthedAt") == .None && again.num("refreshTokenExpiresAt") == .None
+    assert kinds(again.events()) == ["login", "logged_out", "login"]
+}
+
+test "applyObservation (auth-lifecycle.test.ts:82-157)" {
+    let g = refused_grant(LT0 + 29.0 * LD)
+    assert !apply_observation(.Some(g.clone()), LT0, .Unknown, .None, .None).changed
+    let start = rec("{\"refreshTokenExpiresAt\":${LT0 + 20.0 * LD},\"refreshTokenId\":\"${old_id() ?? ""}\"}")
+    assert !apply_observation(.Some(start), LT0, .Present, .Some(LT0 + 20.0 * LD - 700.0), old_id()).changed
+    let first = apply_observation(.None, LT0, .Absent, .None, .None)
+    assert first.record.text("unauthedReason") == .Some("credentials_cleared")
+    assert !apply_observation(.Some(first.record.clone()), LT0 + 10000.0, .Absent, .None, .None).changed
+    let still = apply_observation(.Some(g.clone()), LT0, .Present, .Some(LT0 + 29.0 * LD), old_id())
+    assert !still.changed && still.record.text("unauthedReason") == .Some("refresh_rejected")
+    for d in [LT0 + 28.0 * LD, LT0 + 30.0 * LD, LT0 + 29.0 * LD + 600000.0] {
+        let n = apply_observation(.Some(g.clone()), LT0, .Present, .Some(d), new_id())
+        assert kinds(n.events) == ["new_grant"]
+        assert n.record.num("authObtainedAt") == .Some(LT0) && n.record.text("authObtainedVia") == .Some("observed")
+        assert n.record.num("firstUnauthedAt") == .None && n.record.num("lastRefreshAt") == .None
+    }
+    let rot = apply_observation(.Some(g.clone()), LT0, .Present, .Some(LT0 + 29.0 * LD + 1000.0), new_id())
+    assert kinds(rot.events) == ["recovered"]
+    assert rot.record.num("authObtainedAt") == .Some(LT0 - LD) && rot.record.text("refreshTokenId") == new_id()
+    let rep = apply_observation(.Some(g.clone()), LT0, .Present, .None, new_id())
+    assert kinds(rep.events) == ["credential_replaced"]
+    assert rep.record.num("authObtainedAt") == .None && rep.record.text("refreshTokenId") == new_id()
+    let legacy = rec("{\"authObtainedAt\":${LT0 - LD},\"authObtainedVia\":\"login\",\"refreshTokenExpiresAt\":${LT0 + 29.0 * LD},\"firstUnauthedAt\":${LT0 - 1000.0},\"unauthedReason\":\"refresh_rejected\"}")
+    let lr = apply_observation(.Some(legacy), LT0, .Present, .Some(LT0 + 28.0 * LD), new_id())
+    assert kinds(lr.events) == ["credential_replaced"] && lr.record.num("firstUnauthedAt") == .None
+    let login = apply_login(.None, LT0 - LD, .Some(LT0 + 29.0 * LD), old_id()).record
+    let moved = apply_observation(.Some(login), LT0, .Present, .Some(LT0 + 20.0 * LD), old_id())
+    assert kinds(moved.events) == ["deadline_moved"] && moved.record.num("authObtainedAt") == .Some(LT0 - LD)
+    let wiped = apply_observation(.Some(rec("{\"refreshTokenId\":\"${old_id() ?? ""}\"}")), LT0, .Absent, .None, .None).record
+    let back = apply_observation(.Some(wiped), LT0 + LH, .Present, .None, old_id())
+    assert kinds(back.events) == ["recovered"] && back.record.num("firstUnauthedAt") == .None
+}
+
+test "renewals and refusals (auth-lifecycle.test.ts:160-182)" {
+    let start = apply_login(.None, LT0 - LD, .Some(LT0 + 20.0 * LD), old_id()).record
+    let r = apply_refresh_succeeded(.Some(start), LT0, .Some(LT0 + 20.0 * LD + 900.0), new_id())
+    assert r.record.num("lastRefreshAt") == .Some(LT0) && r.record.text("refreshTokenId") == new_id() && r.events.is_empty()
+    let rec2 = apply_refresh_succeeded(.Some(refused_grant(LT0 + 29.0 * LD)), LT0, .None, new_id())
+    assert kinds(rec2.events) == ["recovered"]
+    let s2 = apply_login(.None, LT0 - LD, .Some(LT0 - LH), old_id()).record
+    let first = apply_refresh_rejected(.Some(s2.clone()), LT0, .Some("invalid_grant"), old_id())
+    assert js_stringify(first.events[0], 0) == "{\"at\":1790000000000,\"kind\":\"logged_out\",\"reason\":\"refresh_rejected\",\"refreshTokenExpiresAt\":1789996400000,\"detail\":\"invalid_grant\"}"
+    assert !apply_refresh_rejected(.Some(first.record.clone()), LT0 + 45000.0, .None, old_id()).changed
+    assert !apply_refresh_rejected(.Some(s2), LT0, .None, new_id()).changed
+}
+
+test "authLifecycleLoggedOut (auth-lifecycle.test.ts:184-199)" {
+    let g = refused_grant(LT0 + 29.0 * LD)
+    assert !auth_lifecycle_logged_out(.Some(g.clone()), .Some(LT0 + 3.0 * LH), LT0)
+    assert auth_lifecycle_logged_out(.Some(g.clone()), .Some(LT0 - 1.0), LT0)
+    assert auth_lifecycle_logged_out(.Some(g), .None, LT0)
+    let wiped = apply_observation(.None, LT0, .Absent, .None, .None).record
+    assert auth_lifecycle_logged_out(.Some(wiped), .Some(LT0 + LH), LT0)
+    assert !auth_lifecycle_logged_out(.None, .None, LT0)
+}
+
+test "readAuthLifecycles (auth-lifecycle.test.ts:202-226)" {
+    let parsed = read_auth_lifecycles(js_parse("{\"good\":{\"authObtainedAt\":$LT0,\"authObtainedVia\":\"login\",\"refreshTokenId\":\"not-a-hash\",\"firstUnauthedAt\":$LT0,\"unauthedReason\":\"nonsense\",\"events\":[{\"at\":$LT0,\"kind\":\"login\"},{\"at\":\"x\",\"kind\":\"login\"},{\"at\":$LT0,\"kind\":\"bogus\"},{\"at\":$LT0,\"kind\":\"logged_out\",\"detail\":\"Bearer abc\"}]},\"bad\":\"not an object\",\"\":{\"authObtainedAt\":$LT0}}") ?? .Null)
+    assert parsed.len() == 1 && parsed[0].0 == "good"
+    assert js_stringify(parsed[0].1.to_js(), 0) == "{\"events\":[{\"at\":1790000000000,\"kind\":\"login\"},{\"at\":1790000000000,\"kind\":\"logged_out\"}],\"authObtainedAt\":1790000000000,\"authObtainedVia\":\"login\"}"
+    assert read_auth_lifecycles(.Null).is_empty()
+    assert read_auth_lifecycles(.Arr([])).is_empty()
+    let r: Option<AuthRecord> = .None
+    for i in 0..29 {
+        r = .Some(apply_login(r, LT0 + i.to_f64(), .None, .None).record)
+    }
+    let evs = (r ?? AuthRecord.empty()).events()
+    assert evs.len() == 24
+    assert Js.num_of(Js.get(evs[23], "at")) == .Some(LT0 + 28.0)
+    let id = refresh_token_id(.Some("rt-secret")) ?? ""
+    assert id.len() == 16 && !id.contains("secret")
+    assert refresh_token_id(.None) == .None
+}
+
+test "describeAuthLifecycleEvent and formatSpan (auth-lifecycle.test.ts:229-243)" {
+    let record = rec("{\"authObtainedAt\":${LT0 - 29.0 * LD},\"refreshTokenExpiresAt\":${LT0 - 3.0 * LH}}")
+    let u = apply_refresh_rejected(.Some(record.clone()), LT0, .Some("invalid_grant"), .None)
+    let line = describe_auth_lifecycle_event(u.events[0], .Some(record))
+    assert line.contains("refused (invalid_grant)")
+    assert line.contains("${iso_string(LT0 - 3.0 * LH)} (3h 0m ago)")
+    assert line.contains("logged in 29d 0h earlier")
+    assert iso_string(LT0) == "2026-09-21T14:13:20.000Z"
+    assert format_span(29.0 * LD + 6.0 * LH + 59000.0) == "29d 6h"
+    assert format_span(5.0 * LH + 720000.0) == "5h 12m"
+    assert format_span(2520000.0) == "42m"
+}
+
+test "file text, rename and removal (authLifecycle.ts:408, 593, 615)" {
+    let a = apply_login(.None, LT0, .None, .None).record
+    let recs = with_auth_record([], "/b", a)
+    recs = with_auth_record(recs, "/a", a)
+    assert auth_lifecycle_text(recs).starts_with("{\n  \"/b\": {\n    \"events\": [\n      {\n        \"at\": 1790000000000,")
+    let renamed = rename_auth_record(recs, "/b", "/c") ?? []
+    assert renamed.len() == 2 && renamed[1].0 == "/c"
+    assert rename_auth_record(recs, "/zzz", "/c") == .None
+    assert remove_auth_records(recs, ["/a", ""]) == .Some([("/b", a)])
+    assert remove_auth_records(recs, ["/q"]) == .None
+}

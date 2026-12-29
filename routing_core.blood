@@ -1,0 +1,283 @@
+namespace blood_meridian.routing
+
+// Pure routing helpers from src/proxy/routing.ts: sticky rendezvous hashing,
+// pool order, priority choice, active+priority candidates, route kinds and
+// failback promotion. Parsing of the mode, failback policy, profile order
+// and weekly reserves lives in config_routing.blood.
+
+/// `PriorityAssignment` (routing.ts:43).
+@derive(Eq, Show)
+pub struct PriorityAssignment {
+    pub profile_id: str
+    pub request_id: Option<str>
+}
+
+/// `PriorityPromotionInput` (routing.ts:48).
+@derive(Eq, Show)
+pub struct PriorityPromotionInput {
+    pub policy: blood_meridian.config.PriorityFailback
+    pub assignment: PriorityAssignment
+    pub request_id: Option<str>
+    pub request_kind: Option<str>
+}
+
+/// `shouldPromotePriorityAssignment` (routing.ts:83). Request id equality,
+/// not kind alone, keeps same-turn tool continuations on the fallback.
+pub fn should_promote_priority_assignment(input: PriorityPromotionInput) -> bool {
+    if !(input.policy is .NextUserTurn) {
+        return false
+    }
+    let .Some(kind) = input.request_kind else { return false }
+    if kind != "human" {
+        return false
+    }
+    let .Some(rid) = input.request_id else { return false }
+    if input.assignment.request_id is .Some(a) && a == rid {
+        return false
+    }
+    true
+}
+
+/// `RouteKind` values `classifyRouteKind` produces (telemetry/types.ts).
+@derive(Copy, Eq, Show)
+pub enum RouteKind {
+    Pinned
+    Active
+    Sticky
+    Priority
+    ActivePriority
+    PriorityHop
+    ActivePriorityHop
+}
+
+pub fn RouteKind.as_str(k: RouteKind) -> str {
+    match k {
+        .Pinned => "pinned",
+        .Active => "active",
+        .Sticky => "sticky",
+        .Priority => "priority",
+        .ActivePriority => "active+priority",
+        .PriorityHop => "priority-hop",
+        .ActivePriorityHop => "active+priority-hop",
+    }
+}
+
+/// `classifyRouteKind` (routing.ts:100). A hop is checked before the pin
+/// because every hop carries one. An empty pin header is falsy.
+pub fn classify_route_kind(pinned_profile_header: Option<str>, priority_hop: bool, routing_mode: Option<blood_meridian.config.RoutingMode>) -> Option<RouteKind> {
+    if priority_hop {
+        if routing_mode is .Some(m) && m is .ActivePriority {
+            return .Some(.ActivePriorityHop)
+        }
+        return .Some(.PriorityHop)
+    }
+    if pinned_profile_header is .Some(h) && !h.is_empty() {
+        return .Some(.Pinned)
+    }
+    let .Some(mode) = routing_mode else { return .None }
+    match mode {
+        .Sticky => .Some(.Sticky),
+        .Priority => .Some(.Priority),
+        .ActivePriority => .Some(.ActivePriority),
+        .Active => .Some(.Active),
+    }
+}
+
+/// `rendezvousScore` (routing.ts:128): the first eight bytes of
+/// `sha256("<session>\0<profile>")`, big-endian.
+pub fn rendezvous_score(session_key: str, profile_id: str) -> u64 {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(session_key))
+    let zero: Vec<u8> = [0]
+    h.update(zero)
+    h.update(std.bytes.of_str(profile_id))
+    let d = h.finish()
+    let score: u64 = 0
+    for i in 0..8 {
+        score = (score << 8) | d[i].to_u64()
+    }
+    score
+}
+
+/// `pickStickyProfile` (routing.ts:139): the highest rendezvous score;
+/// ties keep the first. `.None` for an empty key or no profiles.
+pub fn pick_sticky_profile(session_key: str, profile_ids: [str]) -> Option<str> {
+    if session_key.is_empty() || profile_ids.len() == 0 {
+        return .None
+    }
+    let best: u64 = 0
+    let best_at: u64 = 0
+    let found = false
+    for i in 0..profile_ids.len() {
+        let score = rendezvous_score(session_key, profile_ids[i])
+        if !found || score > best {
+            best = score
+            best_at = i
+            found = true
+        }
+    }
+    .Some(profile_ids[best_at].clone())
+}
+
+/// `resolvePriorityOrder` result (routing.ts:179).
+@derive(Eq, Show)
+pub struct PriorityOrder {
+    pub order: Vec<str>
+    pub unknown: Vec<str>
+}
+
+/// `resolvePriorityOrder` (routing.ts:179): the configured order filtered to
+/// existing profiles, then unlisted profiles in config order. Unknown ids
+/// are reported (repeats included) and ignored.
+pub fn resolve_priority_order(configured_ids: [str], order_setting: Option<Vec<str>>) -> PriorityOrder {
+    let order: Vec<str> = []
+    let unknown: Vec<str> = []
+    if order_setting is .Some(setting) {
+        for id in setting {
+            if !has(configured_ids, id) {
+                unknown.push(id.clone())
+                continue
+            }
+            if !order.contains(id) {
+                order.push(id.clone())
+            }
+        }
+    }
+    for id in configured_ids {
+        if !order.contains(id) {
+            order.push(id.clone())
+        }
+    }
+    PriorityOrder { order, unknown }
+}
+
+/// `resolvePriorityOrder(ids, priorityProfileOrderSetting())` over the
+/// resolved setting (`resolve_profile_order`), whose items are not checked
+/// to be strings: a non-string item never equals a profile id, so it is an
+/// unknown id, reported as `String(item)`.
+pub fn resolve_priority_order_setting(configured_ids: [str], order: Option<Vec<blood_meridian.config.JsValue>>) -> PriorityOrder {
+    let r = resolve_priority_order(configured_ids, .None)
+    let .Some(items) = order else { return r }
+    let ordered: Vec<str> = []
+    let unknown: Vec<str> = []
+    for v in items {
+        if v is .Str(s) && has(configured_ids, s) {
+            if !ordered.contains(s) {
+                ordered.push(s.clone())
+            }
+        } else {
+            unknown.push(blood_meridian.config.js_string(v))
+        }
+    }
+    for id in configured_ids {
+        if !ordered.contains(id) {
+            ordered.push(id.clone())
+        }
+    }
+    PriorityOrder { order: ordered, unknown }
+}
+
+/// `choosePriorityProfile` result (routing.ts:200).
+@derive(Eq, Show)
+pub struct PriorityPick {
+    pub id: str
+    pub all_exhausted: bool
+}
+
+/// `choosePriorityProfile` (routing.ts:200): the first profile that is not
+/// exhausted, else the preferred one flagged `all_exhausted`.
+pub fn choose_priority_profile(order: [str], is_exhausted: str -> bool) -> Option<PriorityPick> {
+    if order.len() == 0 {
+        return .None
+    }
+    for id in order {
+        if !is_exhausted(id) {
+            return .Some(PriorityPick { id: id.clone(), all_exhausted: false })
+        }
+    }
+    .Some(PriorityPick { id: order[0].clone(), all_exhausted: true })
+}
+
+/// `lastMappedProfile` (routing.ts:220): the profile with the latest
+/// `lastUsedAt`; ties keep the earlier profile in the order.
+pub fn last_mapped_profile(order: [str], last_used_at: str -> Option<f64>) -> Option<str> {
+    let best: Option<(str, f64)> = .None
+    for id in order {
+        if last_used_at(id) is .Some(at) {
+            let better = match best {
+                .None => true,
+                .Some(b) => at > b.1,
+            }
+            if better {
+                best = .Some((id.clone(), at))
+            }
+        }
+    }
+    match best {
+        .Some(b) => .Some(b.0.clone()),
+        .None => .None,
+    }
+}
+
+/// Whether `ids` holds `id` (`Array.prototype.includes` on strings).
+pub fn has(ids: [str], id: str) -> bool {
+    for x in ids {
+        if x == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dedupe(ids: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids {
+        if !out.contains(id) {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+/// `chooseActivePriorityCandidates` (routing.ts:253): the active profile
+/// first unless it is exhausted, then the session's healthy assignment, else
+/// the first healthy pool member, else the active profile; healthy pool
+/// members follow. Never lists a profile twice.
+pub fn choose_active_priority_candidates(active_id: str, order: [str], is_exhausted: str -> bool, assigned: Option<str>) -> Vec<str> {
+    let joined: Vec<str> = []
+    if !has(order, active_id) {
+        joined.push(active_id.clone())
+    }
+    for id in order {
+        joined.push(id.clone())
+    }
+    let pool = dedupe(joined)
+    let first: str = active_id.clone()
+    if !is_exhausted(active_id) {
+        first = active_id.clone()
+    } else if assigned is .Some(a) && !a.is_empty() && a != active_id && pool.contains(a) && !is_exhausted(a) {
+        first = a.clone()
+    } else {
+        for id in pool {
+            if !is_exhausted(id) {
+                first = id.clone()
+                break
+            }
+        }
+    }
+    let out: Vec<str> = [first.clone()]
+    for id in pool {
+        if id != first && !is_exhausted(id) {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+/// `RENDEZVOUS_STABLE_GUARD` (routing.ts:160): pinned literals that catch
+/// hash drift.
+pub fn rendezvous_stable_guard_holds() -> bool {
+    pick_sticky_profile("sess-a", ["personal", "work"]) == .Some("work")
+        && pick_sticky_profile("sess-b", ["personal", "work"]) == .Some("personal")
+        && pick_sticky_profile("opencode-3f2a", ["a", "b", "c"]) == .Some("b")
+}

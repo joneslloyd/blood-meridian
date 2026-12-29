@@ -1,0 +1,123 @@
+namespace blood_meridian.routing
+
+priv fn info(json: str) -> Js {
+    js_parse(json) ?? .Null
+}
+
+priv fn bucket_types(entries: Vec<RateLimitEntry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries {
+        out.push(e.rate_limit_type() ?? "")
+    }
+    out
+}
+
+priv const FIVE_HOUR: str = "{\"status\":\"allowed\",\"rateLimitType\":\"five_hour\",\"utilization\":0.42,\"resetsAt\":1730000000000}"
+priv const SEVEN_DAY: str = "{\"status\":\"allowed_warning\",\"rateLimitType\":\"seven_day\",\"utilization\":0.91,\"resetsAt\":1730500000000,\"surpassedThreshold\":0.9}"
+
+test "toEpochMs (rate-limit-store-units.test.ts:21-52)" {
+    assert to_epoch_ms(.Some(1785234600.0)) == .Some(1785234600000.0)
+    assert to_epoch_ms(.Some(1785234600000.0)) == .Some(1785234600000.0)
+    assert to_epoch_ms(to_epoch_ms(.Some(1785234600.0))) == .Some(1785234600000.0)
+    assert to_epoch_ms(.None) == .None
+    assert to_epoch_ms(.Some(0.0)) == .None
+    assert to_epoch_ms(.Some(-1.0)) == .None
+    assert to_epoch_ms(.Some(std.f64.NAN)) == .None
+    assert to_epoch_ms(.Some(std.f64.INFINITY)) == .None
+    assert to_epoch_ms(.Some(1e11)) == .Some(1e11)
+    assert to_epoch_ms(.Some(1e11 - 1.0)) == .Some(99999999999000.0)
+    assert js_round(2.5) == 3.0
+    assert js_round(-2.5) == -2.0
+}
+
+test "record normalises seconds and keeps other fields (rate-limit-store-units.test.ts:61-145)" {
+    let s = RateLimitStore.new()
+    s.record("work", info("{\"status\":\"rejected\",\"rateLimitType\":\"five_hour\",\"resetsAt\":1785234600}"), 5.0)
+    assert (s.get("work", "five_hour") ?? RateLimitEntry { fields: [], observed_at: 0.0 }).resets_at() == .Some(1785234600000.0)
+    s.record("work", info("{\"status\":\"allowed\",\"rateLimitType\":\"overage\",\"overageResetsAt\":1785234600}"), 5.0)
+    assert (s.get("work", "overage") ?? RateLimitEntry { fields: [], observed_at: 0.0 }).overage_resets_at() == .Some(1785234600000.0)
+    s.record("work", info("{\"status\":\"allowed\",\"rateLimitType\":\"seven_day\",\"utilization\":0.4}"), 5.0)
+    let seven = s.get("work", "seven_day") ?? RateLimitEntry { fields: [], observed_at: 0.0 }
+    assert seven.resets_at() == .None
+    assert seven.utilization() == .Some(0.4)
+    s.record("personal", info("{\"status\":\"allowed\",\"rateLimitType\":\"five_hour\",\"resetsAt\":1785235200}"), 5.0)
+    assert (s.get("personal", "five_hour") ?? RateLimitEntry { fields: [], observed_at: 0.0 }).resets_at() == .Some(1785235200000.0)
+}
+
+test "the stored entry serialises with the SDK's own field order (rateLimitStore.ts:105)" {
+    let s = RateLimitStore.new()
+    s.record("work", info("{\"resetsAt\":1785234600,\"status\":\"rejected\",\"observedAt\":1,\"rateLimitType\":\"five_hour\",\"overageResetsAt\":null}"), 42.0)
+    let e = s.get("work", "five_hour") ?? RateLimitEntry { fields: [], observed_at: 0.0 }
+    assert js_stringify(e.to_js(), 0) == "{\"resetsAt\":1785234600000,\"status\":\"rejected\",\"observedAt\":42,\"rateLimitType\":\"five_hour\"}"
+}
+
+test "rateLimitStore buckets, defaults and sizes (rate-limit-store.test.ts:31-66)" {
+    let s = RateLimitStore.new()
+    assert s.size(.None) == 0
+    assert s.get_all("work").is_empty()
+    s.record("work", info(FIVE_HOUR), 1.0)
+    s.record("work", info(SEVEN_DAY), 2.0)
+    assert s.size(.Some("work")) == 2
+    s.record("work", info("{\"status\":\"allowed\",\"rateLimitType\":\"five_hour\",\"utilization\":0.55}"), 3.0)
+    assert s.size(.Some("work")) == 2
+    assert (s.get("work", "five_hour") ?? RateLimitEntry { fields: [], observed_at: 0.0 }).utilization() == .Some(0.55)
+    s.record("other", info("{\"status\":\"allowed\",\"utilization\":0.1}"), 1.0)
+    assert (s.get("other", "default") ?? RateLimitEntry { fields: [], observed_at: 0.0 }).utilization() == .Some(0.1)
+    s.record("other", .Null, 1.0)
+    s.record("other", .Str("x"), 1.0)
+    assert s.size(.Some("other")) == 1
+    assert s.size(.None) == 3
+}
+
+test "getAll is newest first by observedAt (rate-limit-store.test.ts:79)" {
+    let s = RateLimitStore.new()
+    s.record("work", info(FIVE_HOUR), 1000.0)
+    s.record("work", info(SEVEN_DAY), 2000.0)
+    assert bucket_types(s.get_all("work")) == ["seven_day", "five_hour"]
+    s.record("work", info(SEVEN_DAY), 500.0)
+    assert bucket_types(s.get_all("work")) == ["five_hour", "seven_day"]
+}
+
+test "clear and clearBuckets (rate-limit-store.test.ts:143-206)" {
+    let s = RateLimitStore.new()
+    s.record("work", info(FIVE_HOUR), 1.0)
+    s.record("work", info(SEVEN_DAY), 1.0)
+    s.record("work", info("{\"status\":\"rejected\"}"), 1.0)
+    s.record("personal", info(FIVE_HOUR), 1.0)
+    s.clear_buckets("work", [])
+    assert s.size(.Some("work")) == 3
+    s.clear_buckets("work", ["five_hour", "unrecognized"])
+    assert s.get("work", "five_hour") == .None
+    assert s.get("work", "seven_day") is .Some(_)
+    assert s.get("work", "default") is .Some(_)
+    assert s.get("personal", "five_hour") is .Some(_)
+    s.clear_buckets("missing", ["five_hour"])
+    assert s.size(.None) == 3
+    s.clear(.Some("work"))
+    assert s.get_all("work").is_empty()
+    assert bucket_types(s.get_all("personal")) == ["five_hour"]
+    s.clear(.None)
+    assert s.size(.None) == 0
+}
+
+test "clearBuckets keeps independent overage state (rate-limit-store.test.ts:169-197)" {
+    let s = RateLimitStore.new()
+    s.record("work", info("{\"status\":\"rejected\",\"rateLimitType\":\"five_hour\",\"utilization\":1,\"resetsAt\":1730000000000,\"overageStatus\":\"rejected\",\"overageResetsAt\":1730100000000,\"overageDisabledReason\":\"org_level_disabled_until\",\"isUsingOverage\":true}"), 1000.0)
+    s.clear_buckets("work", ["five_hour"])
+    let e = s.get("work", "five_hour") ?? RateLimitEntry { fields: [], observed_at: 0.0 }
+    assert js_stringify(e.to_js(), 0) == "{\"status\":\"allowed\",\"rateLimitType\":\"five_hour\",\"overageStatus\":\"rejected\",\"overageResetsAt\":1730100000000,\"overageDisabledReason\":\"org_level_disabled_until\",\"isUsingOverage\":true,\"observedAt\":1000}"
+
+    let t = RateLimitStore.new()
+    t.record("work", info("{\"status\":\"rejected\",\"rateLimitType\":\"five_hour\",\"utilization\":0.42,\"resetsAt\":1730000000000,\"overageStatus\":\"rejected\",\"isUsingOverage\":true}"), 1.0)
+    t.record("work", info("{\"status\":\"rejected\",\"rateLimitType\":\"overage\"}"), 1.0)
+    t.record("personal", info("{\"status\":\"allowed\",\"rateLimitType\":\"five_hour\",\"overageStatus\":\"rejected\"}"), 1.0)
+    t.clear_buckets("work", ["overage"])
+    assert t.get("work", "overage") == .None
+    let f = t.get("work", "five_hour") ?? RateLimitEntry { fields: [], observed_at: 0.0 }
+    assert f.status() == .Some("rejected")
+    assert f.overage_status() == .None
+    assert f.is_using_overage() == .None
+    assert (t.get("personal", "five_hour") ?? RateLimitEntry { fields: [], observed_at: 0.0 }).overage_status() == .Some("rejected")
+    t.clear_buckets("work", ["five_hour", "overage"])
+    assert t.get_all("work").is_empty()
+}

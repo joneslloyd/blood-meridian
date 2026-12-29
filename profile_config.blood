@@ -1,0 +1,426 @@
+namespace blood_meridian.routing
+
+// Profiles (src/proxy/profiles.ts and profileConfigStore.ts): the
+// profiles.json format, the effective profile list, profile resolution for
+// a request, and the `x-meridian-profile` pin check. Module state (the
+// active profile, the disk cache, the follow state) is passed in.
+
+/// One `ProfileConfig` entry (profiles.ts:112). Every member is kept in
+/// `raw`, so a profile Meridian rewrites keeps fields it does not know.
+@derive(Eq, Show)
+pub struct ProfileConfig {
+    pub id: str
+    pub raw: Js
+}
+
+/// A profile with just an id and credential directory, as an adopted
+/// profile or a test fixture is built (`{ id, claudeConfigDir }`).
+pub fn ProfileConfig.with_dir(id: str, dir: Option<str>) -> ProfileConfig {
+    let fields: Vec<(str, Js)> = [("id", .Str(id.clone()))]
+    if dir is .Some(d) {
+        fields.push(("claudeConfigDir", .Str(d.clone())))
+    }
+    ProfileConfig { id: id.clone(), raw: .Obj(fields) }
+}
+
+/// A profile from a parsed object; `.None` unless it has a string `id`.
+pub fn ProfileConfig.from_js(v: Js) -> Option<ProfileConfig> {
+    if !(v is .Obj(_)) {
+        return .None
+    }
+    let .Some(id) = Js.str_of(Js.get(v, "id")) else { return .None }
+    .Some(ProfileConfig { id, raw: v.clone() })
+}
+
+priv fn pstr(p: ProfileConfig, key: str) -> Option<str> {
+    Js.str_of(Js.get(p.raw, key))
+}
+
+/// `profile.type`, when it is a string.
+pub fn ProfileConfig.declared_type(p: ProfileConfig) -> Option<str> { pstr(p, "type") }
+pub fn ProfileConfig.claude_config_dir(p: ProfileConfig) -> Option<str> { pstr(p, "claudeConfigDir") }
+pub fn ProfileConfig.api_key(p: ProfileConfig) -> Option<str> { pstr(p, "apiKey") }
+pub fn ProfileConfig.base_url(p: ProfileConfig) -> Option<str> { pstr(p, "baseUrl") }
+pub fn ProfileConfig.oauth_token(p: ProfileConfig) -> Option<str> { pstr(p, "oauthToken") }
+
+/// `p.type ?? "claude-max"`.
+pub fn ProfileConfig.type_or_default(p: ProfileConfig) -> str {
+    p.declared_type() ?? "claude-max"
+}
+
+/// `p.aliases?.includes(id)`: array membership, or a substring test when
+/// a hand-edited file holds a string.
+pub fn ProfileConfig.has_alias(p: ProfileConfig, id: str) -> bool {
+    match Js.get(p.raw, "aliases") {
+        .Some(.Arr(items)) => {
+            for x in items {
+                if x is .Str(s) && s == id {
+                    return true
+                }
+            }
+            false
+        },
+        .Some(.Str(s)) => s.contains(id),
+        _ => false,
+    }
+}
+
+/// `ResolvedProfile` (profiles.ts:139). `env` is in insertion order.
+@derive(Eq, Show)
+pub struct ResolvedProfile {
+    pub id: str
+    pub profile_type: str
+    pub env: Vec<(str, str)>
+}
+
+pub fn ResolvedProfile.env_var(r: ResolvedProfile, name: str) -> Option<str> {
+    for e in r.env {
+        if e.0 == name {
+            return .Some(e.1.clone())
+        }
+    }
+    .None
+}
+
+/// `DEFAULT_PROFILE_ID` (profiles.ts:146).
+pub const DEFAULT_PROFILE_ID: str = "default"
+
+/// `buildResolvedProfile` (profiles.ts:424). An OAuth token wins and gets
+/// an isolated config directory under `profiles/<id>`.
+pub fn build_resolved_profile(p: ProfileConfig, paths: blood_meridian.config.Paths) -> ResolvedProfile {
+    let token = p.oauth_token() ?? ""
+    let declared = p.declared_type()
+    if !token.is_empty() || declared == .Some("oauth-token") {
+        let env: Vec<(str, str)> = []
+        if !token.is_empty() {
+            env.push(("CLAUDE_CODE_OAUTH_TOKEN", token.clone()))
+            env.push(("CLAUDE_CONFIG_DIR", paths.profile_dir(p.id)))
+        }
+        return ResolvedProfile { id: p.id.clone(), profile_type: "oauth-token", env }
+    }
+    let t = p.type_or_default()
+    let env: Vec<(str, str)> = []
+    if t == "api" {
+        if p.api_key() is .Some(k) && !k.is_empty() {
+            env.push(("ANTHROPIC_API_KEY", k.clone()))
+        }
+        if p.base_url() is .Some(u) && !u.is_empty() {
+            env.push(("ANTHROPIC_BASE_URL", u.clone()))
+        }
+        return ResolvedProfile { id: p.id.clone(), profile_type: t, env }
+    }
+    if p.claude_config_dir() is .Some(d) && !d.is_empty() {
+        env.push(("CLAUDE_CONFIG_DIR", d.clone()))
+    }
+    ResolvedProfile { id: p.id.clone(), profile_type: t, env }
+}
+
+/// `findProfileByIdOrAlias` (profiles.ts:379): ids first, then aliases.
+pub fn find_profile_by_id_or_alias(profiles: [ProfileConfig], id: str) -> Option<ProfileConfig> {
+    for p in profiles {
+        if p.id == id {
+            return .Some(p.clone())
+        }
+    }
+    for p in profiles {
+        if p.has_alias(id) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// `getEffectiveProfiles` (profiles.ts:258): configured profiles, then disk
+/// profiles not already configured (`disk` is `.None` while disk discovery
+/// is off), then profiles adopted from a followed instance.
+pub fn effective_profiles(config: Option<Vec<ProfileConfig>>, disk: Option<Vec<ProfileConfig>>, adopted: [FollowedProfile]) -> Vec<ProfileConfig> {
+    let out: Vec<ProfileConfig> = match config {
+        .Some(c) => c.clone(),
+        .None => [],
+    }
+    let config_ids: Vec<str> = []
+    for p in out {
+        config_ids.push(p.id.clone())
+    }
+    let local_ids = config_ids.clone()
+    if disk is .Some(ds) {
+        for p in ds {
+            if !config_ids.contains(p.id) {
+                local_ids.push(p.id.clone())
+                out.push(p.clone())
+            }
+        }
+    }
+    for a in adopted {
+        if !local_ids.contains(a.id) {
+            out.push(ProfileConfig.with_dir(a.id, .Some(a.credential_dir.clone())))
+        }
+    }
+    out
+}
+
+pub fn profile_ids(profiles: [ProfileConfig]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in profiles {
+        out.push(p.id.clone())
+    }
+    out
+}
+
+/// `resolveProfile` result: the profile, and the warning upstream prints
+/// when the chosen id names no profile.
+@derive(Eq, Show)
+pub struct ProfileResolution {
+    pub profile: ResolvedProfile
+    pub warning: Option<str>
+}
+
+priv fn truthy(s: Option<str>) -> Option<str> {
+    if s is .Some(v) && !v.is_empty() {
+        return .Some(v.clone())
+    }
+    .None
+}
+
+/// `resolveProfile(profiles, defaultProfile, requestedId, options)`
+/// (profiles.ts:320) over the effective list. Priority: header, sticky
+/// assignment (sticky mode with a session key), active, config default,
+/// first profile. `active_id` is `resolveActiveProfileId`'s answer.
+pub fn resolve_profile(effective: [ProfileConfig], paths: blood_meridian.config.Paths, default_profile: Option<str>, requested_id: Option<str>, sticky_session_key: Option<str>, routing_mode: Option<blood_meridian.config.RoutingMode>, active_id: Option<str>) -> ProfileResolution {
+    if effective.len() == 0 {
+        return ProfileResolution { profile: ResolvedProfile { id: DEFAULT_PROFILE_ID, profile_type: "claude-max", env: [] }, warning: .None }
+    }
+    let sticky: Option<str> = .None
+    if routing_mode is .Some(m) && m is .Sticky && truthy(sticky_session_key) is .Some(key) {
+        sticky = pick_sticky_profile(key, profile_ids(effective))
+    }
+    let resolved = truthy(requested_id) ?? truthy(sticky) ?? truthy(active_id) ?? truthy(default_profile) ?? effective[0].id.clone()
+    match find_profile_by_id_or_alias(effective, resolved) {
+        .Some(p) => ProfileResolution { profile: build_resolved_profile(p, paths), warning: .None },
+        .None => ProfileResolution {
+            profile: build_resolved_profile(effective[0], paths),
+            warning: .Some("[meridian] Unknown profile \"$resolved\". Using first configured profile."),
+        },
+    }
+}
+
+/// One `authKeepaliveTargets` entry (profiles.ts:353); both `.None` is `{}`.
+@derive(Eq, Show)
+pub struct KeepaliveTarget {
+    pub profile_id: Option<str>
+    pub env_overrides: Option<Vec<(str, str)>>
+}
+
+/// `authKeepaliveTargets` (profiles.ts:353): the default context when there
+/// are no profiles, else each profile with overrides of its own.
+pub fn auth_keepalive_targets(effective: [ProfileConfig], paths: blood_meridian.config.Paths, default_profile: Option<str>, active_id: Option<str>) -> Vec<KeepaliveTarget> {
+    if effective.len() == 0 {
+        return [KeepaliveTarget { profile_id: .None, env_overrides: .None }]
+    }
+    let out: Vec<KeepaliveTarget> = []
+    for p in effective {
+        let r = resolve_profile(effective, paths, default_profile, .Some(p.id.clone()), .None, .None, active_id).profile
+        if !r.env.is_empty() {
+            out.push(KeepaliveTarget { profile_id: .Some(r.id.clone()), env_overrides: .Some(r.env.clone()) })
+        }
+    }
+    out
+}
+
+/// `usesDefaultAuthContext` (profiles.ts:365).
+pub fn uses_default_auth_context(effective: [ProfileConfig], paths: blood_meridian.config.Paths, default_profile: Option<str>, active_id: Option<str>) -> bool {
+    if effective.len() == 0 {
+        return true
+    }
+    for p in effective {
+        if resolve_profile(effective, paths, default_profile, .Some(p.id.clone()), .None, .None, active_id).profile.env.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// `shareableCredentialDir` (profiles.ts:283): the config directory when it
+/// is the profile's only override, else `.None`.
+pub fn shareable_credential_dir(r: ResolvedProfile) -> Option<str> {
+    if r.env.len() != 1 || r.env[0].0 != "CLAUDE_CONFIG_DIR" {
+        return .None
+    }
+    .Some(r.env[0].1.clone())
+}
+
+/// `unknownPinnedProfile` (profiles.ts:399): the trimmed pin when it names
+/// no profile, alias, or other pool's id; `default` always resolves.
+pub fn unknown_pinned_profile(requested: Option<str>, profiles: [ProfileConfig], is_other_pool: str -> bool) -> Option<str> {
+    let .Some(raw) = requested else { return .None }
+    let id = blood_meridian.config.js_trim(raw)
+    if id.is_empty() || profiles.len() == 0 || id == DEFAULT_PROFILE_ID {
+        return .None
+    }
+    if find_profile_by_id_or_alias(profiles, id) is .Some(_) || is_other_pool(id) {
+        return .None
+    }
+    .Some(id)
+}
+
+/// `unknownProfileResponse(profileId)` (profiles.ts:411): status 400,
+/// `Content-Type: application/json`, and this body.
+pub fn unknown_profile_response_body(profile_id: str) -> str {
+    js_stringify(.Obj([
+        ("type", .Str("error")),
+        ("error", .Obj([
+            ("type", .Str("unknown_profile")),
+            ("message", .Str("Profile \"$profile_id\" does not exist on this Meridian; a pinned request is never sent to another account")),
+        ])),
+    ]), 0)
+}
+
+pub const UNKNOWN_PROFILE_STATUS: u64 = 400
+
+/// One `listProfiles` entry (profiles.ts:456).
+@derive(Eq, Show)
+pub struct ListedProfile {
+    pub id: str
+    pub profile_type: str
+    pub is_active: bool
+    /// `aliases`, present only when non-empty, as stored.
+    pub aliases: Option<Js>
+}
+
+pub fn ListedProfile.to_js(l: ListedProfile) -> Js {
+    let fields: Vec<(str, Js)> = [("id", .Str(l.id.clone())), ("type", .Str(l.profile_type.clone())), ("isActive", .Bool(l.is_active))]
+    if l.aliases is .Some(a) {
+        fields.push(("aliases", a.clone()))
+    }
+    .Obj(fields)
+}
+
+/// `listProfiles` (profiles.ts:456).
+pub fn list_profiles(effective: [ProfileConfig], default_profile: Option<str>, active_id: Option<str>) -> Vec<ListedProfile> {
+    let out: Vec<ListedProfile> = []
+    if effective.len() == 0 {
+        return out
+    }
+    let current = truthy(active_id) ?? truthy(default_profile) ?? effective[0].id.clone()
+    for p in effective {
+        let aliases: Option<Js> = match Js.get(p.raw, "aliases") {
+            .Some(.Arr(items)) => if items.is_empty() { .None } else { .Some(.Arr(items.clone())) },
+            .Some(.Str(s)) => if s.is_empty() { .None } else { .Some(.Str(s.clone())) },
+            _ => .None,
+        }
+        out.push(ListedProfile { id: p.id.clone(), profile_type: p.type_or_default(), is_active: p.id == current, aliases })
+    }
+    out
+}
+
+/// `restoreActiveProfile` (profiles.ts:218): the saved `activeProfile` to
+/// adopt at start-up, and the warning when it names no profile. Only runs
+/// when nothing is active yet and disk discovery is on.
+@derive(Eq, Show)
+pub struct RestoredActive {
+    pub active: Option<str>
+    pub warning: Option<str>
+}
+
+pub fn restore_active_profile(current: Option<str>, disk_discovery: bool, saved: blood_meridian.config.JsValue, effective: [ProfileConfig]) -> RestoredActive {
+    if truthy(current).is_some() || !disk_discovery {
+        return RestoredActive { active: current.clone(), warning: .None }
+    }
+    let saved_id: str = match saved {
+        .Str(s) => s.clone(),
+        .Undefined | .Null => "",
+        .Bool(b) => if b { "true" } else { "" },
+        .Num(n) => if n == 0.0 || n.is_nan() { "" } else { blood_meridian.config.js_number_string(n) },
+        .Json(_) => "",
+    }
+    if saved_id.is_empty() {
+        return RestoredActive { active: current.clone(), warning: .None }
+    }
+    if effective.len() == 0 || has(profile_ids(effective), saved_id) {
+        return RestoredActive { active: .Some(saved_id), warning: .None }
+    }
+    RestoredActive { active: current.clone(), warning: .Some("[meridian] Saved active profile \"$saved_id\" not found. Using default.") }
+}
+
+/// `profilesRelocationNotice` (profiles.ts:44).
+pub fn profiles_relocation_notice(configured_file: str, default_file: str, default_file_exists: bool) -> Option<str> {
+    if configured_file == default_file || !default_file_exists {
+        return .None
+    }
+    .Some("[meridian] No profiles at $configured_file, but $default_file exists. MERIDIAN_CONFIG_DIR moves the whole config directory, not settings.json alone — copy profiles.json (and profiles/) across, or unset the variable to use the default.")
+}
+
+/// `DISK_CACHE_TTL_MS` (profiles.ts:26).
+pub const DISK_CACHE_TTL_MS: f64 = 5000.0
+
+/// What `loadProfilesFromDisk` makes of the file's contents
+/// (profiles.ts:74). `.None` contents means the file is absent.
+@derive(Eq, Show)
+pub enum DiskProfiles {
+    /// The parsed list (entries without a string `id` dropped).
+    Loaded(Vec<ProfileConfig>)
+    /// JSON that is not an array: upstream caches it and `.filter` then
+    /// throws a `TypeError` on every request until the file is fixed.
+    NotArray
+    /// Unparseable: upstream warns and serves an empty list.
+    Unreadable(str)
+}
+
+pub fn read_disk_profiles(file: str, contents: Option<str>) -> DiskProfiles {
+    let .Some(text) = contents else { return .Loaded([]) }
+    let v = js_parse(text) catch {
+        JsonSyntaxError { message } => {
+            return .Unreadable("[meridian] Failed to read $file: $message")
+        },
+    }
+    let .Arr(items) = v else { return .NotArray }
+    let out: Vec<ProfileConfig> = []
+    for item in items {
+        if ProfileConfig.from_js(item) is .Some(p) {
+            out.push(p)
+        }
+    }
+    .Loaded(out)
+}
+
+/// `readProfileConfigForUpdate` refusal (profileConfigStore.ts:25).
+@derive(Eq, Show)
+pub struct ProfileConfigInvalid {
+    pub message: str
+}
+
+/// `readProfileConfigForUpdate`: writers never turn a malformed file into
+/// an empty list. Every entry must be an object with a non-empty string id.
+pub fn read_profile_config_for_update(contents: Option<str>) -> Vec<ProfileConfig> fails { ProfileConfigInvalid } {
+    let .Some(text) = contents else { return [] }
+    let v = js_parse(text) catch {
+        JsonSyntaxError { message } => { fail ProfileConfigInvalid { message } },
+    }
+    let .Arr(items) = v else { fail ProfileConfigInvalid { message: "Profile configuration must contain an array" } }
+    let out: Vec<ProfileConfig> = []
+    for item in items {
+        let ok = item is .Obj(_) && Js.str_of(Js.get(item, "id")) is .Some(id) && !id.is_empty()
+        if !ok {
+            fail ProfileConfigInvalid { message: "Profile configuration contains an invalid profile" }
+        }
+        if ProfileConfig.from_js(item) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// `publishProfileConfig`'s bytes: `JSON.stringify(profiles, null, 2)` and
+/// a newline.
+pub fn profile_config_text(profiles: [ProfileConfig]) -> str {
+    let items: Vec<Js> = []
+    for p in profiles {
+        items.push(p.raw.clone())
+    }
+    let out = js_stringify(.Arr(items), 2)
+    out.push("\n")
+    out
+}
+
+/// The profile-config writer-lock refusal (profileConfigStore.ts:9).
+pub const PROFILE_CONFIG_BUSY: str = "Profile configuration is locked by another writer; retry after that writer finishes. An interrupted writer's lock requires cleanup while all writers are stopped."

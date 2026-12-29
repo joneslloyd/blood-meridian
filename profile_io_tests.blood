@@ -1,0 +1,59 @@
+namespace blood_meridian.routing
+
+priv fn add_new(ps: Vec<ProfileConfig>) -> Vec<ProfileConfig> {
+    let out = ps.clone()
+    out.push(ProfileConfig.with_dir("new", .None))
+    out
+}
+
+test "publication replaces a complete snapshot and restricts the new file (profile-config-store.test.ts:12)" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("p6a-store")?
+        defer std.test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "profiles.json")
+        std.sys.write_text(file, "[{\"id\":\"old\"}]")?
+        let next = update_profile_config(file, add_new)?
+        assert profile_ids(next) == ["old", "new"]
+        assert std.sys.Fs.read_text(file)? == "[\n  {\n    \"id\": \"old\"\n  },\n  {\n    \"id\": \"new\"\n  }\n]\n"
+        assert !std.sys.Fs.exists("$file.lock")?
+        assert std.sys.Fs.stat(file)?.mode & 0o777 == 0o600
+    }
+}
+
+test "a writer refuses malformed configuration and leaves it as it was (profile-config-store.test.ts:27)" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("p6a-store")?
+        defer std.test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "profiles.json")
+        for bytes in ["not json", "{}", "[{\"wrong\":\"shape\"}]"] {
+            std.sys.write_text(file, bytes)?
+            let refused = update_profile_config(file, add_new) catch {
+                ProfileStoreError.Invalid(_) => [],
+                _ => ?,
+            }
+            assert refused.is_empty()
+            assert std.sys.Fs.read_text(file)? == bytes
+            assert !std.sys.Fs.exists("$file.lock")?
+        }
+    }
+}
+
+test "a held lock fails closed and is never stolen (lockedFile.ts:27)" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("p6a-lock")?
+        defer std.test.TempDir.close_quiet(move t)
+        let file = std.path.join(t.path(), "auth-lifecycle.json")
+        assert try_acquire_file_lock(file)?
+        assert !try_acquire_file_lock(file)?
+        release_file_lock(file)?
+        assert try_acquire_file_lock(file)?
+    }
+}
+
+test "read_optional is None for a missing file" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("p6a-read")?
+        defer std.test.TempDir.close_quiet(move t)
+        assert read_optional(std.path.join(t.path(), "organizations.json"))? == .None
+    }
+}

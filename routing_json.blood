@@ -1,0 +1,282 @@
+namespace blood_meridian.routing
+
+// A JavaScript value as `JSON.parse` builds it and `JSON.stringify` writes
+// it, so Meridian's own files (profiles.json, organizations.json,
+// auth-lifecycle.json) round-trip byte for byte.
+
+/// A parsed JSON value with JavaScript semantics: numbers are doubles and
+/// object members follow JavaScript property order (array-index keys
+/// ascending first, then first appearance; a repeated key keeps its first
+/// position and its last value).
+@derive(Eq, Show)
+pub enum Js {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Arr(Vec<Js>)
+    Obj(Vec<(str, Js)>)
+}
+
+/// `JSON.parse` failed.
+@derive(Eq, Show)
+pub struct JsonSyntaxError {
+    pub message: str
+}
+
+/// `JSON.parse(text)`.
+pub fn js_parse(text: str) -> Js fails { JsonSyntaxError } {
+    let v = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => { fail JsonSyntaxError { message: "Unexpected token in JSON" } },
+    }
+    Js.from_json(v)
+}
+
+pub fn Js.from_json(v: std.json.Value) -> Js {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Number { value } => .Num(blood_meridian.config.js_number(value.text) ?? std.f64.NAN),
+        .Str { value } => .Str(value.clone()),
+        .List { items } => {
+            let out: Vec<Js> = []
+            for i in 0..items.len() {
+                out.push(Js.from_json(items[i]))
+            }
+            .Arr(out)
+        },
+        .Object { .. } => {
+            let out: Vec<(str, Js)> = []
+            for e in blood_meridian.config.js_object_entries(v) {
+                out.push((e.0.clone(), Js.from_json(e.1)))
+            }
+            .Obj(out)
+        },
+    }
+}
+
+/// `obj[key]` for an own data property, or `.None` (`undefined`).
+pub fn Js.get(v: Js, key: str) -> Option<Js> {
+    if v is .Obj(fields) {
+        for f in fields {
+            if f.0 == key {
+                return .Some(f.1.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// `key in obj` for a plain object.
+pub fn Js.has(v: Js, key: str) -> bool {
+    if v is .Obj(fields) {
+        for f in fields {
+            if f.0 == key {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `typeof v === "string" ? v : undefined`.
+pub fn Js.str_of(v: Option<Js>) -> Option<str> {
+    if v is .Some(j) && j is .Str(s) {
+        return .Some(s.clone())
+    }
+    .None
+}
+
+/// `typeof v === "number" ? v : undefined` (NaN and infinities included).
+pub fn Js.num_of(v: Option<Js>) -> Option<f64> {
+    if v is .Some(j) && j is .Num(n) {
+        return .Some(n)
+    }
+    .None
+}
+
+/// `typeof v === "boolean" ? v : undefined`.
+pub fn Js.bool_of(v: Option<Js>) -> Option<bool> {
+    if v is .Some(j) && j is .Bool(b) {
+        return .Some(b)
+    }
+    .None
+}
+
+/// `typeof v === "object" && v !== null` (arrays included).
+pub fn Js.is_object(v: Js) -> bool {
+    v is .Obj(_) | .Arr(_)
+}
+
+/// JavaScript truthiness of a parsed value.
+pub fn Js.truthy(v: Js) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Num(n) => !(n == 0.0 || n.is_nan()),
+        .Str(s) => !s.is_empty(),
+        _ => true,
+    }
+}
+
+/// Sets `key` as JavaScript assignment does: in place when present,
+/// appended otherwise.
+pub fn js_set(mut fields: Vec<(str, Js)>, key: str, move value: Js) {
+    for f in mut fields {
+        if f.0 == key {
+            f.1 = value
+            return
+        }
+    }
+    fields.push((key.clone(), value))
+}
+
+/// `delete obj[key]`.
+pub fn js_delete(mut fields: Vec<(str, Js)>, key: str) {
+    let kept: Vec<(str, Js)> = []
+    for f in fields {
+        if f.0 != key {
+            kept.push(f.clone())
+        }
+    }
+    fields = kept
+}
+
+/// `JSON.stringify(v)` (`indent` 0) or `JSON.stringify(v, null, indent)`.
+pub fn js_stringify(v: Js, indent: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_js(mut out, v, indent, 0)
+    out.to_str() ?? ""
+}
+
+priv fn push_newline(mut out: std.bytes.Bytes, indent: u64, depth: u64) {
+    out.push_byte('\n')
+    for _ in 0..indent * depth {
+        out.push_byte(' ')
+    }
+}
+
+priv fn push_js(mut out: std.bytes.Bytes, v: Js, indent: u64, depth: u64) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Num(n) => {
+            if n.is_finite() {
+                out.push_str(blood_meridian.config.js_number_string(n))
+            } else {
+                out.push_str("null")
+            }
+        },
+        .Str(s) => blood_meridian.models.push_js_json_str(mut out, s),
+        .Arr(items) => {
+            if items.is_empty() {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                if indent > 0 {
+                    push_newline(mut out, indent, depth + 1)
+                }
+                push_js(mut out, items[i], indent, depth + 1)
+            }
+            if indent > 0 {
+                push_newline(mut out, indent, depth)
+            }
+            out.push_byte(']')
+        },
+        .Obj(unordered) => {
+            let fields = js_property_order(unordered)
+            if fields.is_empty() {
+                out.push_str("{}")
+                return
+            }
+            out.push_byte('{')
+            for i in 0..fields.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                if indent > 0 {
+                    push_newline(mut out, indent, depth + 1)
+                }
+                blood_meridian.models.push_js_json_str(mut out, fields[i].0)
+                out.push_byte(':')
+                if indent > 0 {
+                    out.push_byte(' ')
+                }
+                push_js(mut out, fields[i].1, indent, depth + 1)
+            }
+            if indent > 0 {
+                push_newline(mut out, indent, depth)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// An optional number as a JavaScript value (`null` when absent).
+pub fn js_num_or_null(v: Option<f64>) -> Js {
+    match v {
+        .Some(n) => .Num(n),
+        .None => .Null,
+    }
+}
+
+/// An optional string as a JavaScript value (`null` when absent).
+pub fn js_str_or_null(v: Option<str>) -> Js {
+    match v {
+        .Some(s) => .Str(s.clone()),
+        .None => .Null,
+    }
+}
+
+/// A canonical array index (`"0"`, or digits without a leading zero, below
+/// 2^32 - 1), which JavaScript lists before every other property.
+pub fn js_index_key(k: str) -> Option<u64> {
+    if k.is_empty() || k.len() > 10 || (k.len() > 1 && k.byte(0) == '0') {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..k.len() {
+        let c = k.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n >= 4294967295 {
+        return .None
+    }
+    .Some(n)
+}
+
+/// Own-property order: array-index keys ascending, then the rest in
+/// insertion order.
+pub fn js_property_order(fields: [(str, Js)]) -> Vec<(str, Js)> {
+    let indexed: Vec<(u64, u64)> = []
+    for i in 0..fields.len() {
+        if js_index_key(fields[i].0) is .Some(n) {
+            indexed.push((n, i))
+        }
+    }
+    let out: Vec<(str, Js)> = []
+    if indexed.is_empty() {
+        for f in fields {
+            out.push(f.clone())
+        }
+        return out
+    }
+    indexed.sort_by { a, b => a.0.cmp(b.0) }
+    for p in indexed {
+        out.push(fields[p.1].clone())
+    }
+    for f in fields {
+        if js_index_key(f.0) is .None {
+            out.push(f.clone())
+        }
+    }
+    out
+}

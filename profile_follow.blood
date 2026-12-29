@@ -1,0 +1,392 @@
+namespace blood_meridian.routing
+
+// Follow-the-active-profile mode, pure parts (src/proxy/followActive.ts):
+// parsing MERIDIAN_FOLLOW_ACTIVE, reading the followed `/profiles/list`
+// body, and deciding what is in effect. The poll itself is I/O and stays
+// with the server.
+
+/// `FOLLOW_POLL_INTERVAL_MS`, `FOLLOW_FETCH_TIMEOUT_MS`,
+/// `FOLLOW_STALE_AFTER_MS` (followActive.ts:40-56).
+pub const FOLLOW_POLL_INTERVAL_MS: f64 = 10000.0
+pub const FOLLOW_FETCH_TIMEOUT_MS: f64 = 2000.0
+pub const FOLLOW_STALE_AFTER_MS: f64 = 120000.0
+priv const MAX_PROFILE_ID_LENGTH: u64 = 128
+priv const MAX_CREDENTIAL_DIR_LENGTH: u64 = 4096
+
+/// `FollowTarget` (followActive.ts:63).
+@derive(Eq, Show)
+pub enum FollowTarget {
+    Off
+    On(str)
+    Invalid { raw: str, message: str }
+}
+
+/// A parsed `http:` or `https:` URL, as far as follow mode reads it.
+@derive(Eq, Show)
+pub struct FollowUrl {
+    pub protocol: str
+    pub hostname: str
+    pub port: str
+}
+
+priv fn host_char_ok(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+/// The WHATWG URL parser's view of an absolute URL, for special schemes:
+/// the scheme lowercased, userinfo dropped, the host lowercased, the
+/// default port removed. `.Err` for what `new URL()` rejects; a scheme it
+/// accepts but follow mode does not is returned for the caller to refuse.
+pub fn parse_url(s: str) -> Result<FollowUrl, str> {
+    let .Some(colon) = (try s.find(":")).ok() else { return .Err("not a URL") }
+    let scheme = blood_meridian.config.js_lower(s[0..colon])
+    if scheme.is_empty() {
+        return .Err("not a URL")
+    }
+    for i in 0..scheme.len() {
+        let c = scheme.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))
+        if !ok {
+            return .Err("not a URL")
+        }
+    }
+    let protocol = "$scheme:"
+    if scheme != "http" && scheme != "https" {
+        return .Ok(FollowUrl { protocol, hostname: "", port: "" })
+    }
+    let rest: str = s[colon + 1..]
+    let at: u64 = 0
+    while at < rest.len() && (rest.byte(at) == '/' || rest.byte(at) == '\\') {
+        at += 1
+    }
+    let end = at
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '\\' && rest.byte(end) != '?' && rest.byte(end) != '#' {
+        end += 1
+    }
+    let authority: str = rest[at..end]
+    let hp_start: u64 = 0
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' {
+            hp_start = i + 1
+        }
+    }
+    let host_port: str = authority[hp_start..]
+    let hostname: str = ""
+    let port: str = ""
+    if host_port.starts_with("[") {
+        let .Some(close) = (try host_port.find("]")).ok() else { return .Err("not a URL") }
+        hostname = blood_meridian.config.js_lower(host_port[0..close + 1])
+        let tail: str = host_port[close + 1..]
+        if !tail.is_empty() {
+            if tail.byte(0) != ':' {
+                return .Err("not a URL")
+            }
+            port = tail[1..].clone()
+        }
+    } else {
+        let split = (try host_port.find(":")).ok() ?? host_port.len()
+        hostname = blood_meridian.config.js_lower(host_port[0..split])
+        if split < host_port.len() {
+            port = host_port[split + 1..].clone()
+        }
+        for i in 0..hostname.len() {
+            if !host_char_ok(hostname.byte(i)) {
+                return .Err("not a URL")
+            }
+        }
+    }
+    if hostname.is_empty() {
+        return .Err("not a URL")
+    }
+    if !port.is_empty() {
+        if !blood_meridian.config.all_ascii_digits(port) {
+            return .Err("not a URL")
+        }
+        let n = std.num.parse_u64(port) ?? 70000
+        if n > 65535 {
+            return .Err("not a URL")
+        }
+        let default_port: u64 = if scheme == "https" { 443 } else { 80 }
+        port = if n == default_port { "" } else { "$n" }
+    }
+    .Ok(FollowUrl { protocol, hostname, port })
+}
+
+pub fn FollowUrl.host(u: FollowUrl) -> str {
+    if u.port.is_empty() { u.hostname.clone() } else { "${u.hostname}:${u.port}" }
+}
+
+/// `parseFollowTarget` (followActive.ts:79).
+pub fn parse_follow_target(raw: Option<str>) -> FollowTarget {
+    let trimmed = blood_meridian.config.js_trim(raw ?? "")
+    if trimmed.is_empty() {
+        return .Off
+    }
+    let with_scheme = if trimmed.contains("://") { trimmed.clone() } else { "http://$trimmed" }
+    match parse_url(with_scheme) {
+        .Err(message) => .Invalid { raw: trimmed, message: message.clone() },
+        .Ok(u) => {
+            if u.protocol != "http:" && u.protocol != "https:" {
+                return .Invalid { raw: trimmed, message: "unsupported scheme \"${u.protocol}\"" }
+            }
+            .On("${u.protocol}//${u.host()}")
+        },
+    }
+}
+
+/// `LOOPBACK_HOSTS` (followActive.ts:99).
+pub fn is_loopback_host(h: str) -> bool {
+    h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]" || h == "0.0.0.0" || h == "::" || h == "[::]"
+}
+
+/// `isSelfTarget` (followActive.ts:109).
+pub fn is_self_target(url: str, self_host: str, self_port: u64) -> bool {
+    let .On(target) = parse_follow_target(.Some(url.clone())) else { return false }
+    let .Ok(u) = parse_url(target) else { return false }
+    let port: u64 = if !u.port.is_empty() { std.num.parse_u64(u.port) ?? 0 } else if u.protocol == "https:" { 443 } else { 80 }
+    if port != self_port {
+        return false
+    }
+    let own = blood_meridian.config.js_lower(self_host)
+    if u.hostname == own {
+        return true
+    }
+    is_loopback_host(u.hostname) && is_loopback_host(own)
+}
+
+/// `readActiveProfile` (followActive.ts:132).
+pub fn read_active_profile(body: Js) -> Option<str> {
+    let .Some(v) = Js.str_of(Js.get(body, "activeProfile")) else { return .None }
+    let t = blood_meridian.config.js_trim(v)
+    if t.is_empty() || utf16_len(t) > MAX_PROFILE_ID_LENGTH {
+        return .None
+    }
+    .Some(t)
+}
+
+/// `.length` of a JavaScript string: UTF-16 code units.
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        n += if c >= 0x10000 { 2 } else { 1 }
+    }
+    n
+}
+
+/// `FollowedProfile` (followActive.ts:147).
+@derive(Eq, Show)
+pub struct FollowedProfile {
+    pub id: str
+    pub credential_dir: str
+}
+
+/// `FollowedRoster` (followActive.ts:153).
+@derive(Eq, Show)
+pub struct FollowedRoster {
+    pub adoptable: Vec<FollowedProfile>
+    pub unadoptable: Vec<str>
+}
+
+/// `readFollowedRoster` (followActive.ts:185): `.None` when no entry
+/// carries a `credentialDir` field at all.
+pub fn read_followed_roster(body: Js) -> Option<FollowedRoster> {
+    let .Some(.Arr(entries)) = Js.get(body, "profiles") else { return .None }
+    let roster = FollowedRoster { adoptable: [], unadoptable: [] }
+    let saw = false
+    for e in entries {
+        if !(e is .Obj(_)) {
+            continue
+        }
+        let .Some(raw_id) = Js.str_of(Js.get(e, "id")) else { continue }
+        let id = blood_meridian.config.js_trim(raw_id)
+        if id.is_empty() || utf16_len(id) > MAX_PROFILE_ID_LENGTH {
+            continue
+        }
+        if !Js.has(e, "credentialDir") {
+            continue
+        }
+        saw = true
+        let dir = Js.str_of(Js.get(e, "credentialDir"))
+        if dir is .Some(d) && !blood_meridian.config.js_trim(d).is_empty() && utf16_len(d) <= MAX_CREDENTIAL_DIR_LENGTH {
+            roster.adoptable.push(FollowedProfile { id, credential_dir: blood_meridian.config.js_trim(d) })
+        } else {
+            roster.unadoptable.push(id)
+        }
+    }
+    if saw { .Some(roster) } else { .None }
+}
+
+priv fn dir_before(before: [FollowedProfile], id: str) -> Option<str> {
+    let found: Option<str> = .None
+    for b in before {
+        if b.id == id {
+            found = .Some(b.credential_dir.clone())
+        }
+    }
+    found
+}
+
+/// `logRosterChange` (followActive.ts:229): the warning lines a roster
+/// change produces.
+pub fn roster_change_lines(previous: Option<FollowedRoster>, next: FollowedRoster, url: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let before: Vec<FollowedProfile> = []
+    let prev_unadoptable: Vec<str> = []
+    if previous is .Some(p) {
+        before = p.adoptable.clone()
+        prev_unadoptable = p.unadoptable.clone()
+    }
+    let added: Vec<str> = []
+    let moved: Vec<str> = []
+    for p in next.adoptable {
+        match dir_before(before, p.id) {
+            .None => added.push(p.id.clone()),
+            .Some(d) => if d != p.credential_dir { moved.push(p.id.clone()) },
+        }
+    }
+    let removed: Vec<str> = []
+    for b in before {
+        let still = false
+        for p in next.adoptable {
+            if p.id == b.id {
+                still = true
+            }
+        }
+        if !still && !removed.contains(b.id) {
+            removed.push(b.id.clone())
+        }
+    }
+    if !added.is_empty() || !removed.is_empty() || !moved.is_empty() {
+        let line = "[PROXY] Profiles from $url: now serving ${next.adoptable.len()}"
+        if !added.is_empty() { line.push("; added ${std.text.join(added, ", ")}") }
+        if !removed.is_empty() { line.push("; withdrew ${std.text.join(removed, ", ")}") }
+        if !moved.is_empty() { line.push("; relocated ${std.text.join(moved, ", ")}") }
+        line.push(".")
+        lines.push(line)
+    }
+    let changed = next.unadoptable != prev_unadoptable
+    if !next.unadoptable.is_empty() && changed {
+        lines.push("[PROXY] $url also has ${std.text.join(next.unadoptable, ", ")}, which cannot be taken from it: their credentials are an inline key or token rather than a file on this machine, and a secret is never sent over this link. Configure them here to serve them here.")
+    }
+    lines
+}
+
+/// `FollowState` (followActive.ts:257).
+@derive(Eq, Show)
+pub struct FollowState {
+    pub last_good: Option<(str, f64)> = .None
+    pub last_roster: Option<(FollowedRoster, f64)> = .None
+    pub last_poll_at: Option<f64> = .None
+    pub last_error: Option<(str, f64)> = .None
+}
+
+/// `FollowOutcome` (followActive.ts:273).
+@derive(Eq, Show)
+pub enum FollowOutcome {
+    Follow { profile_id: str, stale: bool }
+    NoValue
+    UnknownProfile(str)
+}
+
+/// `decideFollowedProfile` (followActive.ts:287).
+pub fn decide_followed_profile(state: FollowState, available_ids: [str], now: f64, stale_after_ms: f64) -> FollowOutcome {
+    let .Some(good) = state.last_good else { return .NoValue }
+    if !has(available_ids, good.0) {
+        return .UnknownProfile(good.0.clone())
+    }
+    .Follow { profile_id: good.0.clone(), stale: now - good.1 >= stale_after_ms }
+}
+
+/// `adoptedProfiles()` (followActive.ts:364): empty unless following.
+pub fn adopted_profiles(following: bool, state: FollowState) -> Vec<FollowedProfile> {
+    if !following {
+        return []
+    }
+    match state.last_roster {
+        .Some(r) => r.0.adoptable.clone(),
+        .None => [],
+    }
+}
+
+/// `resolveActiveProfileId` (profiles.ts:184) with its warn-once memory:
+/// the followed value when it can be served here, else the local one.
+@derive(Eq, Show)
+pub struct ActiveResolution {
+    pub active: Option<str>
+    pub warning: Option<str>
+}
+
+pub fn resolve_active_profile_id(local_active: Option<str>, outcome: Option<FollowOutcome>, mut warned_unknown: Option<str>) -> ActiveResolution {
+    let .Some(o) = outcome else { return ActiveResolution { active: local_active.clone(), warning: .None } }
+    match o {
+        .Follow { profile_id, .. } => {
+            warned_unknown = .None
+            ActiveResolution { active: .Some(profile_id.clone()), warning: .None }
+        },
+        .UnknownProfile(v) => {
+            if warned_unknown == .Some(v.clone()) {
+                return ActiveResolution { active: local_active.clone(), warning: .None }
+            }
+            warned_unknown = .Some(v.clone())
+            ActiveResolution { active: local_active.clone(), warning: .Some("[meridian] Followed instance is on profile \"$v\", which is not configured here. Using this instance's own active profile instead.") }
+        },
+        .NoValue => ActiveResolution { active: local_active.clone(), warning: .None },
+    }
+}
+
+/// `followStatus` (followActive.ts:393) as `/profiles/list` serves it.
+pub fn follow_status_js(url: str, state: FollowState, available_ids: [str], now: f64) -> Js {
+    let outcome = decide_followed_profile(state, available_ids, now, FOLLOW_STALE_AFTER_MS)
+    let active: Js = .Null
+    let reason: Js = .Null
+    let stale = false
+    match outcome {
+        .Follow { profile_id, stale: s } => {
+            active = .Str(profile_id.clone())
+            stale = s
+        },
+        .NoValue => reason = .Str("no-value"),
+        .UnknownProfile(_) => reason = .Str("unknown-profile"),
+    }
+    let adopted: Vec<str> = []
+    let unadoptable: Vec<str> = []
+    let roster_at: Js = .Null
+    if state.last_roster is .Some(r) {
+        for p in r.0.adoptable {
+            adopted.push(p.id.clone())
+        }
+        unadoptable = r.0.unadoptable.clone()
+        roster_at = .Num(r.1)
+    }
+    .Obj([
+        ("url", .Str(url.clone())),
+        ("activeProfile", active),
+        ("followedValue", match state.last_good { .Some(g) => .Str(g.0.clone()), .None => .Null }),
+        ("reason", reason),
+        ("stale", .Bool(stale)),
+        ("lastSyncedAt", match state.last_good { .Some(g) => .Num(g.1), .None => .Null }),
+        ("lastError", match state.last_error { .Some(e) => .Str(e.0.clone()), .None => .Null }),
+        ("adoptedProfiles", str_list(adopted)),
+        ("unadoptableProfiles", str_list(unadoptable)),
+        ("rosterSyncedAt", roster_at),
+    ])
+}
+
+/// The invalid-target warning (followActive.ts:332).
+pub fn follow_invalid_warning(raw: str, message: str) -> str {
+    "[PROXY] MERIDIAN_FOLLOW_ACTIVE=\"$raw\" is not usable ($message). Expected a Meridian base URL, e.g. http://127.0.0.1:3456. Follow mode is OFF; this instance uses its own active profile."
+}
+
+/// The self-follow refusal (followActive.ts:478).
+pub fn follow_self_disabled_reason(url: str) -> str {
+    "MERIDIAN_FOLLOW_ACTIVE ($url) points at this instance's own address. Following yourself would freeze the active profile permanently — the followed value could never change and local switching would be refused. Follow mode is OFF."
+}
+
+/// `logFollowBanner` (followActive.ts:509).
+pub fn follow_banner_lines(url: str, routing_mode: Option<str>) -> Vec<str> {
+    let lines: Vec<str> = ["[PROXY] FOLLOWING ACTIVE PROFILE (MERIDIAN_FOLLOW_ACTIVE=$url): this instance takes its active profile from $url, not from its own settings. Local switching is refused; the x-meridian-profile header still overrides per request."]
+    if routing_mode == .Some("priority") {
+        lines.push("[PROXY] Routing is \"priority\", which dispatches unpinned requests across the pool without consulting the active profile — follow mode will have no visible effect on them.")
+    }
+    lines
+}

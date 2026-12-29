@@ -1,0 +1,127 @@
+priv fn empty_strs() -> Vec<str> {
+    []
+}
+
+priv fn empty_env() -> Vec<(str, str)> {
+    []
+}
+
+priv fn golden_active(active: str, order: Vec<str>, ex: Vec<str>, assigned: Option<str>) -> Vec<str> {
+    choose_active_priority_candidates(active, order, { id => ex.contains(id) }, assigned)
+}
+
+priv fn golden_extra(policy: blood_meridian.config.ExtraUsagePolicy, drawing: Vec<str>, avail: Vec<str>) -> ExtraUsageOrder {
+    let pool: Vec<str> = ["a", "b", "c", "d"]
+    order_for_extra_usage(pool, policy, { id => drawing.contains(id) }, { id => avail.contains(id) })
+}
+
+priv fn detail_json(details: Vec<MarkDetail>) -> str {
+    let items: Vec<Js> = []
+    for d in details {
+        let f: Vec<(str, Js)> = [("id", .Str(d.id.clone()))]
+        if d.model_family is .Some(fam) {
+            f.push(("modelFamily", .Str(fam.as_str())))
+        }
+        f.push(("until", .Num(d.mark.until)))
+        f.push(("reason", .Str(d.mark.reason.clone())))
+        f.push(("markedAt", .Num(d.mark.marked_at)))
+        f.push(("buckets", str_list(d.mark.buckets)))
+        f.push(("quota", .Bool(d.mark.quota)))
+        f.push(("nonQuotaUntil", js_num_or_null(d.mark.non_quota_until)))
+        f.push(("unidentifiedQuotaUntil", js_num_or_null(d.mark.unidentified_quota_until)))
+        items.push(.Obj(f))
+    }
+    js_stringify(.Arr(items), 0)
+}
+
+priv fn hold_json(h: Option<WeeklyReserveHold>) -> str {
+    let .Some(v) = h else { return "null" }
+    let f: Vec<(str, Js)> = [("utilization", .Num(v.utilization))]
+    if v.until is .Some(u) {
+        f.push(("until", .Num(u)))
+    }
+    js_stringify(.Obj(f), 0)
+}
+
+priv fn sdk_entry(json: str, observed_at: f64) -> RateLimitEntry {
+    let fields: Vec<(str, Js)> = []
+    let parsed = js_parse(json) ?? .Null
+    if parsed is .Obj(members) {
+        for f in members {
+            if f.0 != "observedAt" {
+                fields.push(f.clone())
+            }
+        }
+    }
+    RateLimitEntry { fields, observed_at }
+}
+
+priv fn entries_json(entries: Vec<RateLimitEntry>) -> str {
+    let items: Vec<Js> = []
+    for e in entries {
+        items.push(e.to_js())
+    }
+    js_stringify(.Arr(items), 0)
+}
+
+priv fn target_json(t: FollowTarget) -> str {
+    let v: Js = match t {
+        .Off => .Obj([("kind", .Str("off"))]),
+        .On(url) => .Obj([("kind", .Str("on")), ("url", .Str(url.clone()))]),
+        .Invalid { raw, message } => .Obj([("kind", .Str("invalid")), ("raw", .Str(raw.clone())), ("message", .Str(message.clone()))]),
+    }
+    js_stringify(v, 0)
+}
+
+priv fn roster_json(r: Option<FollowedRoster>) -> str {
+    let .Some(v) = r else { return "null" }
+    let adoptable: Vec<Js> = []
+    for p in v.adoptable {
+        adoptable.push(.Obj([("id", .Str(p.id.clone())), ("credentialDir", .Str(p.credential_dir.clone()))]))
+    }
+    js_stringify(.Obj([("adoptable", .Arr(adoptable)), ("unadoptable", str_list(v.unadoptable))]), 0)
+}
+
+priv fn golden_profiles(json: str) -> Vec<ProfileConfig> {
+    match read_disk_profiles("profiles.json", .Some(json.clone())) {
+        .Loaded(ps) => ps,
+        _ => [],
+    }
+}
+
+priv fn golden_resolve(ps: Vec<ProfileConfig>, requested: Option<str>, default_profile: Option<str>) -> ResolvedProfile {
+    let paths = blood_meridian.config.resolve_paths(blood_meridian.config.Env.from_pairs([("MERIDIAN_CONFIG_DIR", "/tmp/meridian-golden")]), "/home/golden")
+    resolve_profile(ps, paths, default_profile, requested, .None, .None, .None).profile
+}
+
+priv fn listed_json(l: Vec<ListedProfile>) -> str {
+    let items: Vec<Js> = []
+    for p in l {
+        items.push(p.to_js())
+    }
+    js_stringify(.Arr(items), 0)
+}
+
+priv fn orgs_json(records: Vec<(str, OrganizationRecord)>) -> str {
+    let fields: Vec<(str, Js)> = []
+    for r in records {
+        fields.push((r.0.clone(), r.1.to_js()))
+    }
+    js_stringify(.Obj(fields), 0)
+}
+
+priv fn auth_records_json(records: Vec<(str, AuthRecord)>) -> str {
+    let fields: Vec<(str, Js)> = []
+    for r in records {
+        fields.push((r.0.clone(), r.1.to_js()))
+    }
+    js_stringify(.Obj(fields), 0)
+}
+
+priv fn golden_step(u: AuthUpdate, before: Option<AuthRecord>, mut lines: Vec<str>) -> Option<AuthRecord> {
+    for e in u.events {
+        lines.push(describe_auth_lifecycle_event(e, before))
+    }
+    lines.push(js_stringify(u.record.to_js(), 0))
+    .Some(u.record.clone())
+}

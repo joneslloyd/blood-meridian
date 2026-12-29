@@ -1,0 +1,243 @@
+namespace blood_meridian.routing
+
+// Per-profile SDK rate-limit state (src/proxy/rateLimitStore.ts). Each entry
+// keeps every field of the SDK's `rate_limit_info` in its original order, as
+// the object spread does, so it serialises as upstream's does.
+
+/// `MIN_EPOCH_MS` (rateLimitStore.ts:52).
+pub const MIN_EPOCH_MS: f64 = 100000000000.0
+
+/// `toEpochMs` (rateLimitStore.ts:69): seconds become milliseconds; a
+/// value already in milliseconds passes through. Non-positive, non-finite
+/// and missing values are `.None`.
+pub fn to_epoch_ms(value: Option<f64>) -> Option<f64> {
+    let .Some(v) = value else { return .None }
+    if !v.is_finite() || v <= 0.0 {
+        return .None
+    }
+    if v < MIN_EPOCH_MS {
+        return .Some(js_round(v * 1000.0))
+    }
+    .Some(v)
+}
+
+/// `Math.round`: halves round towards positive infinity.
+pub fn js_round(x: f64) -> f64 {
+    let f = x.floor()
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
+/// `RateLimitEntry` (rateLimitStore.ts:74): the SDK info's own fields with
+/// `resetsAt` and `overageResetsAt` normalised and `observedAt` stamped.
+@derive(Eq, Show)
+pub struct RateLimitEntry {
+    /// Every defined member, in JavaScript property order.
+    pub fields: Vec<(str, Js)>
+    pub observed_at: f64
+}
+
+priv fn field_of(e: RateLimitEntry, key: str) -> Option<Js> {
+    for f in e.fields {
+        if f.0 == key {
+            return .Some(f.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn RateLimitEntry.status(e: RateLimitEntry) -> Option<str> { Js.str_of(field_of(e, "status")) }
+pub fn RateLimitEntry.rate_limit_type(e: RateLimitEntry) -> Option<str> { Js.str_of(field_of(e, "rateLimitType")) }
+pub fn RateLimitEntry.utilization(e: RateLimitEntry) -> Option<f64> { Js.num_of(field_of(e, "utilization")) }
+pub fn RateLimitEntry.resets_at(e: RateLimitEntry) -> Option<f64> { Js.num_of(field_of(e, "resetsAt")) }
+pub fn RateLimitEntry.overage_status(e: RateLimitEntry) -> Option<str> { Js.str_of(field_of(e, "overageStatus")) }
+pub fn RateLimitEntry.overage_resets_at(e: RateLimitEntry) -> Option<f64> { Js.num_of(field_of(e, "overageResetsAt")) }
+pub fn RateLimitEntry.is_using_overage(e: RateLimitEntry) -> Option<bool> { Js.bool_of(field_of(e, "isUsingOverage")) }
+
+/// Whether the member exists (`entry.x !== undefined`).
+pub fn RateLimitEntry.has_field(e: RateLimitEntry, key: str) -> bool {
+    field_of(e, key) is .Some(_)
+}
+
+/// The entry as `JSON.stringify` writes it.
+pub fn RateLimitEntry.to_js(e: RateLimitEntry) -> Js {
+    .Obj(e.fields.clone())
+}
+
+/// The entry's bucket key: `info.rateLimitType ?? "default"`.
+pub fn RateLimitEntry.bucket(e: RateLimitEntry) -> str {
+    match field_of(e, "rateLimitType") {
+        .None | .Some(.Null) => "default",
+        .Some(.Str(s)) => s.clone(),
+        .Some(other) => js_display(other),
+    }
+}
+
+/// `String(v)` for a parsed JSON value.
+pub fn js_display(v: Js) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => blood_meridian.config.js_number_string(n),
+        .Str(s) => s.clone(),
+        .Arr(items) => {
+            let parts: Vec<str> = []
+            for x in items {
+                parts.push(if x is .Null { "" } else { js_display(x) })
+            }
+            std.text.join(parts, ",")
+        },
+        .Obj(_) => "[object Object]",
+    }
+}
+
+/// Builds the entry `record` stores from an SDK `rate_limit_info` object
+/// (rateLimitStore.ts:105). `.None` when `info` is not an object.
+pub fn rate_limit_entry(info: Js, observed_at: f64) -> Option<RateLimitEntry> {
+    let .Obj(src) = info else { return .None }
+    let fields = src.clone()
+    let resets = to_epoch_ms(Js.num_of(Js.get(info, "resetsAt")))
+    let overage = to_epoch_ms(Js.num_of(Js.get(info, "overageResetsAt")))
+    set_or_drop(mut fields, "resetsAt", resets)
+    set_or_drop(mut fields, "overageResetsAt", overage)
+    js_set(mut fields, "observedAt", .Num(observed_at))
+    .Some(RateLimitEntry { fields, observed_at })
+}
+
+priv fn set_or_drop(mut fields: Vec<(str, Js)>, key: str, v: Option<f64>) {
+    match v {
+        .Some(n) => js_set(mut fields, key, .Num(n)),
+        .None => js_delete(mut fields, key),
+    }
+}
+
+/// The process-wide `RateLimitStore` (rateLimitStore.ts:82): per profile,
+/// the latest entry per bucket, in first-recorded order.
+@derive(Eq, Show)
+pub struct RateLimitStore {
+    pub by_profile: Vec<(str, Vec<(str, RateLimitEntry)>)>
+}
+
+pub fn RateLimitStore.new() -> RateLimitStore {
+    RateLimitStore { by_profile: [] }
+}
+
+/// `record(profileId, info, observedAt)`: last write wins per bucket; a
+/// non-object `info` is ignored.
+pub fn RateLimitStore.record(mut s: RateLimitStore, profile_id: str, info: Js, observed_at: f64) {
+    let .Some(entry) = rate_limit_entry(info, observed_at) else { return }
+    let key = entry.bucket()
+    for p in mut s.by_profile {
+        if p.0 == profile_id {
+            for b in mut p.1 {
+                if b.0 == key {
+                    b.1 = entry
+                    return
+                }
+            }
+            p.1.push((key, entry))
+            return
+        }
+    }
+    s.by_profile.push((profile_id.clone(), [(key, entry)]))
+}
+
+/// `getAll(profileId)`: one profile's entries, newest first by
+/// `observedAt` (a stable sort, so ties keep first-recorded order).
+pub fn RateLimitStore.get_all(s: RateLimitStore, profile_id: str) -> Vec<RateLimitEntry> {
+    let out: Vec<RateLimitEntry> = []
+    for p in s.by_profile {
+        if p.0 == profile_id {
+            for b in p.1 {
+                out.push(b.1.clone())
+            }
+        }
+    }
+    out.sort_by { a, b => b.observed_at.cmp(a.observed_at) }
+    out
+}
+
+/// `get(profileId, key)`.
+pub fn RateLimitStore.get(s: RateLimitStore, profile_id: str, key: str) -> Option<RateLimitEntry> {
+    for p in s.by_profile {
+        if p.0 == profile_id {
+            for b in p.1 {
+                if b.0 == key {
+                    return .Some(b.1.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// `size(profileId)`: buckets for one profile, or for every profile.
+pub fn RateLimitStore.size(s: RateLimitStore, profile_id: Option<str>) -> u64 {
+    let total: u64 = 0
+    for p in s.by_profile {
+        if profile_id is .Some(id) {
+            if p.0 == id {
+                return p.1.len()
+            }
+        } else {
+            total += p.1.len()
+        }
+    }
+    total
+}
+
+/// `clearBuckets(profileId, cleared)` (rateLimitStore.ts:134): a cleared
+/// bucket goes unless it carries overage state, which is kept with the base
+/// window reset to `allowed`; clearing `overage` drops the overage fields
+/// from every bucket first.
+pub fn RateLimitStore.clear_buckets(mut s: RateLimitStore, profile_id: str, cleared: [str]) {
+    let drop_profile = false
+    for p in mut s.by_profile {
+        if p.0 != profile_id {
+            continue
+        }
+        let kept: Vec<(str, RateLimitEntry)> = []
+        let old = std.mem.replace(mut p.1, [])
+        for b in old {
+            let entry = b.1.clone()
+            if has(cleared, "overage") {
+                for k in ["overageStatus", "overageResetsAt", "overageDisabledReason", "isUsingOverage"] {
+                    js_delete(mut entry.fields, k)
+                }
+            }
+            if !has(cleared, b.0) {
+                kept.push((b.0.clone(), entry))
+                continue
+            }
+            let has_overage = entry.has_field("overageStatus") || entry.has_field("overageResetsAt")
+                || entry.has_field("overageDisabledReason") || entry.has_field("isUsingOverage")
+            if !has_overage {
+                continue
+            }
+            js_set(mut entry.fields, "status", .Str("allowed"))
+            for k in ["utilization", "resetsAt", "surpassedThreshold"] {
+                js_delete(mut entry.fields, k)
+            }
+            kept.push((b.0.clone(), entry))
+        }
+        p.1 = kept
+        drop_profile = p.1.is_empty()
+    }
+    if drop_profile {
+        RateLimitStore.clear(mut s, .Some(profile_id.clone()))
+    }
+}
+
+/// `clear(profileId)`: one profile, or every profile when `.None`.
+pub fn RateLimitStore.clear(mut s: RateLimitStore, profile_id: Option<str>) {
+    let .Some(id) = profile_id else {
+        s.by_profile = []
+        return
+    }
+    let kept: Vec<(str, Vec<(str, RateLimitEntry)>)> = []
+    for p in s.by_profile {
+        if p.0 != id {
+            kept.push(p.clone())
+        }
+    }
+    s.by_profile = kept
+}

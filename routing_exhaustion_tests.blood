@@ -1,0 +1,363 @@
+namespace blood_meridian.routing
+
+priv const T0: f64 = 1800000000000.0
+priv const DAY: f64 = 86400000.0
+priv const RL: str = "rate_limit_error"
+
+priv fn quota(marked_at: f64, buckets: Vec<str>) -> MarkOptions {
+    MarkOptions { marked_at: .Some(marked_at), buckets: .Some(buckets.clone()), quota: .Some(true) }
+}
+
+priv fn non_quota(marked_at: f64) -> MarkOptions {
+    MarkOptions { marked_at: .Some(marked_at), quota: .Some(false) }
+}
+
+priv fn entry(id: str, until: f64) -> ExhaustionEntry {
+    ExhaustionEntry { id: id.clone(), model_family: .None, until, reason: RL }
+}
+
+priv fn detail_of(mut ex: ProfileExhaustion, now: f64, id: str) -> Mark {
+    for d in ex.detail_snapshot(now) {
+        if d.id == id {
+            return d.mark.clone()
+        }
+    }
+    Mark { token: 0, until: 0.0, reason: "", marked_at: 0.0, buckets: [], quota: false, non_quota_until: .None, unidentified_quota_until: .None }
+}
+
+priv fn weekly_mark() -> Mark {
+    Mark { token: 0, until: T0 + 3.0 * DAY, reason: RL, marked_at: T0, buckets: ["seven_day"], quota: true, non_quota_until: .None, unidentified_quota_until: .None }
+}
+
+priv fn win(t: str, u: Option<f64>, r: f64) -> UsageWindow {
+    UsageWindow { window_type: t.clone(), utilization: u, resets_at: .Some(r) }
+}
+
+priv fn sdk(json: str, observed_at: f64) -> RateLimitEntry {
+    rate_limit_entry(js_parse(json) ?? .Null, observed_at) ?? RateLimitEntry { fields: [], observed_at }
+}
+
+priv fn can_clear(mark: Mark, model_scoped: bool, windows: Vec<UsageWindow>, observed_at: f64, sdk_entries: Vec<RateLimitEntry>, now: f64) -> bool {
+    can_clear_quota_mark_from_usage(QuotaMarkRecoveryInput { mark: mark.clone(), model_scoped, windows: windows.clone(), observed_at, sdk_entries: sdk_entries.clone(), now })
+}
+
+test "ProfileExhaustion marks, expiry and snapshot (routing.test.ts:204-231)" {
+    let ex = ProfileExhaustion.new()
+    ex.mark(T0, "work", T0 + 60000.0, RL, MarkOptions {})
+    assert ex.is_exhausted(T0, "work", .None)
+    assert !ex.is_exhausted(T0, "personal", .None)
+    assert !ex.is_exhausted(T0 + 60001.0, "work", .None)
+    assert ex.snapshot(T0 + 60001.0).is_empty()
+    let b = ProfileExhaustion.new()
+    b.mark(T0, "work", T0 + 120000.0, RL, MarkOptions {})
+    assert b.snapshot(T0) == [entry("work", T0 + 120000.0)]
+    b.mark(T0, "work", T0 + 30000.0, RL, MarkOptions {})
+    assert b.snapshot(T0)[0].until == T0 + 120000.0
+}
+
+test "ProfileExhaustion model marks (routing.test.ts:237-282)" {
+    let ex = ProfileExhaustion.new()
+    ex.mark_model(T0, "work", .Fable, T0 + 60000.0, RL, MarkOptions {})
+    assert ex.is_exhausted(T0, "work", .Some(.Fable))
+    assert !ex.is_exhausted(T0, "work", .Some(.Opus))
+    assert !ex.is_exhausted(T0, "work", .Some(.Sonnet))
+    assert !ex.is_exhausted(T0, "work", .None)
+    assert !ex.is_exhausted(T0, "personal", .Some(.Fable))
+    let wide = ProfileExhaustion.new()
+    wide.mark(T0, "work", T0 + 60000.0, RL, MarkOptions {})
+    assert wide.is_exhausted(T0, "work", .Some(.Opus))
+    let reset = T0 + 3.0 * DAY
+    let heal = ProfileExhaustion.new()
+    heal.mark_model(T0, "work", .Fable, reset, RL, MarkOptions {})
+    assert heal.is_exhausted(reset - 1.0, "work", .Some(.Fable))
+    assert !heal.is_exhausted(reset, "work", .Some(.Fable))
+    assert heal.model_snapshot(reset).is_empty()
+    let rep = ProfileExhaustion.new()
+    rep.mark_model(T0, "work", .Fable, T0 + 120000.0, RL, MarkOptions {})
+    rep.mark_model(T0, "work", .Fable, T0 + 30000.0, RL, MarkOptions {})
+    assert rep.snapshot(T0).is_empty()
+    assert rep.model_snapshot(T0) == [ExhaustionEntry { id: "work", model_family: .Some(.Fable), until: T0 + 120000.0, reason: RL }]
+    let f = ProfileExhaustion.new()
+    f.mark_model(T0, "work", .Fable, T0 + 60000.0, RL, MarkOptions {})
+    f.mark_model(T0, "work", .Opus, T0 + 60000.0, RL, MarkOptions {})
+    f.forget_model("work", .Fable)
+    let fams = f.model_snapshot(T0)
+    assert fams.len() == 1 && fams[0].model_family == .Some(.Opus)
+    f.forget("work")
+    assert f.model_snapshot(T0).is_empty()
+}
+
+test "AssignmentStore LRU (routing.test.ts:330-416)" {
+    let work = PriorityAssignment { profile_id: "work", request_id: .Some("request-1") }
+    let personal = PriorityAssignment { profile_id: "personal", request_id: .Some("request-1") }
+    let s = AssignmentStore.new(10)
+    s.set("a", work)
+    assert s.get("a") == .Some(work.clone())
+    assert s.get("missing") == .None
+    assert s.size() == 1
+    s.set("a", personal)
+    assert s.get("a") == .Some(personal.clone())
+    assert s.size() == 1
+    let stale = s.get_stored("a")
+    let preferred = PriorityAssignment { profile_id: "work", request_id: .Some("request-2") }
+    assert s.compare_and_set("a", stale, preferred)
+    assert !s.compare_and_set("a", stale, personal)
+    assert s.get("a") == .Some(preferred.clone())
+    let two = AssignmentStore.new(2)
+    two.set("a", work)
+    two.set("b", work)
+    two.set("c", work)
+    assert two.size() == 2
+    assert two.get("a") == .None
+    assert two.get("b") == .Some(work.clone())
+    let w = AssignmentStore.new(2)
+    w.set("a", work)
+    w.set("b", work)
+    w.set("a", personal)
+    w.set("c", work)
+    assert w.get("a") == .Some(personal.clone())
+    assert w.get("b") == .None
+    let r = AssignmentStore.new(2)
+    r.set("a", work)
+    r.set("b", work)
+    assert r.get("a") == .Some(work.clone())
+    r.set("c", work)
+    assert r.get("a") == .Some(work.clone())
+    assert r.get("b") == .None
+    let m = AssignmentStore.new(2)
+    m.set("a", work)
+    m.set("b", work)
+    assert m.get("nope") == .None
+    m.set("c", work)
+    assert m.get("a") == .None
+    let z = AssignmentStore.new(0)
+    z.set("a", work)
+    assert z.size() == 0
+    assert z.get("a") == .None
+    let one = AssignmentStore.new(1)
+    one.set("a", work)
+    one.set("b", personal)
+    assert one.size() == 1
+    assert one.get("b") == .Some(personal.clone())
+}
+
+test "compareAndSet matches the stored object, not an equal value (routing.ts:723)" {
+    let work = PriorityAssignment { profile_id: "work", request_id: .None }
+    let s = AssignmentStore.new(10)
+    s.set("a", work)
+    let first = s.get_stored("a")
+    s.set("a", work)
+    assert !s.compare_and_set("a", first, work)
+    assert s.compare_and_set("b", .None, work)
+    assert !s.compare_and_set("b", .None, work)
+}
+
+test "resolveCooldownUntil (routing.test.ts:425-507)" {
+    let now = 1700000000000.0
+    let hour = 3600000.0
+    let d = 600000.0
+    assert resolve_cooldown_until([CooldownWindow { window_type: "seven_day", resets_at: .Some(now + 3.0 * DAY), exhausted: true }], now, d) == now + 3.0 * DAY
+    assert resolve_cooldown_until([CooldownWindow { window_type: "seven_day", resets_at: .Some(now + 5.0 * DAY), exhausted: true }], now, d) == now + 5.0 * DAY
+    assert resolve_cooldown_until([CooldownWindow { window_type: "five_hour", resets_at: .Some(now + 2.0 * hour), exhausted: true }, CooldownWindow { window_type: "seven_day", resets_at: .Some(now + 4.0 * DAY), exhausted: true }], now, d) == now + 4.0 * DAY
+    assert resolve_cooldown_until([CooldownWindow { window_type: "five_hour", resets_at: .Some(now + 2.0 * hour), exhausted: true }], now, d) == now + 2.0 * hour
+    assert resolve_cooldown_until([CooldownWindow { window_type: "five_hour", resets_at: .Some(now + 400.0 * DAY), exhausted: true }], now, d) == now + cooldown_cap_ms("five_hour")
+    assert resolve_cooldown_until([CooldownWindow { window_type: "seven_day", resets_at: .Some(now + 400.0 * DAY), exhausted: true }], now, d) == now + cooldown_cap_ms("seven_day")
+    assert resolve_cooldown_until([CooldownWindow { window_type: "five_hour", resets_at: .Some(now + 2.0 * hour), exhausted: false }, CooldownWindow { window_type: "seven_day", resets_at: .Some(now + 3.0 * DAY), exhausted: false }], now, d) == now + d
+    assert resolve_cooldown_until([CooldownWindow { window_type: "seven_day", resets_at: .Some(now - hour), exhausted: true }], now, d) == now + d
+    assert resolve_cooldown_until([CooldownWindow { window_type: "seven_day", resets_at: .None, exhausted: true }], now, d) == now + d
+    assert resolve_cooldown_until([CooldownWindow { window_type: "seven_day_opus", resets_at: .Some(now + 3.0 * DAY), exhausted: true }], now, d) == now + d
+}
+
+test "per-model weekly buckets (routing.test.ts:289-326)" {
+    assert per_model_bucket_family(.Some("seven_day_fable")) == .Some(.Fable)
+    assert per_model_bucket_family(.Some("seven_day_opus")) == .Some(.Opus)
+    assert per_model_bucket_family(.Some("seven_day_sonnet")) == .Some(.Sonnet)
+    for b in ["five_hour", "seven_day", "seven_day_oauth_apps", "seven_day_cowork", "constructor", ""] {
+        assert per_model_bucket_family(.Some(b.clone())) == .None
+    }
+    assert per_model_bucket_family(.None) == .None
+    let named = LimitDiagnosisFacts { bucket: .Some("seven_day_fable"), reported: true, resets_at: .None }
+    assert per_model_refusal_family(.Some(named.clone()), .Fable) == .Some(.Fable)
+    assert per_model_refusal_family(.Some(LimitDiagnosisFacts { reported: false, ..named.clone() }), .Fable) == .None
+    assert per_model_refusal_family(.Some(named.clone()), .Opus) == .None
+    assert per_model_refusal_family(.Some(LimitDiagnosisFacts { bucket: .Some("seven_day"), ..named.clone() }), .Fable) == .None
+    assert per_model_refusal_family(.None, .Fable) == .None
+    let named_reset = T0 + 2.0 * DAY
+    let observed = T0 + 4.0 * DAY
+    let windows = [CooldownWindow { window_type: "seven_day", resets_at: .Some(T0 + 6.0 * DAY), exhausted: false }, CooldownWindow { window_type: "seven_day_fable", resets_at: .Some(observed), exhausted: true }]
+    assert find_model_cooldown_reset("seven_day_fable", .Some(named_reset), windows, T0) == .Some(named_reset)
+    assert find_model_cooldown_reset("seven_day_fable", .None, windows, T0) == .Some(observed)
+    assert find_model_cooldown_reset("seven_day_fable", .Some(T0 - 1.0), windows, T0) == .Some(observed)
+    let none: Vec<CooldownWindow> = []
+    assert find_model_cooldown_reset("seven_day_fable", .Some(T0 + 30.0 * DAY), none, T0) == .Some(T0 + cooldown_cap_ms("seven_day"))
+    assert find_model_cooldown_reset("seven_day_fable", .None, [CooldownWindow { window_type: "seven_day_fable", resets_at: .Some(T0 + 60000.0), exhausted: false }], T0) == .None
+    assert find_model_cooldown_reset("seven_day_fable", .None, [CooldownWindow { window_type: "seven_day_opus", resets_at: .Some(T0 + 60000.0), exhausted: true }], T0) == .None
+}
+
+test "recovery metadata merges and forgetProfileWide keeps model marks (routing.test.ts:605-632)" {
+    let ex = ProfileExhaustion.new()
+    ex.mark(T0, "work", T0 + 3.0 * DAY, RL, quota(T0, ["seven_day"]))
+    ex.mark_model(T0, "work", .Sonnet, T0 + 3.0 * DAY, RL, quota(T0, ["seven_day_sonnet"]))
+    assert ex.snapshot(T0) == [entry("work", T0 + 3.0 * DAY)]
+    let ex2 = ProfileExhaustion.new()
+    ex2.mark(T0, "work", T0 + 3.0 * DAY, RL, quota(T0, ["seven_day"]))
+    ex2.mark_model(T0, "work", .Fable, T0 + 3.0 * DAY, RL, quota(T0, ["seven_day_fable"]))
+    ex2.mark(T0 + 5000.0, "work", T0 + 2.0 * 3600000.0, RL, quota(T0 + 5000.0, ["five_hour"]))
+    let m = detail_of(mut ex2, T0 + 5000.0, "work")
+    assert m.until == T0 + 3.0 * DAY
+    assert m.marked_at == T0 + 5000.0
+    assert m.buckets == ["seven_day", "five_hour"]
+    assert m.quota && m.non_quota_until == .None && m.unidentified_quota_until == .None
+    ex2.forget_profile_wide("work")
+    assert ex2.snapshot(T0).is_empty()
+    assert ex2.model_snapshot(T0).len() == 1
+}
+
+test "overlapping non-quota refusals in both orders (routing.test.ts:634-660)" {
+    let ex = ProfileExhaustion.new()
+    ex.mark(T0, "work", T0 + 3.0 * DAY, RL, quota(T0, ["seven_day"]))
+    ex.mark(T0, "work", T0 + 600000.0, "billing_error", non_quota(T0 + 1000.0))
+    let w = detail_of(mut ex, T0, "work")
+    assert w.reason == RL && w.non_quota_until == .Some(T0 + 600000.0)
+    ex.mark(T0, "personal", T0 + 600000.0, "billing_error", non_quota(T0))
+    ex.mark(T0, "personal", T0 + 3.0 * DAY, RL, quota(T0 + 1000.0, ["seven_day"]))
+    let p = detail_of(mut ex, T0, "personal")
+    assert p.reason == RL && p.non_quota_until == .Some(T0 + 600000.0)
+    let now = T0 + 3.0 * DAY + 1.0
+    ex.mark(now, "work", now + 7200000.0, RL, quota(now, ["five_hour"]))
+    let fresh = detail_of(mut ex, now, "work")
+    assert fresh.buckets == ["five_hour"] && fresh.non_quota_until == .None
+}
+
+test "canClearQuotaMarkFromUsage basics (routing.test.ts:672-692)" {
+    let windows: Vec<UsageWindow> = [win("seven_day", .Some(0.0), T0 + 3.0 * DAY)]
+    assert can_clear(weekly_mark(), false, windows, T0 + 1.0, [sdk("{\"rateLimitType\":\"seven_day\",\"status\":\"rejected\",\"utilization\":1,\"resetsAt\":${T0 + 3.0 * DAY}}", T0)], T0 + 10000.0)
+    let none: Vec<RateLimitEntry> = []
+    assert !can_clear(weekly_mark(), false, windows, T0 - 1.0, none, T0 + 10000.0)
+    assert !can_clear(weekly_mark(), false, windows, T0, none, T0 + 10000.0)
+    assert !can_clear_quota_mark_from_usage(QuotaMarkRecoveryInput { mark: weekly_mark(), model_scoped: false, windows: windows.clone(), observed_at: T0 + 1000.0, stale: true, sdk_entries: [], now: T0 + 10000.0 })
+    assert !can_clear(Mark { quota: false, ..weekly_mark() }, false, windows, T0 + 1000.0, none, T0 + 10000.0)
+    assert !can_clear(Mark { non_quota_until: .Some(T0 + 20000.0), ..weekly_mark() }, false, windows, T0 + 1000.0, none, T0 + 10000.0)
+    assert !can_clear(Mark { buckets: [], ..weekly_mark() }, false, windows, T0 + 1000.0, none, T0 + 10000.0)
+}
+
+test "canClearQuotaMarkFromUsage buckets (routing.test.ts:694-759)" {
+    let now = T0 + 10000.0
+    let obs = T0 + 5000.0
+    let none: Vec<RateLimitEntry> = []
+    let h = T0 + 3600000.0
+    let wk = T0 + 3.0 * DAY
+    assert !can_clear(weekly_mark(), false, [win("seven_day", .Some(1.0), wk)], obs, none, now)
+    assert !can_clear(weekly_mark(), false, [win("seven_day", .None, wk)], obs, none, now)
+    assert !can_clear(weekly_mark(), false, [win("five_hour", .Some(0.0), h)], obs, none, now)
+    let five = Mark { buckets: ["five_hour"], ..weekly_mark() }
+    assert !can_clear(five, false, [win("seven_day", .Some(0.05), wk), win("five_hour", .Some(1.0), h)], obs, none, now)
+    let dual = Mark { buckets: ["seven_day", "five_hour"], ..weekly_mark() }
+    assert !can_clear(dual, false, [win("seven_day", .Some(0.0), wk), win("five_hour", .Some(1.0), h)], obs, none, now)
+    assert can_clear(dual, false, [win("seven_day", .Some(0.0), wk), win("five_hour", .Some(0.2), h)], obs, none, now)
+    assert !can_clear(weekly_mark(), false, [win("seven_day", .Some(0.0), wk), win("five_hour", .Some(1.0), h)], obs, none, now)
+    let model = Mark { buckets: ["seven_day_sonnet"], ..weekly_mark() }
+    assert can_clear(model, true, [win("seven_day_sonnet", .Some(0.1), wk), win("five_hour", .Some(1.0), h)], obs, none, now)
+    assert !can_clear(model, true, [win("seven_day", .Some(0.0), wk)], obs, none, now)
+}
+
+priv fn reserve_clear(u: f64, obs: f64, wk: f64, now: f64) -> bool {
+    can_clear_quota_mark_from_usage(QuotaMarkRecoveryInput { mark: weekly_mark(), model_scoped: false, windows: [win("seven_day", .Some(u), wk)], observed_at: obs, weekly_reserve_percent: .Some(20.0), sdk_entries: [], now })
+}
+
+test "canClearQuotaMarkFromUsage reserve and SDK rejections (routing.test.ts:761-806)" {
+    let now = T0 + 10000.0
+    let obs = T0 + 5000.0
+    let wk = T0 + 3.0 * DAY
+    assert !reserve_clear(0.85, obs, wk, now)
+    assert !reserve_clear(0.8, obs, wk, now)
+    assert reserve_clear(0.79, obs, wk, now)
+    let windows: Vec<UsageWindow> = [win("seven_day", .Some(0.0), wk)]
+    assert !can_clear(weekly_mark(), false, windows, obs, [sdk("{\"rateLimitType\":\"seven_day\",\"status\":\"rejected\",\"utilization\":1,\"resetsAt\":$wk}", obs)], now)
+    assert !can_clear(weekly_mark(), false, windows, obs, [sdk("{\"rateLimitType\":\"five_hour\",\"status\":\"rejected\",\"utilization\":1,\"resetsAt\":${T0 + 3600000.0}}", T0)], now)
+    assert !can_clear(weekly_mark(), false, windows, obs, [sdk("{\"rateLimitType\":\"seven_day\",\"status\":\"allowed\",\"overageStatus\":\"rejected\",\"overageResetsAt\":$wk}", T0)], now)
+    assert can_clear(weekly_mark(), false, windows, obs, [sdk("{\"rateLimitType\":\"five_hour\",\"status\":\"rejected\",\"utilization\":1,\"resetsAt\":${T0 + 1000.0}}", T0)], now)
+}
+
+test "eligibleBenchedRefreshIds (routing.test.ts:808-823)" {
+    let min_age = 900000.0
+    let now = T0 + 1200000.0
+    let ex = ProfileExhaustion.new()
+    ex.mark(now, "eligible", now + 3.0 * DAY, RL, quota(T0, ["seven_day"]))
+    ex.mark_model(now, "model-only", .Opus, now + 3.0 * DAY, RL, quota(T0, ["seven_day_opus"]))
+    ex.mark(now, "too-young", now + 3.0 * DAY, RL, quota(now - 300000.0, ["seven_day"]))
+    ex.mark(now, "expiring-soon", now + 30000.0, RL, quota(T0, ["five_hour"]))
+    ex.mark(now, "billing", now + 3.0 * DAY, "billing_error", non_quota(T0))
+    ex.mark(now, "unknown-bucket", now + 3.0 * DAY, RL, quota(T0, []))
+    ex.mark(now, "recently-polled", now + 3.0 * DAY, RL, quota(T0, ["seven_day"]))
+    ex.mark(now, "overlapping-billing", now + 3.0 * DAY, RL, quota(T0, ["seven_day"]))
+    ex.mark(now, "overlapping-billing", now + 600000.0, "billing_error", non_quota(T0 + 1000.0))
+    assert eligible_benched_refresh_ids(mut ex, now, min_age, [("recently-polled", now - 120000.0)]) == ["eligible", "model-only"]
+}
+
+test "unidentified quota refusals block until expiry (routing.test.ts:825-885)" {
+    let min_age = 900000.0
+    let ex = ProfileExhaustion.new()
+    ex.mark(T0, "id-then-unid", T0 + 3.0 * DAY, RL, quota(T0, ["seven_day"]))
+    ex.mark(T0, "id-then-unid", T0 + 1800000.0, RL, quota(T0 + 1000.0, []))
+    ex.mark(T0, "unid-then-id", T0 + 1800000.0, RL, quota(T0, []))
+    ex.mark(T0, "unid-then-id", T0 + 3.0 * DAY, RL, quota(T0 + 1000.0, ["seven_day"]))
+    ex.mark(T0, "id-then-longer-unid", T0 + 1200000.0, RL, quota(T0, ["five_hour"]))
+    ex.mark(T0, "id-then-longer-unid", T0 + 3.0 * DAY, RL, quota(T0 + 1000.0, []))
+    let now = T0 + 1200000.0
+    let recovered: Vec<UsageWindow> = [win("seven_day", .Some(0.0), T0 + 3.0 * DAY), win("five_hour", .Some(0.0), T0 + 3600000.0)]
+    let none: Vec<RateLimitEntry> = []
+    for id in ["id-then-unid", "unid-then-id", "id-then-longer-unid"] {
+        let m = detail_of(mut ex, now, id)
+        let want = if id == "id-then-longer-unid" { T0 + 3.0 * DAY } else { T0 + 1800000.0 }
+        assert m.unidentified_quota_until == .Some(want)
+        assert !can_clear(m, false, recovered, now, none, now)
+    }
+    assert eligible_benched_refresh_ids(mut ex, now, min_age, []).is_empty()
+    let later = T0 + 1800000.0
+    assert eligible_benched_refresh_ids(mut ex, later, min_age, []) == ["id-then-unid", "unid-then-id"]
+    for id in ["id-then-unid", "unid-then-id"] {
+        assert can_clear(detail_of(mut ex, later, id), false, recovered, later, none, later)
+    }
+    assert !can_clear(detail_of(mut ex, later, "id-then-longer-unid"), false, recovered, later, none, later)
+}
+
+priv fn five(at: f64) -> MarkOptions {
+    quota(at, ["five_hour"])
+}
+
+test "mark identity by generation token and markedAt (routing.test.ts:887-948)" {
+    let ex = ProfileExhaustion.new()
+    ex.mark(T0, "work", T0 + 60000.0, RL, five(T0))
+    let initial = ex.mark_identity(T0, "work")
+    assert ex.mark_if_matching(T0, "work", initial, T0 + 120000.0, RL, five(T0))
+    assert ex.snapshot(T0)[0].until == T0 + 120000.0
+    ex.forget_profile_wide("work")
+    assert !ex.mark_if_matching(T0, "work", initial, T0 + 300000.0, RL, five(T0))
+    assert ex.snapshot(T0).is_empty()
+    ex.mark(T0, "work", T0 + 60000.0, RL, five(T0))
+    assert !ex.mark_if_matching(T0, "work", initial, T0 + 300000.0, RL, five(T0))
+    assert ex.snapshot(T0)[0].until == T0 + 60000.0
+    let second = ex.mark_identity(T0, "work")
+    ex.mark(T0, "work", T0 + 90000.0, RL, five(T0 + 1000.0))
+    assert !ex.mark_if_matching(T0, "work", second, T0 + 300000.0, RL, five(T0))
+    assert ex.snapshot(T0)[0].until == T0 + 90000.0
+    ex.mark_model(T0, "work", .Fable, T0 + 60000.0, RL, quota(T0, ["seven_day_fable"]))
+    let model_initial = ex.model_mark_identity(T0, "work", .Fable) ?? MarkIdentity { token: 0, marked_at: 0.0 }
+    ex.forget_model("work", .Fable)
+    ex.mark_model(T0, "work", .Fable, T0 + 60000.0, RL, quota(T0, ["seven_day_fable"]))
+    assert !ex.mark_model_if_matching(T0, "work", .Fable, model_initial, T0 + 300000.0, RL, quota(T0, ["seven_day_fable"]))
+    assert ex.model_snapshot(T0)[0].until == T0 + 60000.0
+    ex.forget_profile_wide("work")
+    ex.mark(T0, "work", T0 + 120000.0, RL, five(T0))
+    let before = ex.mark_identity(T0, "work")
+    ex.mark(T0, "work", T0 + 30000.0, "billing_error", non_quota(T0 + 1000.0))
+    assert ex.mark_identity(T0, "work") != before
+    assert !ex.mark_if_matching(T0, "work", before, T0 + 300000.0, RL, five(T0))
+    assert ex.snapshot(T0)[0].until == T0 + 120000.0
+    ex.forget_profile_wide("work")
+    assert ex.mark_if_matching(T0, "work", .None, T0 + 90000.0, RL, five(T0))
+    assert ex.snapshot(T0)[0].until == T0 + 90000.0
+    assert !ex.mark_if_matching(T0, "work", .None, T0 + 300000.0, RL, quota(T0 + 1000.0, ["seven_day"]))
+    assert ex.snapshot(T0)[0].until == T0 + 90000.0
+}

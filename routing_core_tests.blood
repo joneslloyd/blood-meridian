@@ -1,0 +1,127 @@
+namespace blood_meridian.routing
+
+priv fn none_exhausted(id: str) -> bool {
+    id.is_empty() && !id.is_empty()
+}
+
+test "pickStickyProfile is deterministic (routing.test.ts:39)" {
+    for key in ["sess-a", "sess-b", "ses-123", "x"] {
+        let first = pick_sticky_profile(key, ["personal", "work"])
+        for _ in 0..5 {
+            assert pick_sticky_profile(key, ["personal", "work"]) == first
+        }
+    }
+}
+
+test "pickStickyProfile distributes sessions across profiles (routing.test.ts:48)" {
+    let personal: u64 = 0
+    let work: u64 = 0
+    for i in 0..200 {
+        let p = pick_sticky_profile("session-$i", ["personal", "work"]) ?? ""
+        if p == "personal" { personal += 1 } else if p == "work" { work += 1 }
+    }
+    assert personal > 50
+    assert work > 50
+}
+
+test "adding a profile only moves sessions to the new arm (routing.test.ts:59)" {
+    for i in 0..100 {
+        let before = pick_sticky_profile("s-$i", ["personal", "work"]) ?? ""
+        let after = pick_sticky_profile("s-$i", ["personal", "work", "third"]) ?? ""
+        assert after == before || after == "third"
+    }
+}
+
+test "removing a profile only reassigns that arm's sessions (routing.test.ts:75)" {
+    for i in 0..100 {
+        let before = pick_sticky_profile("s-$i", ["personal", "work", "third"]) ?? ""
+        let after = pick_sticky_profile("s-$i", ["personal", "work"]) ?? ""
+        if before != "third" {
+            assert after == before
+        } else {
+            assert after == "personal" || after == "work"
+        }
+    }
+}
+
+test "profile order does not matter (routing.test.ts:90)" {
+    for i in 0..20 {
+        assert pick_sticky_profile("s-$i", ["a", "b", "c"]) == pick_sticky_profile("s-$i", ["c", "a", "b"])
+    }
+}
+
+test "pickStickyProfile: empty inputs and a single profile (routing.test.ts:96-103)" {
+    let none: Vec<str> = []
+    assert pick_sticky_profile("sess", none) == .None
+    assert pick_sticky_profile("", ["personal", "work"]) == .None
+    assert pick_sticky_profile("anything", ["only"]) == .Some("only")
+}
+
+test "hash outputs are pinned (routing.test.ts:105)" {
+    assert rendezvous_stable_guard_holds()
+}
+
+test "resolvePriorityOrder (routing.test.ts:137-152)" {
+    let a = resolve_priority_order(["personal", "work", "ci"], .Some(["work", "personal"]))
+    assert a.order == ["work", "personal", "ci"]
+    assert a.unknown.is_empty()
+    let b = resolve_priority_order(["personal", "work"], .Some(["work", "ghost"]))
+    assert b.order == ["work", "personal"]
+    assert b.unknown == ["ghost"]
+    let c = resolve_priority_order(["personal", "work"], .None)
+    assert c.order == ["personal", "work"]
+}
+
+test "resolvePriorityOrder over an unchecked setting: non-strings are unknown ids" {
+    let r = resolve_priority_order_setting(["5", "work"], .Some([.Num(5.0), .Str("work"), .Str("work"), .Null]))
+    assert r.order == ["work", "5"]
+    assert r.unknown == ["5", "null"]
+}
+
+test "choosePriorityProfile (routing.test.ts:154-166)" {
+    assert choose_priority_profile(["work", "personal"], { id => id == "work" }) == .Some(PriorityPick { id: "personal", all_exhausted: false })
+    assert choose_priority_profile(["work", "personal"], { _ => true }) == .Some(PriorityPick { id: "work", all_exhausted: true })
+    let none: Vec<str> = []
+    assert choose_priority_profile(none, none_exhausted) == .None
+}
+
+priv fn promo(a: PriorityAssignment, policy: blood_meridian.config.PriorityFailback, rid: str, kind: Option<str>) -> bool {
+    should_promote_priority_assignment(PriorityPromotionInput { policy, assignment: a.clone(), request_id: .Some(rid.clone()), request_kind: kind.clone() })
+}
+
+test "shouldPromotePriorityAssignment (routing.test.ts:181)" {
+    let a = PriorityAssignment { profile_id: "personal", request_id: .Some("request-1") }
+    assert !promo(a, .NewConversation, "request-2", .Some("human"))
+    assert !promo(a, .NextUserTurn, "request-1", .Some("human"))
+    assert promo(a, .NextUserTurn, "request-2", .Some("human"))
+    assert !promo(a, .NextUserTurn, "request-2", .Some("synthetic"))
+    assert !promo(a, .NextUserTurn, "request-2", .Some("unknown"))
+    assert !promo(a, .NextUserTurn, "request-2", .None)
+}
+
+test "chooseActivePriorityCandidates (routing.test.ts:537-587)" {
+    assert choose_active_priority_candidates("corp3", ["corp1", "corp2", "corp3"], none_exhausted, .None) == ["corp3", "corp1", "corp2"]
+    assert choose_active_priority_candidates("corp1", ["corp1", "corp2"], none_exhausted, .Some("corp2")) == ["corp1", "corp2"]
+    assert choose_active_priority_candidates("corp1", ["corp1", "corp2", "corp3"], { id => id == "corp1" }, .Some("corp3"))[0] == "corp3"
+    assert choose_active_priority_candidates("corp2", ["corp1", "corp2", "corp3"], { id => id == "corp2" }, .None)[0] == "corp1"
+    assert choose_active_priority_candidates("corp1", ["corp1", "corp2", "corp3"], { id => id == "corp1" || id == "corp3" }, .Some("corp3"))[0] == "corp2"
+    assert choose_active_priority_candidates("corp1", ["corp1", "corp2", "corp3"], { id => id == "corp2" }, .None) == ["corp1", "corp3"]
+    assert choose_active_priority_candidates("corp1", ["corp1", "corp2"], { _ => true }, .None) == ["corp1"]
+    assert choose_active_priority_candidates("corp9", ["corp1"], none_exhausted, .None) == ["corp9", "corp1"]
+    assert choose_active_priority_candidates("corp2", ["corp1", "corp2", "corp1"], none_exhausted, .None) == ["corp2", "corp1"]
+}
+
+test "lastMappedProfile (routing.test.ts:591-598)" {
+    assert last_mapped_profile(["work", "personal"], { id => if id == "work" { .Some(1000.0) } else { .Some(2000.0) } }) == .Some("personal")
+    assert last_mapped_profile(["work", "personal"], { _ => .None }) == .None
+}
+
+test "classifyRouteKind (routing.ts:100)" {
+    assert classify_route_kind(.Some("work"), true, .Some(.ActivePriority)) == .Some(.ActivePriorityHop)
+    assert classify_route_kind(.Some("work"), true, .None) == .Some(.PriorityHop)
+    assert classify_route_kind(.Some("work"), false, .None) == .Some(.Pinned)
+    assert classify_route_kind(.Some(""), false, .None) == .None
+    assert classify_route_kind(.None, false, .Some(.Sticky)) == .Some(.Sticky)
+    assert classify_route_kind(.None, false, .Some(.Active)) == .Some(.Active)
+    assert RouteKind.ActivePriorityHop.as_str() == "active+priority-hop"
+}

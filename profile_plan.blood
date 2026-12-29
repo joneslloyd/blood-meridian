@@ -1,0 +1,368 @@
+namespace blood_meridian.routing
+
+// Plan allowance (src/proxy/planAllowance.ts) and the account records in
+// organizations.json (src/proxy/organizationName.ts, pure and file-format
+// parts), which decide shared-quota twins under pool routing.
+
+/// `PlanAllowance` (planAllowance.ts:24).
+@derive(Eq, Show)
+pub struct PlanAllowance {
+    pub multiplier: Option<str>
+    pub weight: Option<f64>
+    pub label: Option<str>
+    pub account_type: Option<str>
+    pub plan_name: Option<str>
+}
+
+pub fn PlanAllowance.to_js(p: PlanAllowance) -> Js {
+    .Obj([
+        ("multiplier", js_str_or_null(p.multiplier)),
+        ("weight", js_num_or_null(p.weight)),
+        ("label", js_str_or_null(p.label)),
+        ("accountType", js_str_or_null(p.account_type)),
+        ("planName", js_str_or_null(p.plan_name)),
+    ])
+}
+
+/// `normalizeRateLimitTier` (planAllowance.ts:89).
+pub fn normalize_rate_limit_tier(raw: Option<str>) -> Option<str> {
+    let .Some(r) = raw else { return .None }
+    let t = blood_meridian.config.js_trim(r)
+    if t.is_empty() {
+        return .None
+    }
+    let rest: str = t.clone()
+    if t.starts_with("default_claude_") {
+        rest = t[15..].clone()
+    } else if t.starts_with("default_") {
+        rest = t[8..].clone()
+    }
+    .Some(blood_meridian.config.js_lower(rest.replace("_", " ")))
+}
+
+priv struct Tier {
+    label: str
+    family: str
+    plan_name: str
+    multiplier: str
+    weight: f64
+}
+
+priv fn tier(key: str) -> Option<Tier> {
+    if key == "max 20x" { return .Some(Tier { label: "Personal Max", family: "personal", plan_name: "Max 20x", multiplier: "20x", weight: 20.0 }) }
+    if key == "max 5x" { return .Some(Tier { label: "Personal Max", family: "personal", plan_name: "Max 5x", multiplier: "5x", weight: 5.0 }) }
+    if key == "pro" { return .Some(Tier { label: "Personal Pro", family: "personal", plan_name: "Pro", multiplier: "1x", weight: 1.0 }) }
+    if key == "team premium" || key == "team tier 1" { return .Some(Tier { label: "Team Premium", family: "team", plan_name: "Premium seat", multiplier: "6.25x", weight: 6.25 }) }
+    if key == "team standard" { return .Some(Tier { label: "Team Standard", family: "team", plan_name: "Standard seat", multiplier: "1x", weight: 1.0 }) }
+    .None
+}
+
+priv fn family_label(f: str) -> str {
+    if f == "personal" { return "Personal" }
+    if f == "team" { return "Team" }
+    "Enterprise"
+}
+
+priv fn subscription_family(s: str) -> Option<str> {
+    if s == "max" || s == "pro" { return .Some("personal") }
+    if s == "team" { return .Some("team") }
+    if s == "enterprise" { return .Some("enterprise") }
+    .None
+}
+
+priv fn reconcile(t: Tier, declared: Option<str>) -> PlanAllowance {
+    let contradicted = declared is .Some(d) && d != t.family
+    let family = declared ?? t.family.clone()
+    PlanAllowance {
+        multiplier: .Some(t.multiplier.clone()),
+        weight: .Some(t.weight),
+        label: .Some(if contradicted { family_label(family) } else { t.label.clone() }),
+        account_type: .Some(family_label(family)),
+        plan_name: if contradicted { .None } else { .Some(t.plan_name.clone()) },
+    }
+}
+
+/// `planAllowance(fields)` (planAllowance.ts:178): size from the seat tier,
+/// else the rate-limit tier, else a subscription that pins one tier; the
+/// family from `subscriptionType`.
+pub fn plan_allowance(rate_limit_tier: Option<str>, seat_tier: Option<str>, subscription_type: Option<str>) -> PlanAllowance {
+    let subscription: Option<str> = match subscription_type {
+        .Some(s) => {
+            let v = blood_meridian.config.js_lower(blood_meridian.config.js_trim(s))
+            if v.is_empty() { .None } else { .Some(v) }
+        },
+        .None => .None,
+    }
+    let declared: Option<str> = match subscription {
+        .Some(s) => subscription_family(s),
+        .None => .None,
+    }
+    if normalize_rate_limit_tier(seat_tier) is .Some(seat) {
+        if tier(seat) is .Some(t) {
+            return reconcile(t, declared)
+        }
+        if tier("team $seat") is .Some(t) {
+            return reconcile(t, declared)
+        }
+    }
+    if tier(normalize_rate_limit_tier(rate_limit_tier) ?? "") is .Some(t) {
+        return reconcile(t, declared)
+    }
+    if subscription == .Some("pro") && tier("pro") is .Some(t) {
+        return reconcile(t, declared)
+    }
+    PlanAllowance {
+        multiplier: .None,
+        weight: .None,
+        label: .None,
+        account_type: match declared {
+            .Some(f) => .Some(family_label(f)),
+            .None => .None,
+        },
+        plan_name: .None,
+    }
+}
+
+/// `ORGANIZATION_REFRESH_AFTER_MS`, `ORGANIZATION_RETRY_AFTER_MS`
+/// (organizationName.ts:35-39).
+pub const ORGANIZATION_REFRESH_AFTER_MS: f64 = 86400000.0
+pub const ORGANIZATION_RETRY_AFTER_MS: f64 = 300000.0
+
+/// A field that may be absent (`undefined`), `null`, or a value.
+@derive(Eq, Show)
+pub enum Field<T> {
+    Absent
+    Null
+    Value(T)
+}
+
+/// `OrganizationRecord` (organizationName.ts:66).
+@derive(Eq, Show)
+pub struct OrganizationRecord {
+    pub name: Option<str>
+    pub fetched_at: f64
+    pub account_uuid: Field<str>
+    pub organization_uuid: Field<str>
+    pub email: Field<str>
+    pub credential_mark: Field<f64>
+}
+
+priv fn identifier(v: Option<Js>) -> Field<str> {
+    match v {
+        .Some(.Null) => .Null,
+        .Some(.Str(s)) => {
+            let t = blood_meridian.config.js_trim(s)
+            if !t.is_empty() && utf16_len(t) <= 200 { .Value(t) } else { .Absent }
+        },
+        _ => .Absent,
+    }
+}
+
+priv fn push_field(mut f: Vec<(str, Js)>, key: str, v: Field<str>) {
+    match v {
+        .Absent => {},
+        .Null => f.push((key.clone(), .Null)),
+        .Value(s) => f.push((key.clone(), .Str(s.clone()))),
+    }
+}
+
+/// The record as `readOrganizations` lays it out.
+pub fn OrganizationRecord.to_js(r: OrganizationRecord) -> Js {
+    let f: Vec<(str, Js)> = [("name", js_str_or_null(r.name)), ("fetchedAt", .Num(r.fetched_at))]
+    push_field(mut f, "accountUuid", r.account_uuid)
+    push_field(mut f, "organizationUuid", r.organization_uuid)
+    push_field(mut f, "email", r.email)
+    match r.credential_mark {
+        .Absent => {},
+        .Null => f.push(("credentialMark", .Null)),
+        .Value(n) => f.push(("credentialMark", .Num(n))),
+    }
+    .Obj(f)
+}
+
+/// `readOrganizations` (organizationName.ts:98).
+pub fn read_organizations(raw: Js) -> Vec<(str, OrganizationRecord)> {
+    let out: Vec<(str, OrganizationRecord)> = []
+    let .Obj(entries) = raw else { return out }
+    for e in entries {
+        if e.0.is_empty() || !(e.1 is .Obj(_)) {
+            continue
+        }
+        let r = e.1
+        let raw_name = match Js.str_of(Js.get(r, "name")) {
+            .Some(s) => blood_meridian.config.js_trim(s),
+            .None => "",
+        }
+        let name: Option<str> = if !raw_name.is_empty() && utf16_len(raw_name) <= 200 { .Some(raw_name) } else { .None }
+        let account_uuid = identifier(Js.get(r, "accountUuid"))
+        let organization_uuid = identifier(Js.get(r, "organizationUuid"))
+        let account_truthy = account_uuid is .Value(_)
+        if name is .None && !account_truthy {
+            continue
+        }
+        let fetched_at = match Js.num_of(Js.get(r, "fetchedAt")) {
+            .Some(n) => if n.is_finite() { n } else { 0.0 },
+            .None => 0.0,
+        }
+        let credential_mark: Field<f64> = match Js.get(r, "credentialMark") {
+            .Some(.Num(n)) => if n.is_finite() { .Value(n) } else { .Absent },
+            .Some(.Null) => .Null,
+            _ => .Absent,
+        }
+        let rec = OrganizationRecord { name, fetched_at, account_uuid, organization_uuid, email: identifier(Js.get(r, "email")), credential_mark }
+        let placed = false
+        for o in mut out {
+            if o.0 == e.0 {
+                o.1 = rec.clone()
+                placed = true
+            }
+        }
+        if !placed {
+            out.push((e.0.clone(), rec))
+        }
+    }
+    out
+}
+
+/// `organizationNames()` over the file's contents: anything unreadable is
+/// empty.
+pub fn organizations_from(contents: Option<str>) -> Vec<(str, OrganizationRecord)> {
+    let .Some(text) = contents else { return [] }
+    read_organizations(js_parse(text) ?? .Null)
+}
+
+/// `OrganizationLookup` (organizationName.ts:75).
+@derive(Eq, Show)
+pub struct OrganizationLookup {
+    pub name: Option<str>
+    pub account_uuid: Option<str>
+    pub organization_uuid: Option<str>
+    pub email: Option<str>
+}
+
+priv fn ident_or_null(v: Option<Js>) -> Option<str> {
+    match identifier(v) {
+        .Value(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// `extractAccountIdentity` and `extractOrganizationName`
+/// (organizationName.ts:133-162) over an `/api/oauth/profile` body.
+pub fn extract_organization_lookup(body: Js) -> OrganizationLookup {
+    let account = Js.get(body, "account") ?? .Null
+    let organization = Js.get(body, "organization") ?? .Null
+    let name: Option<str> = match Js.str_of(Js.get(organization, "name")) {
+        .Some(s) => {
+            let t = blood_meridian.config.js_trim(s)
+            if t.is_empty() || utf16_len(t) > 200 { .None } else { .Some(t) }
+        },
+        .None => .None,
+    }
+    OrganizationLookup {
+        name,
+        account_uuid: ident_or_null(Js.get(account, "uuid")),
+        organization_uuid: ident_or_null(Js.get(organization, "uuid")),
+        email: match ident_or_null(Js.get(account, "email")) {
+            .Some(e) => .Some(e.clone()),
+            .None => ident_or_null(Js.get(account, "email_address")),
+        },
+    }
+}
+
+/// `rememberOrganization`'s file text (organizationName.ts:204): the record
+/// set or replaced, then `JSON.stringify(merged, null, 2) + "\n"`.
+pub fn remember_organization_text(existing: [(str, OrganizationRecord)], profile_id: str, lookup: OrganizationLookup, credential_mark: Option<f64>, now: f64) -> str {
+    let fields: Vec<(str, Js)> = []
+    for e in existing {
+        fields.push((e.0.clone(), e.1.to_js()))
+    }
+    let rec: Js = .Obj([
+        ("name", js_str_or_null(lookup.name)),
+        ("accountUuid", js_str_or_null(lookup.account_uuid)),
+        ("organizationUuid", js_str_or_null(lookup.organization_uuid)),
+        ("email", js_str_or_null(lookup.email)),
+        ("fetchedAt", .Num(now)),
+        ("credentialMark", js_num_or_null(credential_mark)),
+    ])
+    js_set(mut fields, profile_id, rec)
+    let out = js_stringify(.Obj(fields), 2)
+    out.push("\n")
+    out
+}
+
+/// `organizationNeedsRefresh` (organizationName.ts:167).
+pub fn organization_needs_refresh(record: Option<OrganizationRecord>, now: f64, refresh_after_ms: f64, credential_mark: Option<f64>) -> bool {
+    let .Some(r) = record else { return true }
+    if r.account_uuid is .Absent {
+        return true
+    }
+    if credential_mark is .Some(m) && r.credential_mark != .Value(m) {
+        return true
+    }
+    now - r.fetched_at >= refresh_after_ms
+}
+
+/// `organizationRecordCurrent` (organizationName.ts:186): read for the
+/// access token stored now.
+pub fn organization_record_current(record: Option<OrganizationRecord>, credential_mark: Option<f64>) -> bool {
+    let .Some(r) = record else { return false }
+    if r.account_uuid is .Absent {
+        return false
+    }
+    let .Some(m) = credential_mark else { return false }
+    r.credential_mark == .Value(m)
+}
+
+priv fn org_of(records: [(str, OrganizationRecord)], id: str) -> Option<OrganizationRecord> {
+    for r in records {
+        if r.0 == id {
+            return .Some(r.1.clone())
+        }
+    }
+    .None
+}
+
+/// The first, read-free step of `quotaSharedWith` (server.ts:2327): the
+/// profiles whose saved record names the refused profile's account
+/// (account UUID and organization UUID), the refused one included, in
+/// profile order. Empty when fewer than two qualify.
+pub fn shared_quota_suspects(profile_id: str, profiles: [str], records: [(str, OrganizationRecord)]) -> Vec<str> {
+    let .Some(own) = org_of(records, profile_id) else { return [] }
+    let .Value(acct) = own.account_uuid else { return [] }
+    let .Value(org) = own.organization_uuid else { return [] }
+    if acct.is_empty() || org.is_empty() {
+        return []
+    }
+    let out: Vec<str> = []
+    for p in profiles {
+        let same = p == profile_id || (org_of(records, p) is .Some(r) && r.account_uuid == .Value(acct.clone()) && r.organization_uuid == .Value(org.clone()))
+        if same {
+            out.push(p.clone())
+        }
+    }
+    if out.len() < 2 { [] } else { out }
+}
+
+/// The second step of `quotaSharedWith`: given each suspect's stored
+/// access-token expiry (`.None` when it is not a `claude-max` profile or
+/// the read found none), the twins whose record is current. Empty unless
+/// the refused profile's own record is current too.
+pub fn shared_quota_twins(profile_id: str, suspects: [(str, Option<f64>)], records: [(str, OrganizationRecord)]) -> Vec<str> {
+    let current: Vec<str> = []
+    for s in suspects {
+        if s.1 is .Some(_) && organization_record_current(org_of(records, s.0), s.1) {
+            current.push(s.0.clone())
+        }
+    }
+    if !current.contains(profile_id) {
+        return []
+    }
+    let out: Vec<str> = []
+    for c in current {
+        if c != profile_id {
+            out.push(c.clone())
+        }
+    }
+    out
+}

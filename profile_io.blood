@@ -1,0 +1,139 @@
+namespace blood_meridian.routing
+
+// The thin file layer under the config directory (src/proxy/lockedFile.ts
+// and the readers in profiles.ts, organizationName.ts, authLifecycle.ts):
+// optional reads, the cross-process writer lock, and atomic snapshots.
+// Every path is passed in; nothing here knows where the config lives.
+
+/// `LOCK_WAIT_MS` (lockedFile.ts:9).
+pub const LOCK_WAIT_MS: u64 = 5000
+
+/// The lock was held past the wait; `message` is the caller's busy text.
+@derive(Eq, Show)
+pub struct FileBusy {
+    pub message: str
+}
+
+/// A file's text, `.None` when it does not exist.
+pub fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    .Some(std.sys.Fs.read_text(path)?)
+}
+
+/// `acquire` (lockedFile.ts:13): creates `<file>.lock` exclusively (mode
+/// 0600) after making the directory (0700). `false` while another writer
+/// holds it.
+pub fn try_acquire_file_lock(file: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(file) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = "$file.lock"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock), .ReadWriteCreateNew, 0o600) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .Exists {
+                return false
+            }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    std.sys.Fs.close(move fd)?
+    true
+}
+
+/// `withFileLock`'s wait (lockedFile.ts:27-46): retries every 10 ms for
+/// five seconds, then fails closed. Never steals a lock by age.
+pub fn acquire_file_lock(file: str, busy: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, FileBusy } {
+    let deadline = std.sys.Clock.now() + LOCK_WAIT_MS * 1000000
+    loop {
+        if try_acquire_file_lock(file)? {
+            return
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail FileBusy { message: busy.clone() }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// `locked`'s `finally` (lockedFile.ts:21): removes `<file>.lock`.
+pub fn release_file_lock(file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove("$file.lock")?
+}
+
+priv fn file_name(path: str) -> str {
+    let at: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            at = i + 1
+        }
+    }
+    path[at..].clone()
+}
+
+/// `publishFileSnapshot` (lockedFile.ts:48): a complete file written to a
+/// sibling temporary (mode 0600), synced, and renamed over `file`; readers
+/// see the old file or the new one. Call it holding the writer lock.
+pub fn publish_file_snapshot(file: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(file) ?? "."
+    std.sys.Fs.make_dir_all(dir)?
+    let base = file_name(file)
+    let seed = std.sys.Fs.temp_seed(base)
+    let temporary = std.path.join(dir, ".$base-${seed.0}-${seed.1}.tmp")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, 0o600)?
+    let ok = write_and_sync(fd, contents)
+    std.sys.Fs.close(move fd)?
+    if !ok {
+        std.sys.Fs.remove(temporary) ?? ()
+        fail std.sys.IoError { kind: .Other { code: 5 }, path: temporary.clone() }
+    }
+    std.sys.Fs.rename(temporary, file) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.remove(temporary) ?? ()
+            fail std.sys.IoError { kind, path }
+        },
+    }
+}
+
+priv fn write_and_sync(fd: std.os.Fd, contents: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.write_all(fd, std.bytes.of_str(contents)) ?? { return false }
+    std.sys.Fs.sync(fd, .Stable) ?? { return false }
+    true
+}
+
+/// `readProfileConfigForUpdate` + mutate + `publishProfileConfig` under the
+/// writer lock (profileConfigStore.ts): the profile list after `edit`, or a
+/// refusal that leaves the file untouched.
+@derive(Eq, Show)
+pub enum ProfileStoreError {
+    Busy(str)
+    Invalid(str)
+    Io(str)
+}
+
+pub fn update_profile_config(file: str, edit: (Vec<ProfileConfig>) -> Vec<ProfileConfig>) -> Vec<ProfileConfig> needs { std.sys.Fs, std.sys.Clock } fails { ProfileStoreError } {
+    acquire_file_lock(file, PROFILE_CONFIG_BUSY) catch {
+        FileBusy { message } => { fail ProfileStoreError.Busy(message.clone()) },
+        std.sys.IoError { .. } => { fail ProfileStoreError.Io("$file.lock") },
+    }
+    let outcome = locked_update(file, edit)
+    release_file_lock(file) ?? ()
+    match outcome {
+        .Ok(next) => next,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn locked_update(file: str, edit: (Vec<ProfileConfig>) -> Vec<ProfileConfig>) -> Result<Vec<ProfileConfig>, ProfileStoreError> needs { std.sys.Fs } {
+    let text = read_optional(file) catch {
+        _ => { return .Err(ProfileStoreError.Io(file.clone())) },
+    }
+    let current = read_profile_config_for_update(text) catch {
+        ProfileConfigInvalid { message } => { return .Err(ProfileStoreError.Invalid(message.clone())) },
+    }
+    let next = edit(current)
+    publish_file_snapshot(file, profile_config_text(next)) catch {
+        _ => { return .Err(ProfileStoreError.Io(file.clone())) },
+    }
+    .Ok(next)
+}

@@ -1,0 +1,175 @@
+namespace blood_meridian.routing
+
+// Pool routing's per-request decision (src/proxy/server.ts:3805-4041): from
+// the configured order, weekly-reserve holds, benches, Extra Usage evidence
+// and the session's assignment, the candidates `dispatchPriority` tries in
+// order, or the refusal to send instead. The durable-route lookups that
+// precede it (and their 503s) belong to the session store; their results
+// arrive here as inputs.
+
+/// What the server knows when it chooses a pool route.
+@derive(Eq, Show)
+pub struct PoolInput {
+    /// `Priority` or `ActivePriority`.
+    pub routing_mode: blood_meridian.config.RoutingMode
+    /// `resolvePriorityOrder(...).order` over the effective profiles.
+    pub configured_order: Vec<str>
+    /// `currentWeeklyReserveHolds(configuredOrder)`.
+    pub reserve_holds: Vec<(str, WeeklyReserveHold)>
+    /// Profiles benched for this request's model family
+    /// (`priorityExhaustion.isExhausted(id, modelFamily)`).
+    pub benched: Vec<str>
+    pub extra_usage_policy: blood_meridian.config.ExtraUsagePolicy
+    /// Profiles whose next turn draws Extra Usage (`profileDrawsExtraUsage`).
+    pub drawing_extra_usage: Vec<str>
+    /// The session's assignment: durable route or process-local LRU.
+    pub assignment: Option<PriorityAssignment>
+    /// A durable route exists for this request (`durableRoute` set).
+    pub durable_route: bool
+    /// The durable route's mapping generation is proven current.
+    pub route_mapping_is_current: bool
+    /// The trusted human-turn proof allowed to move profiles
+    /// (`promotionTurn`): its turn id and kind.
+    pub promotion_turn: Option<(str, Option<str>)>
+    pub failback_policy: blood_meridian.config.PriorityFailback
+    /// `resolveProfile(...).id` for an unpinned request (active+priority).
+    pub active_id: str
+}
+
+/// The decision.
+@derive(Eq, Show)
+pub enum PoolDecision {
+    /// Fewer than two profiles or an empty order: route as a single profile.
+    NotPooled
+    /// 503 `overloaded_error` "Durable priority routing state is
+    /// unavailable": a retain-only route names a profile no longer configured.
+    RouteUnavailable
+    /// 429 "Every profile is holding its weekly reserve", `Retry-After` from
+    /// the earliest known reopening.
+    AllReserveHeld { reset_at_ms: Option<f64> }
+    /// 429 "Every profile's plan usage is spent and Extra Usage is off for
+    /// this instance", `Retry-After` from `earliest_plan_reset`.
+    ExtraUsageRefused
+    /// Try these profiles in order (each at most once).
+    Dispatch { candidates: Vec<str>, current_profile: Option<str>, last_resort: Vec<str> }
+}
+
+pub const POOL_ROUTE_UNAVAILABLE_MESSAGE: str = "Durable priority routing state is unavailable"
+pub const POOL_RESERVE_HELD_MESSAGE: str = "Every profile is holding its weekly reserve"
+pub const POOL_EXTRA_USAGE_REFUSED_MESSAGE: str = "Every profile's plan usage is spent and Extra Usage is off for this instance"
+
+priv fn held(holds: [(str, WeeklyReserveHold)], id: str) -> bool {
+    for h in holds {
+        if h.0 == id {
+            return true
+        }
+    }
+    false
+}
+
+/// The pool decision for an unpinned request with more than one effective
+/// profile (server.ts:3812-4041).
+pub fn choose_pool_route(input: PoolInput) -> PoolDecision {
+    let configured = input.configured_order
+    let routable: Vec<str> = []
+    for id in configured {
+        if !held(input.reserve_holds, id) {
+            routable.push(id.clone())
+        }
+    }
+    let all_reserve_held = routable.is_empty()
+    let benched = input.benched
+    let drawing = input.drawing_extra_usage
+    let extra = order_for_extra_usage(if all_reserve_held { configured } else { routable }, input.extra_usage_policy, { id => drawing.contains(id) }, { id => !benched.contains(id) })
+    let order = extra.order.clone()
+    if order.is_empty() {
+        return .NotPooled
+    }
+    let preferred = order[0].clone()
+    let assigned: Option<str> = match input.assignment {
+        .Some(a) => .Some(a.profile_id.clone()),
+        .None => .None,
+    }
+    let should_promote = match input.assignment {
+        .None => false,
+        .Some(a) => input.durable_route
+            && input.route_mapping_is_current
+            && a.profile_id != preferred
+            && order.contains(a.profile_id)
+            && !benched.contains(a.profile_id)
+            && !benched.contains(preferred)
+            && should_promote_priority_assignment(PriorityPromotionInput {
+                policy: input.failback_policy,
+                assignment: a.clone(),
+                request_id: match input.promotion_turn { .Some(t) => .Some(t.0.clone()), .None => .None },
+                request_kind: match input.promotion_turn { .Some(t) => t.1.clone(), .None => .None },
+            }),
+    }
+    let assignment_healthy = assigned is .Some(p) && order.contains(p) && !benched.contains(p) && !extra.last_resort.contains(p)
+    let retain_only: Option<str> = if input.durable_route && input.promotion_turn is .None { assigned.clone() } else { .None }
+    if retain_only is .Some(r) && !configured.contains(r) {
+        return .RouteUnavailable
+    }
+    if all_reserve_held && retain_only is .None {
+        let reset: Option<f64> = .None
+        for h in input.reserve_holds {
+            if h.1.until is .Some(u) {
+                reset = .Some(match reset {
+                    .Some(r) => r.min(u),
+                    .None => u,
+                })
+            }
+        }
+        return .AllReserveHeld { reset_at_ms: reset }
+    }
+    if extra.refused && retain_only is .None {
+        return .ExtraUsageRefused
+    }
+    let candidates: Vec<str> = []
+    if input.routing_mode is .ActivePriority {
+        if retain_only is .Some(r) {
+            candidates = [r.clone()]
+        } else {
+            let holds = input.reserve_holds
+            let last = extra.last_resort
+            for id in choose_active_priority_candidates(input.active_id, order, { id => benched.contains(id) || held(holds, id) || last.contains(id) }, assigned) {
+                if !held(holds, id) && !last.contains(id) {
+                    candidates.push(id.clone())
+                }
+            }
+            for id in order {
+                if last.contains(id) && !benched.contains(id) {
+                    candidates.push(id.clone())
+                }
+            }
+        }
+        if candidates.is_empty() {
+            candidates = [preferred.clone()]
+        }
+    } else {
+        let first: str = match retain_only {
+            .Some(r) => r.clone(),
+            .None => {
+                if should_promote {
+                    preferred.clone()
+                } else if assignment_healthy && assigned is .Some(a) {
+                    a.clone()
+                } else {
+                    match choose_priority_profile(order, { id => benched.contains(id) }) {
+                        .Some(p) => p.id.clone(),
+                        .None => preferred.clone(),
+                    }
+                }
+            },
+        }
+        candidates.push(first.clone())
+        if retain_only is .None {
+            for id in order {
+                if id != first && !benched.contains(id) {
+                    candidates.push(id.clone())
+                }
+            }
+        }
+    }
+    .Dispatch { candidates, current_profile: assigned, last_resort: extra.last_resort.clone() }
+}

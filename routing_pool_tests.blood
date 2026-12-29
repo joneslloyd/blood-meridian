@@ -1,0 +1,130 @@
+namespace blood_meridian.routing
+
+priv fn pool(mode: blood_meridian.config.RoutingMode, order: Vec<str>) -> PoolInput {
+    PoolInput {
+        routing_mode: mode,
+        configured_order: order.clone(),
+        reserve_holds: [],
+        benched: [],
+        extra_usage_policy: .Reserve,
+        drawing_extra_usage: [],
+        assignment: .None,
+        durable_route: false,
+        route_mapping_is_current: false,
+        promotion_turn: .None,
+        failback_policy: .NewConversation,
+        active_id: order[0].clone(),
+    }
+}
+
+priv fn cands(d: PoolDecision) -> Vec<str> {
+    match d {
+        .Dispatch { candidates, .. } => candidates.clone(),
+        _ => [],
+    }
+}
+
+priv fn assign(p: str, rid: Option<str>) -> Option<PriorityAssignment> {
+    .Some(PriorityAssignment { profile_id: p.clone(), request_id: rid.clone() })
+}
+
+test "priority: head of the order, benched profiles skipped (server.ts:4027-4041)" {
+    let i = pool(.Priority, ["a", "b", "c"])
+    assert cands(choose_pool_route(i)) == ["a", "b", "c"]
+    assert cands(choose_pool_route(PoolInput { benched: ["a"], ..i.clone() })) == ["b", "c"]
+    assert cands(choose_pool_route(PoolInput { benched: ["a", "b", "c"], ..i.clone() })) == ["a"]
+}
+
+test "priority keeps a healthy assignment, and moves off a benched one" {
+    let i = PoolInput { assignment: assign("b", .None), ..pool(.Priority, ["a", "b", "c"]) }
+    assert cands(choose_pool_route(i)) == ["b", "a", "c"]
+    assert cands(choose_pool_route(PoolInput { benched: ["b"], ..i.clone() })) == ["a", "c"]
+}
+
+test "next-user-turn promotion needs a durable, current route and a new human turn" {
+    let i = PoolInput {
+        assignment: assign("b", .Some("t1")),
+        durable_route: true,
+        route_mapping_is_current: true,
+        promotion_turn: .Some(("t2", .Some("human"))),
+        failback_policy: .NextUserTurn,
+        ..pool(.Priority, ["a", "b"])
+    }
+    assert cands(choose_pool_route(i)) == ["a", "b"]
+    assert cands(choose_pool_route(PoolInput { failback_policy: .NewConversation, ..i.clone() })) == ["b", "a"]
+}
+
+test "retain-only work keeps its route, even while held, and fails closed when it is gone" {
+    let i = PoolInput { assignment: assign("b", .None), durable_route: true, ..pool(.Priority, ["a", "b"]) }
+    assert cands(choose_pool_route(i)) == ["b"]
+    let h = WeeklyReserveHold { utilization: 0.9, until: .Some(5.0) }
+    assert cands(choose_pool_route(PoolInput { reserve_holds: [("a", h), ("b", h)], ..i.clone() })) == ["b"]
+    assert choose_pool_route(PoolInput { assignment: assign("gone", .None), ..i.clone() }) == .RouteUnavailable
+}
+
+test "weekly reserve: held profiles leave the pool; all held is a 429 with the earliest reset" {
+    let i = pool(.Priority, ["a", "b"])
+    let h = WeeklyReserveHold { utilization: 0.9, until: .Some(50.0) }
+    assert cands(choose_pool_route(PoolInput { reserve_holds: [("a", h)], ..i.clone() })) == ["b"]
+    let h2 = WeeklyReserveHold { utilization: 0.95, until: .Some(20.0) }
+    assert choose_pool_route(PoolInput { reserve_holds: [("a", h), ("b", h2)], ..i.clone() }) == .AllReserveHeld { reset_at_ms: .Some(20.0) }
+}
+
+test "Extra Usage: reserve moves the account last and it is no home; never refuses when none is left" {
+    let i = PoolInput { drawing_extra_usage: ["a"], assignment: assign("a", .None), ..pool(.Priority, ["a", "b"]) }
+    let d = choose_pool_route(i)
+    assert d == .Dispatch { candidates: ["b", "a"], current_profile: .Some("a"), last_resort: ["a"] }
+    let never = PoolInput { extra_usage_policy: .Never, drawing_extra_usage: ["a", "b"], ..pool(.Priority, ["a", "b"]) }
+    assert choose_pool_route(never) == .ExtraUsageRefused
+}
+
+test "active+priority: the active profile first, outranking the assignment" {
+    let i = PoolInput { active_id: "c", assignment: assign("b", .None), ..pool(.ActivePriority, ["a", "b", "c"]) }
+    assert cands(choose_pool_route(i)) == ["c", "a", "b"]
+    assert cands(choose_pool_route(PoolInput { benched: ["c"], ..i.clone() })) == ["b", "a"]
+    let last = PoolInput { drawing_extra_usage: ["c"], ..i.clone() }
+    assert cands(choose_pool_route(last)) == ["b", "a", "c"]
+}
+
+test "planAllowance (plan-allowance.test.ts)" {
+    assert normalize_rate_limit_tier(.Some("default_claude_max_20x")) == .Some("max 20x")
+    assert normalize_rate_limit_tier(.Some("default_team_tier_1")) == .Some("team tier 1")
+    assert normalize_rate_limit_tier(.Some("MAX_5X")) == .Some("max 5x")
+    assert normalize_rate_limit_tier(.Some("   ")) == .None
+    let p = plan_allowance(.Some("default_claude_max_20x"), .None, .None)
+    assert p == PlanAllowance { multiplier: .Some("20x"), weight: .Some(20.0), label: .Some("Personal Max"), account_type: .Some("Personal"), plan_name: .Some("Max 20x") }
+    assert plan_allowance(.None, .Some("standard"), .None).plan_name == .Some("Standard seat")
+    assert plan_allowance(.None, .Some("premium"), .Some("team")).multiplier == .Some("6.25x")
+    let team = plan_allowance(.Some("default_claude_max_5x"), .None, .Some("team"))
+    assert team == PlanAllowance { multiplier: .Some("5x"), weight: .Some(5.0), label: .Some("Team"), account_type: .Some("Team"), plan_name: .None }
+    assert plan_allowance(.None, .None, .Some("max")) == PlanAllowance { multiplier: .None, weight: .None, label: .None, account_type: .Some("Personal"), plan_name: .None }
+    assert plan_allowance(.None, .None, .Some("pro")).multiplier == .Some("1x")
+    assert plan_allowance(.Some("default_claude_max_50x"), .None, .None).multiplier == .None
+    assert plan_allowance(.Some("default_claude_max_5x"), .None, .Some("  ")).label == .Some("Personal Max")
+}
+
+test "organizations (organization-name.test.ts:52-155)" {
+    let l = extract_organization_lookup(js_parse("{\"organization\":{\"name\":\"  Acme Inc  \",\"uuid\":\"org-1\"},\"account\":{\"uuid\":\"acct-1\",\"email_address\":\"a@b.c\"}}") ?? .Null)
+    assert l == OrganizationLookup { name: .Some("Acme Inc"), account_uuid: .Some("acct-1"), organization_uuid: .Some("org-1"), email: .Some("a@b.c") }
+    assert extract_organization_lookup(.Str("Acme")).name == .None
+    let r = read_organizations(js_parse("{\"work\":{\"name\":\"Acme\"},\"x\":{\"name\":\" \"},\"y\":{\"accountUuid\":\"acct\",\"organizationUuid\":\"org\",\"email\":\"a@b.c\",\"credentialMark\":9,\"fetchedAt\":5}}") ?? .Null)
+    assert r.len() == 2
+    assert js_stringify(r[0].1.to_js(), 0) == "{\"name\":\"Acme\",\"fetchedAt\":0}"
+    assert js_stringify(r[1].1.to_js(), 0) == "{\"name\":null,\"fetchedAt\":5,\"accountUuid\":\"acct\",\"organizationUuid\":\"org\",\"email\":\"a@b.c\",\"credentialMark\":9}"
+    let rec = r[1].1.clone()
+    assert !organization_needs_refresh(.Some(rec.clone()), 6.0, ORGANIZATION_REFRESH_AFTER_MS, .Some(9.0))
+    assert organization_needs_refresh(.Some(rec.clone()), 6.0, ORGANIZATION_REFRESH_AFTER_MS, .Some(10.0))
+    assert organization_needs_refresh(.Some(r[0].1.clone()), 1.0, ORGANIZATION_REFRESH_AFTER_MS, .None)
+    assert organization_record_current(.Some(rec.clone()), .Some(9.0))
+    assert !organization_record_current(.Some(rec.clone()), .None)
+}
+
+test "shared-quota twins need matching UUIDs and current records (server.ts:2327)" {
+    let records = read_organizations(js_parse("{\"a\":{\"accountUuid\":\"u\",\"organizationUuid\":\"o\",\"credentialMark\":1},\"b\":{\"accountUuid\":\"u\",\"organizationUuid\":\"o\",\"credentialMark\":2},\"c\":{\"accountUuid\":\"u\",\"organizationUuid\":\"other\",\"credentialMark\":3}}") ?? .Null)
+    let suspects = shared_quota_suspects("a", ["a", "b", "c"], records)
+    assert suspects == ["a", "b"]
+    assert shared_quota_twins("a", [("a", .Some(1.0)), ("b", .Some(2.0))], records) == ["b"]
+    assert shared_quota_twins("a", [("a", .Some(1.0)), ("b", .Some(7.0))], records).is_empty()
+    assert shared_quota_twins("a", [("a", .Some(5.0)), ("b", .Some(2.0))], records).is_empty()
+    assert shared_quota_suspects("c", ["a", "b", "c"], records).is_empty()
+}

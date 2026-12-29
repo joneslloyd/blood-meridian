@@ -1,0 +1,556 @@
+namespace blood_meridian.routing
+
+// Login history, pure parts (src/proxy/authLifecycle.ts): the
+// auth-lifecycle.json format and its transitions. A record is kept as an
+// ordered member list so a rewrite puts every key where upstream does.
+
+/// `DEADLINE_TOLERANCE_MS`, `MAX_AUTH_LIFECYCLE_EVENTS` (authLifecycle.ts:23-26).
+pub const DEADLINE_TOLERANCE_MS: f64 = 300000.0
+pub const MAX_AUTH_LIFECYCLE_EVENTS: u64 = 24
+
+/// The writer-lock refusal (authLifecycle.ts:385).
+pub const AUTH_LIFECYCLE_BUSY: str = "auth-lifecycle.json is locked by another writer. An interrupted writer's lock requires cleanup while all Meridian processes are stopped."
+
+/// `AuthLifecycleRecord` (authLifecycle.ts:61) in JavaScript key order.
+@derive(Eq, Show)
+pub struct AuthRecord {
+    pub fields: Vec<(str, Js)>
+}
+
+/// `AuthLifecycleUpdate` (authLifecycle.ts:81). Events are `Js` objects.
+@derive(Eq, Show)
+pub struct AuthUpdate {
+    pub record: AuthRecord
+    pub events: Vec<Js>
+    pub changed: bool
+}
+
+pub fn AuthRecord.empty() -> AuthRecord {
+    AuthRecord { fields: [("events", .Arr([]))] }
+}
+
+pub fn AuthRecord.num(r: AuthRecord, key: str) -> Option<f64> {
+    Js.num_of(Js.get(.Obj(r.fields.clone()), key))
+}
+
+pub fn AuthRecord.text(r: AuthRecord, key: str) -> Option<str> {
+    Js.str_of(Js.get(.Obj(r.fields.clone()), key))
+}
+
+pub fn AuthRecord.events(r: AuthRecord) -> Vec<Js> {
+    match Js.get(.Obj(r.fields.clone()), "events") {
+        .Some(.Arr(items)) => items.clone(),
+        _ => [],
+    }
+}
+
+pub fn AuthRecord.to_js(r: AuthRecord) -> Js {
+    .Obj(r.fields.clone())
+}
+
+/// `refreshTokenId` (authLifecycle.ts:88): 16 hex digits of SHA-256.
+pub fn refresh_token_id(token: Option<str>) -> Option<str> {
+    let .Some(t) = token else { return .None }
+    if t.is_empty() {
+        return .None
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(t))
+    let hex = std.enc.hex_32(h.finish())
+    .Some(hex[0..16].clone())
+}
+
+priv fn finite_time(v: Option<Js>) -> Option<f64> {
+    let .Some(n) = Js.num_of(v) else { return .None }
+    if n.is_finite() && n > 0.0 && n <= 8.64e15 { .Some(n) } else { .None }
+}
+
+priv fn pos(v: Option<f64>) -> Option<f64> {
+    if v is .Some(n) && n != 0.0 && !n.is_nan() { .Some(n) } else { .None }
+}
+
+priv fn is_event_kind(k: str) -> bool {
+    k == "login" || k == "new_grant" || k == "credential_replaced" || k == "deadline_moved" || k == "logged_out" || k == "recovered"
+}
+
+priv fn is_reason(k: str) -> bool {
+    k == "refresh_rejected" || k == "credentials_cleared"
+}
+
+priv fn is_detail(s: str) -> bool {
+    if s.is_empty() || s.len() > 40 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_token_id(s: str) -> bool {
+    if s.len() != 16 {
+        return false
+    }
+    for i in 0..16 {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_event(raw: Js) -> Option<Js> {
+    if !(raw is .Obj(_)) {
+        return .None
+    }
+    let .Some(at) = finite_time(Js.get(raw, "at")) else { return .None }
+    let .Some(kind) = Js.str_of(Js.get(raw, "kind")) else { return .None }
+    if !is_event_kind(kind) {
+        return .None
+    }
+    let e: Vec<(str, Js)> = [("at", .Num(at)), ("kind", .Str(kind))]
+    if finite_time(Js.get(raw, "refreshTokenExpiresAt")) is .Some(d) {
+        e.push(("refreshTokenExpiresAt", .Num(d)))
+    }
+    if finite_time(Js.get(raw, "previousRefreshTokenExpiresAt")) is .Some(d) {
+        e.push(("previousRefreshTokenExpiresAt", .Num(d)))
+    }
+    if Js.str_of(Js.get(raw, "reason")) is .Some(r) && is_reason(r) {
+        e.push(("reason", .Str(r.clone())))
+    }
+    if Js.str_of(Js.get(raw, "detail")) is .Some(d) && is_detail(d) {
+        e.push(("detail", .Str(d.clone())))
+    }
+    .Some(.Obj(e))
+}
+
+priv fn last_events(events: Vec<Js>) -> Vec<Js> {
+    if events.len() <= MAX_AUTH_LIFECYCLE_EVENTS {
+        return events.clone()
+    }
+    events.slice(events.len() - MAX_AUTH_LIFECYCLE_EVENTS, events.len())
+}
+
+/// `readAuthLifecycles` (authLifecycle.ts:117): malformed fields are
+/// dropped one by one.
+pub fn read_auth_lifecycles(raw: Js) -> Vec<(str, AuthRecord)> {
+    let out: Vec<(str, AuthRecord)> = []
+    let .Obj(entries) = raw else { return out }
+    for e in entries {
+        if e.0.is_empty() || !(e.1 is .Obj(_)) {
+            continue
+        }
+        let r = e.1
+        let f: Vec<(str, Js)> = [("events", .Arr([]))]
+        if finite_time(Js.get(r, "authObtainedAt")) is .Some(t) {
+            f.push(("authObtainedAt", .Num(t)))
+        }
+        if Js.str_of(Js.get(r, "authObtainedVia")) is .Some(v) && (v == "login" || v == "observed") {
+            f.push(("authObtainedVia", .Str(v.clone())))
+        }
+        if finite_time(Js.get(r, "lastRefreshAt")) is .Some(t) {
+            f.push(("lastRefreshAt", .Num(t)))
+        }
+        if finite_time(Js.get(r, "refreshTokenExpiresAt")) is .Some(t) {
+            f.push(("refreshTokenExpiresAt", .Num(t)))
+        }
+        if Js.str_of(Js.get(r, "refreshTokenId")) is .Some(v) && is_token_id(v) {
+            f.push(("refreshTokenId", .Str(v.clone())))
+        }
+        if finite_time(Js.get(r, "firstUnauthedAt")) is .Some(t) && Js.str_of(Js.get(r, "unauthedReason")) is .Some(reason) && is_reason(reason) {
+            f.push(("firstUnauthedAt", .Num(t)))
+            f.push(("unauthedReason", .Str(reason.clone())))
+        }
+        if Js.get(r, "events") is .Some(.Arr(items)) {
+            let events: Vec<Js> = []
+            for item in items {
+                if read_event(item) is .Some(ev) {
+                    events.push(ev)
+                }
+            }
+            js_set(mut f, "events", .Arr(last_events(events)))
+        }
+        put_record(mut out, e.0, AuthRecord { fields: f })
+    }
+    out
+}
+
+priv fn put_record(mut out: Vec<(str, AuthRecord)>, key: str, move r: AuthRecord) {
+    for e in mut out {
+        if e.0 == key {
+            e.1 = r
+            return
+        }
+    }
+    out.push((key.clone(), r))
+}
+
+/// The file text: `JSON.stringify(records, null, 2) + "\n"`.
+pub fn auth_lifecycle_text(records: [(str, AuthRecord)]) -> str {
+    let fields: Vec<(str, Js)> = []
+    for r in records {
+        fields.push((r.0.clone(), r.1.to_js()))
+    }
+    let out = js_stringify(.Obj(fields), 2)
+    out.push("\n")
+    out
+}
+
+/// `authLifecycles()` over the file's contents: absent or unparseable is
+/// empty. Writers use `read_auth_lifecycles_for_update`, which refuses.
+pub fn auth_lifecycles_from(contents: Option<str>) -> Vec<(str, AuthRecord)> {
+    let .Some(text) = contents else { return [] }
+    let v = js_parse(text) ?? .Null
+    read_auth_lifecycles(v)
+}
+
+pub fn read_auth_lifecycles_for_update(contents: Option<str>) -> Vec<(str, AuthRecord)> fails { JsonSyntaxError } {
+    let .Some(text) = contents else { return [] }
+    read_auth_lifecycles(js_parse(text)?)
+}
+
+/// `{ ...records, [key]: record }`.
+pub fn with_auth_record(records: [(str, AuthRecord)], key: str, record: AuthRecord) -> Vec<(str, AuthRecord)> {
+    let out: Vec<(str, AuthRecord)> = []
+    for r in records {
+        out.push(r.clone())
+    }
+    put_record(mut out, key, record.clone())
+    out
+}
+
+/// `renameAuthLifecycleKey`'s change (authLifecycle.ts:593); `.None` when
+/// nothing is written.
+pub fn rename_auth_record(records: [(str, AuthRecord)], from: str, to: str) -> Option<Vec<(str, AuthRecord)>> {
+    if from.is_empty() || to.is_empty() || from == to {
+        return .None
+    }
+    let moved: Option<AuthRecord> = .None
+    let out: Vec<(str, AuthRecord)> = []
+    for r in records {
+        if r.0 == from {
+            moved = .Some(r.1.clone())
+        } else {
+            out.push(r.clone())
+        }
+    }
+    let .Some(m) = moved else { return .None }
+    put_record(mut out, to, m)
+    .Some(out)
+}
+
+/// `removeAuthLifecycleKeys`'s change (authLifecycle.ts:615).
+pub fn remove_auth_records(records: [(str, AuthRecord)], keys: [str]) -> Option<Vec<(str, AuthRecord)>> {
+    let out: Vec<(str, AuthRecord)> = []
+    let removed = false
+    for r in records {
+        if !r.0.is_empty() && has(keys, r.0) {
+            removed = true
+        } else {
+            out.push(r.clone())
+        }
+    }
+    if removed { .Some(out) } else { .None }
+}
+
+priv fn unchanged(r: AuthRecord) -> AuthUpdate {
+    AuthUpdate { record: r.clone(), events: [], changed: false }
+}
+
+priv fn with_event(r: AuthRecord, event: Js) -> AuthUpdate {
+    let events = r.events()
+    events.push(event.clone())
+    let f = r.fields.clone()
+    js_set(mut f, "events", .Arr(last_events(events)))
+    AuthUpdate { record: AuthRecord { fields: f }, events: [event.clone()], changed: true }
+}
+
+priv fn without_logout(r: AuthRecord) -> AuthRecord {
+    let f = r.fields.clone()
+    js_delete(mut f, "firstUnauthedAt")
+    js_delete(mut f, "unauthedReason")
+    AuthRecord { fields: f }
+}
+
+priv fn start_grant(r: AuthRecord, obtained_at: Option<f64>, via: Option<str>, deadline: Option<f64>, token_id: Option<str>) -> AuthRecord {
+    let f: Vec<(str, Js)> = [("events", .Arr(r.events()))]
+    if pos(obtained_at) is .Some(t) { f.push(("authObtainedAt", .Num(t))) }
+    if via is .Some(v) && !v.is_empty() { f.push(("authObtainedVia", .Str(v.clone()))) }
+    if pos(deadline) is .Some(t) { f.push(("refreshTokenExpiresAt", .Num(t))) }
+    if token_id is .Some(v) && !v.is_empty() { f.push(("refreshTokenId", .Str(v.clone()))) }
+    AuthRecord { fields: f }
+}
+
+priv fn opt_eq(a: Option<str>, b: str) -> bool {
+    a is .Some(x) && x == b
+}
+
+priv fn same_deadline(a: Option<f64>, b: Option<f64>) -> bool {
+    a is .Some(x) && b is .Some(y) && (x - y).abs() <= DEADLINE_TOLERANCE_MS
+}
+
+priv fn event_of(at: f64, kind: str) -> Vec<(str, Js)> {
+    [("at", .Num(at)), ("kind", .Str(kind.clone()))]
+}
+
+priv fn mark_logged_out(r: AuthRecord, at: f64, reason: str, detail: Option<str>) -> AuthUpdate {
+    let e = event_of(at, "logged_out")
+    e.push(("reason", .Str(reason.clone())))
+    if pos(r.num("refreshTokenExpiresAt")) is .Some(d) { e.push(("refreshTokenExpiresAt", .Num(d))) }
+    if detail is .Some(d) && !d.is_empty() { e.push(("detail", .Str(d.clone()))) }
+    let f = r.fields.clone()
+    js_set(mut f, "firstUnauthedAt", .Num(at))
+    js_set(mut f, "unauthedReason", .Str(reason.clone()))
+    with_event(AuthRecord { fields: f }, .Obj(e))
+}
+
+priv fn mark_recovered(r: AuthRecord, at: f64) -> AuthUpdate {
+    let e = event_of(at, "recovered")
+    if pos(r.num("refreshTokenExpiresAt")) is .Some(d) { e.push(("refreshTokenExpiresAt", .Num(d))) }
+    with_event(without_logout(r), .Obj(e))
+}
+
+/// `applyLogin` (authLifecycle.ts:196).
+pub fn apply_login(prev: Option<AuthRecord>, at: f64, deadline: Option<f64>, token_id: Option<str>) -> AuthUpdate {
+    let base = prev ?? AuthRecord.empty()
+    let r = start_grant(base, .Some(at), .Some("login"), deadline, token_id)
+    let e = event_of(at, "login")
+    if pos(deadline) is .Some(d) { e.push(("refreshTokenExpiresAt", .Num(d))) }
+    with_event(r, .Obj(e))
+}
+
+/// The credential read's outcome for `applyObservation`.
+@derive(Copy, Eq, Show)
+pub enum Presence {
+    Present
+    Absent
+    Unknown
+}
+
+/// `applyObservation` (authLifecycle.ts:223).
+pub fn apply_observation(prev: Option<AuthRecord>, at: f64, presence: Presence, deadline: Option<f64>, token_id: Option<str>) -> AuthUpdate {
+    let base = prev ?? AuthRecord.empty()
+    if presence is .Unknown {
+        return unchanged(base)
+    }
+    if presence is .Absent {
+        if pos(base.num("firstUnauthedAt")) is .Some(_) {
+            return unchanged(base)
+        }
+        return mark_logged_out(base, at, "credentials_cleared", .None)
+    }
+    let id: Option<str> = if token_id is .Some(t) && !t.is_empty() { token_id.clone() } else { .None }
+    let previous_id = base.text("refreshTokenId")
+    let previous_deadline = base.num("refreshTokenExpiresAt")
+    let prev_id_truthy = previous_id is .Some(p) && !p.is_empty()
+    let token_changed = id is .Some(i) && prev_id_truthy && !opt_eq(previous_id, i)
+    let token_same = id is .Some(i) && opt_eq(previous_id, i)
+    let kept = same_deadline(deadline, previous_deadline)
+    let deadline_changed = pos(deadline).is_some() && pos(previous_deadline).is_some() && !kept
+    if token_changed && deadline_changed {
+        let e = event_of(at, "new_grant")
+        e.push(("refreshTokenExpiresAt", js_num_or_null(deadline)))
+        e.push(("previousRefreshTokenExpiresAt", js_num_or_null(previous_deadline)))
+        return with_event(start_grant(base, .Some(at), .Some("observed"), deadline, id), .Obj(e))
+    }
+    if (token_changed && !kept) || (!token_same && deadline_changed) {
+        let e = event_of(at, "credential_replaced")
+        if pos(deadline) is .Some(d) { e.push(("refreshTokenExpiresAt", .Num(d))) }
+        return with_event(start_grant(base, .None, .None, deadline, id), .Obj(e))
+    }
+    let record = base.clone()
+    let events: Vec<Js> = []
+    let changed = false
+    if id is .Some(i) && !opt_eq(previous_id, i) {
+        js_set(mut record.fields, "refreshTokenId", .Str(i.clone()))
+        changed = true
+    }
+    if pos(deadline) is .Some(d) && !kept {
+        if pos(previous_deadline) is .Some(p) {
+            let e = event_of(at, "deadline_moved")
+            e.push(("refreshTokenExpiresAt", .Num(d)))
+            e.push(("previousRefreshTokenExpiresAt", .Num(p)))
+            events.push(.Obj(e))
+        }
+        let all = record.events()
+        for e in events {
+            all.push(e.clone())
+        }
+        js_set(mut record.fields, "refreshTokenExpiresAt", .Num(d))
+        js_set(mut record.fields, "events", .Arr(last_events(all)))
+        changed = true
+    }
+    let reason = record.text("unauthedReason")
+    if reason == .Some("credentials_cleared") || (reason == .Some("refresh_rejected") && token_changed) {
+        let rec = mark_recovered(record, at)
+        for e in rec.events {
+            events.push(e.clone())
+        }
+        return AuthUpdate { record: rec.record.clone(), events, changed: true }
+    }
+    AuthUpdate { record, events, changed }
+}
+
+/// `applyRefreshSucceeded` (authLifecycle.ts:278).
+pub fn apply_refresh_succeeded(prev: Option<AuthRecord>, at: f64, deadline: Option<f64>, token_id: Option<str>) -> AuthUpdate {
+    let base = prev ?? AuthRecord.empty()
+    let record = base.clone()
+    js_set(mut record.fields, "lastRefreshAt", .Num(at))
+    if token_id is .Some(t) && !t.is_empty() {
+        js_set(mut record.fields, "refreshTokenId", .Str(t.clone()))
+    }
+    let events: Vec<Js> = []
+    let base_deadline = base.num("refreshTokenExpiresAt")
+    if pos(deadline) is .Some(d) && !same_deadline(deadline, base_deadline) {
+        if pos(base_deadline) is .Some(p) {
+            let e = event_of(at, "deadline_moved")
+            e.push(("refreshTokenExpiresAt", .Num(d)))
+            e.push(("previousRefreshTokenExpiresAt", .Num(p)))
+            let all = record.events()
+            all.push(.Obj(e.clone()))
+            js_set(mut record.fields, "events", .Arr(last_events(all)))
+            events.push(.Obj(e))
+        }
+        js_set(mut record.fields, "refreshTokenExpiresAt", .Num(d))
+    }
+    if pos(record.num("firstUnauthedAt")) is .Some(_) {
+        let rec = mark_recovered(record, at)
+        for e in rec.events {
+            events.push(e.clone())
+        }
+        return AuthUpdate { record: rec.record.clone(), events, changed: true }
+    }
+    AuthUpdate { record, events, changed: true }
+}
+
+/// `applyRefreshRejected` (authLifecycle.ts:304).
+pub fn apply_refresh_rejected(prev: Option<AuthRecord>, at: f64, detail: Option<str>, token_id: Option<str>) -> AuthUpdate {
+    let base = prev ?? AuthRecord.empty()
+    let stored = base.text("refreshTokenId")
+    if token_id is .Some(t) && !t.is_empty() && stored is .Some(s) && !s.is_empty() && t != s {
+        return unchanged(base)
+    }
+    if pos(base.num("firstUnauthedAt")) is .Some(_) {
+        return unchanged(base)
+    }
+    mark_logged_out(base, at, "refresh_rejected", detail)
+}
+
+/// `authLifecycleLoggedOut` (authLifecycle.ts:319).
+pub fn auth_lifecycle_logged_out(record: Option<AuthRecord>, access_token_expires_at: Option<f64>, now: f64) -> bool {
+    let .Some(r) = record else { return false }
+    if pos(r.num("firstUnauthedAt")) is .None {
+        return false
+    }
+    if r.text("unauthedReason") != .Some("refresh_rejected") {
+        return true
+    }
+    match pos(access_token_expires_at) {
+        .None => true,
+        .Some(t) => t <= now,
+    }
+}
+
+/// `formatSpan` (authLifecycle.ts:336).
+pub fn format_span(ms: f64) -> str {
+    let sign = if ms < 0.0 { "-" } else { "" }
+    let rest = (ms.abs() / 60000.0).floor()
+    let days = (rest / 1440.0).floor()
+    rest -= days * 1440.0
+    let hours = (rest / 60.0).floor()
+    let minutes = rest - hours * 60.0
+    let d = blood_meridian.config.js_number_string(days)
+    let h = blood_meridian.config.js_number_string(hours)
+    let m = blood_meridian.config.js_number_string(minutes)
+    if days > 0.0 { return "$sign${d}d ${h}h" }
+    if hours > 0.0 { return "$sign${h}h ${m}m" }
+    "$sign${m}m"
+}
+
+priv fn pad(n: i64, width: u64) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, n)
+    while s.len() < width {
+        let t: str = "0"
+        t.push(s)
+        s = t
+    }
+    s
+}
+
+/// `new Date(ms).toISOString()` for years 0 to 9999.
+pub fn iso_string(ms: f64) -> str {
+    let t = ms.floor().to_i64()
+    let days = if t >= 0 { t / 86400000 } else { (t - 86399999) / 86400000 }
+    let rem = t - days * 86400000
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    "${pad(y, 4)}-${pad(m, 2)}-${pad(d, 2)}T${pad(rem / 3600000, 2)}:${pad(rem / 60000 % 60, 2)}:${pad(rem / 1000 % 60, 2)}.${pad(rem % 1000, 3)}Z"
+}
+
+priv fn iso(ms: Option<f64>) -> str {
+    match pos(ms) {
+        .Some(t) => iso_string(t),
+        .None => "unknown",
+    }
+}
+
+/// `describeAuthLifecycleEvent` (authLifecycle.ts:349): one log line per
+/// transition; `record` is the state before it.
+pub fn describe_auth_lifecycle_event(event: Js, record: Option<AuthRecord>) -> str {
+    let at = Js.num_of(Js.get(event, "at")) ?? 0.0
+    let deadline = Js.num_of(Js.get(event, "refreshTokenExpiresAt"))
+    let kind = Js.str_of(Js.get(event, "kind")) ?? ""
+    if kind == "login" {
+        if pos(deadline) is .Some(d) {
+            return "logged in; the refresh deadline is ${iso_string(d)} (in ${format_span(d - at)})"
+        }
+        return "logged in; the refresh deadline arrives with the first refresh"
+    }
+    if kind == "new_grant" {
+        let line = "found a new login on disk; its refresh deadline is ${iso(deadline)}"
+        let previous = Js.num_of(Js.get(event, "previousRefreshTokenExpiresAt"))
+        if pos(previous) is .Some(p) {
+            line.push(" (the previous one was ${iso_string(p)})")
+        }
+        return line
+    }
+    if kind == "credential_replaced" {
+        return "found a different credential on disk; when its login happened is unknown"
+    }
+    if kind == "deadline_moved" {
+        return "refresh deadline moved from ${iso(Js.num_of(Js.get(event, "previousRefreshTokenExpiresAt")))} to ${iso(deadline)} without a new login"
+    }
+    if kind == "recovered" {
+        return "authenticating again"
+    }
+    let why = if Js.str_of(Js.get(event, "reason")) == .Some("credentials_cleared") {
+        "the stored credential has no access token"
+    } else {
+        let detail = Js.str_of(Js.get(event, "detail")) ?? ""
+        if detail.is_empty() { "the refresh was refused" } else { "the refresh was refused ($detail)" }
+    }
+    let parts: Vec<str> = ["logged out: $why"]
+    match pos(deadline) {
+        .Some(d) => {
+            let when = if d <= at { "${format_span(at - d)} ago" } else { "${format_span(d - at)} early" }
+            parts.push("refresh deadline ${iso_string(d)} ($when)")
+        },
+        .None => parts.push("refresh deadline unknown"),
+    }
+    if record is .Some(r) && pos(r.num("authObtainedAt")) is .Some(o) {
+        parts.push("logged in ${format_span(at - o)} earlier")
+    }
+    std.text.join(parts, "; ")
+}

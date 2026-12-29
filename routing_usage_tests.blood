@@ -1,0 +1,154 @@
+namespace blood_meridian.routing
+
+priv const NOW: f64 = 1800000000000.0
+priv const HOUR: f64 = 3600000.0
+priv const ONE_DAY: f64 = 86400000.0
+
+priv fn reading(u: Option<f64>, resets: Option<f64>, observed: f64) -> WeeklyUsageReading {
+    WeeklyUsageReading { utilization: u, resets_at: resets, observed_at: observed }
+}
+
+priv fn ev(json: str, observed_at: f64) -> RateLimitEntry {
+    rate_limit_entry(js_parse(json) ?? .Null, observed_at) ?? RateLimitEntry { fields: [], observed_at }
+}
+
+priv fn oauth_snap(u: f64, fetched_at: f64, t: str) -> UsageSnapshot {
+    UsageSnapshot { windows: [UsageWindow { window_type: t.clone(), utilization: .Some(u), resets_at: .Some(NOW + HOUR) }], extra_usage: .None, fetched_at }
+}
+
+priv fn draws(sdk: Vec<RateLimitEntry>, oauth: Option<UsageSnapshot>) -> bool {
+    draws_extra_usage(ExtraUsageEvidence { sdk: sdk.clone(), oauth: oauth.clone() }, NOW)
+}
+
+priv fn personal_readings(id: str) -> Vec<WeeklyUsageReading> {
+    if id == "centeva" { return [reading(.Some(0.99), .Some(NOW + ONE_DAY), NOW)] }
+    if id == "personal" { return [reading(.Some(0.82), .Some(NOW + 2.0 * ONE_DAY), NOW)] }
+    if id == "work" { return [reading(.Some(0.4), .Some(NOW + 3.0 * ONE_DAY), NOW)] }
+    []
+}
+
+test "weeklyReserveHold (weekly-reserve.test.ts:53-93)" {
+    assert weekly_reserve_hold(20.0, [reading(.Some(0.8), .Some(NOW + ONE_DAY), NOW)], NOW) == .Some(WeeklyReserveHold { utilization: 0.8, until: .Some(NOW + ONE_DAY) })
+    assert weekly_reserve_hold(20.0, [reading(.Some(0.79), .Some(NOW + ONE_DAY), NOW)], NOW) == .None
+    let older = reading(.Some(0.9), .Some(NOW + ONE_DAY), NOW - 60000.0)
+    let newer = reading(.Some(0.5), .Some(NOW + ONE_DAY), NOW - 1000.0)
+    assert weekly_reserve_hold(20.0, [older, newer], NOW) == .None
+    assert (weekly_reserve_hold(20.0, [newer, WeeklyUsageReading { observed_at: NOW, ..older }], NOW) ?? WeeklyReserveHold { utilization: 0.0, until: .None }).utilization == 0.9
+    assert weekly_reserve_hold(20.0, [reading(.Some(0.95), .Some(NOW - 1.0), NOW)], NOW) == .None
+    assert weekly_reserve_hold(20.0, [reading(.None, .Some(NOW + ONE_DAY), NOW)], NOW) == .None
+    let none: Vec<WeeklyUsageReading> = []
+    assert weekly_reserve_hold(20.0, none, NOW) == .None
+    assert weekly_reserve_hold(20.0, [reading(.Some(0.85), .None, NOW)], NOW) == .Some(WeeklyReserveHold { utilization: 0.85, until: .None })
+    assert weekly_reserve_hold(20.0, [reading(.Some(0.85), .None, NOW - WEEKLY_RESERVE_UNKNOWN_RESET_MAX_AGE_MS - 1.0)], NOW) == .None
+    assert weekly_reserve_hold(20.0, [reading(.Some(0.85), .None, NOW - WEEKLY_RESERVE_UNKNOWN_RESET_MAX_AGE_MS + 1.0)], NOW) is .Some(_)
+    assert weekly_reserve_hold(20.0, [reading(.Some(0.85), .Some(NOW + ONE_DAY), NOW - 3.0 * ONE_DAY)], NOW) is .Some(_)
+}
+
+test "weeklyReserveHolds (weekly-reserve.test.ts:95-111)" {
+    let holds = weekly_reserve_holds(["centeva", "personal", "work"], [("personal", 20.0), ("work", 20.0)], personal_readings, NOW)
+    assert holds.len() == 1 && holds[0].0 == "personal"
+    let none: Vec<(str, f64)> = []
+    assert weekly_reserve_holds(["centeva", "personal"], none, personal_readings, NOW).is_empty()
+}
+
+priv fn usage_09(id: str) -> Vec<WeeklyUsageReading> {
+    if id == "personal" { [reading(.Some(0.9), .Some(NOW + ONE_DAY), NOW)] } else { [] }
+}
+
+priv fn usage_05(id: str) -> Vec<WeeklyUsageReading> {
+    if id == "personal" { [reading(.Some(0.5), .Some(NOW + ONE_DAY), NOW)] } else { [] }
+}
+
+test "WeeklyReserveTracker reports a hold and a release once (weekly-reserve.test.ts:119-131)" {
+    let ids = ["centeva", "personal"]
+    let parsed = blood_meridian.config.WeeklyReserves { reserves: [("personal", 20.0)], invalid: [] }
+    let t = WeeklyReserveTracker.new()
+    let first = t.evaluate(ids, ids, parsed, usage_09, NOW)
+    assert first.holds.len() == 1 && first.holds[0].0 == "personal"
+    assert first.events.len() == 1 && first.events[0].name() == "priority.weekly_reserve_held"
+    assert js_stringify(first.events[0].data(), 0) == "{\"profile\":\"personal\",\"utilization\":0.9,\"until\":1800086400000}"
+    assert t.evaluate(ids, ids, parsed, usage_09, NOW).events.is_empty()
+    let released = t.evaluate(ids, ids, parsed, usage_05, NOW)
+    assert released.holds.is_empty()
+    assert released.events == [.Released("personal")]
+}
+
+test "WeeklyReserveTracker reports invalid and unknown ids once (weekly-reserve.test.ts:133-141)" {
+    let ids = ["centeva", "personal"]
+    let bad = blood_meridian.config.WeeklyReserves { reserves: [("persnal", 20.0)], invalid: ["work=abc"] }
+    let t = WeeklyReserveTracker.new()
+    let first = t.evaluate(ids, ids, bad, usage_09, NOW)
+    assert first.events == [.Invalid(["work=abc"]), .UnknownIds(["persnal"])]
+    assert t.evaluate(ids, ids, bad, usage_09, NOW).events.is_empty()
+}
+
+test "drawsExtraUsage (extra-usage-routing.test.ts:32-76)" {
+    assert draws([ev("{\"isUsingOverage\":true,\"resetsAt\":${NOW + HOUR}}", NOW - 1000.0)], .None)
+    assert !draws([ev("{\"isUsingOverage\":true,\"resetsAt\":${NOW - 1.0}}", NOW - HOUR)], .None)
+    assert draws([ev("{\"isUsingOverage\":true}", NOW - 1000.0)], .None)
+    assert !draws([ev("{\"isUsingOverage\":true}", NOW - WEEKLY_RESERVE_UNKNOWN_RESET_MAX_AGE_MS - 1.0)], .None)
+    assert draws([], .Some(oauth_snap(1.0, NOW - 1000.0, "five_hour")))
+    assert draws([], .Some(oauth_snap(1.0, NOW - 1000.0, "seven_day")))
+    assert !draws([], .Some(oauth_snap(0.97, NOW - 1000.0, "five_hour")))
+    assert !draws([], .Some(oauth_snap(1.0, NOW - 1000.0, "seven_day_opus")))
+    for t in ["five_hour", "seven_day", "default", "overage"] {
+        assert draws([ev("{\"isUsingOverage\":true,\"resetsAt\":${NOW + HOUR},\"rateLimitType\":\"$t\"}", NOW - 1000.0)], .None)
+    }
+    assert !draws([ev("{\"isUsingOverage\":true,\"resetsAt\":${NOW + HOUR},\"rateLimitType\":\"seven_day_opus\"}", NOW - 1000.0)], .None)
+    assert !draws([ev("{\"isUsingOverage\":false,\"resetsAt\":${NOW + HOUR}}", NOW - 10.0)], .Some(oauth_snap(1.0, NOW - 1000.0, "five_hour")))
+    assert draws([ev("{\"isUsingOverage\":false,\"resetsAt\":${NOW + HOUR}}", NOW - 5000.0)], .Some(oauth_snap(1.0, NOW - 1000.0, "five_hour")))
+    assert !draws([], .None)
+}
+
+priv fn draw_a(id: str) -> bool { id == "a" }
+priv fn draw_b(id: str) -> bool { id == "b" }
+priv fn draw_all(id: str) -> bool { !id.is_empty() }
+
+test "orderForExtraUsage (extra-usage-routing.test.ts:78-101)" {
+    let order = ["a", "b", "c"]
+    let r = order_for_extra_usage(order, .Reserve, draw_a, draw_all)
+    assert r == ExtraUsageOrder { order: ["b", "c", "a"], last_resort: ["a"], refused: false }
+    let k = order_for_extra_usage(order, .Reserve, draw_a, draw_a)
+    assert k == ExtraUsageOrder { order: ["a", "b", "c"], last_resort: [], refused: false }
+    assert order_for_extra_usage(order, .Reserve, draw_all, draw_all).order == ["a", "b", "c"]
+    assert order_for_extra_usage(order, .Never, draw_b, draw_all) == ExtraUsageOrder { order: ["a", "c"], last_resort: [], refused: false }
+    assert order_for_extra_usage(order, .Never, draw_all, draw_all) == ExtraUsageOrder { order: ["a", "b", "c"], last_resort: [], refused: true }
+    assert order_for_extra_usage(order, .Immediately, draw_a, draw_all) == ExtraUsageOrder { order: ["a", "b", "c"], last_resort: [], refused: false }
+}
+
+test "priorityCooldownDecision tiers (server.ts:2020)" {
+    let named = LimitDiagnosisFacts { bucket: .Some("five_hour"), reported: true, resets_at: .Some(NOW + HOUR) }
+    let none: Vec<RateLimitEntry> = []
+    assert priority_cooldown_decision(.Some(named), none, NOW) == CooldownDecision { until: NOW + HOUR, buckets: ["five_hour"] }
+    let weekly = [ev("{\"rateLimitType\":\"seven_day\",\"status\":\"rejected\",\"resetsAt\":${NOW + 2.0 * ONE_DAY}}", NOW)]
+    assert priority_cooldown_decision(.None, weekly, NOW) == CooldownDecision { until: NOW + 2.0 * ONE_DAY, buckets: ["seven_day"] }
+    let guess = LimitDiagnosisFacts { bucket: .Some("seven_day_opus"), reported: true, resets_at: .None }
+    assert priority_cooldown_decision(.Some(guess), none, NOW) == CooldownDecision { until: NOW + PRIORITY_DEFAULT_COOLDOWN_MS, buckets: ["seven_day_opus"] }
+    assert priority_cooldown_decision(.None, none, NOW) == CooldownDecision { until: NOW + PRIORITY_DEFAULT_COOLDOWN_MS, buckets: [] }
+    assert observed_reset_at_ms(.None, weekly, NOW) == .Some(NOW + 2.0 * ONE_DAY)
+}
+
+priv fn entries(id: str) -> Vec<RateLimitEntry> {
+    if id == "a" { [ev("{\"rateLimitType\":\"five_hour\",\"resetsAt\":${NOW + HOUR}}", NOW), ev("{\"rateLimitType\":\"seven_day_opus\",\"resetsAt\":${NOW + 60.0}}", NOW)] } else { [] }
+}
+
+priv fn snaps(id: str) -> Option<UsageSnapshot> {
+    if id == "b" { .Some(oauth_snap(1.0, NOW, "seven_day")) } else { .None }
+}
+
+test "earliestPlanReset and the last-resort log key (server.ts:1978-1994)" {
+    assert earliest_plan_reset(["a", "b"], entries, snaps, NOW) == .Some(NOW + HOUR)
+    assert earliest_plan_reset(["c"], entries, snaps, NOW) == .None
+    assert extra_usage_last_resort_key(["b", "a", "B"]) == "B,a,b"
+}
+
+test "OAuth usage snapshot windows and Extra Usage (oauthUsage.ts:394)" {
+    let raw = js_parse("{\"five_hour\":{\"utilization\":42.5,\"resets_at\":\"2026-12-29T10:00:00.123456+00:00\"},\"seven_day\":null,\"seven_day_opus\":{\"utilization\":null,\"resets_at\":null},\"limits\":[{\"kind\":\"weekly_scoped\",\"percent\":100,\"resets_at\":\"2027-01-01T00:00:00Z\",\"scope\":{\"model\":{\"display_name\":\" Claude Fable 5 \"}}},{\"kind\":\"weekly_scoped\",\"percent\":5,\"scope\":{\"model\":{\"id\":\"five_hour\"}}}],\"extra_usage\":{\"is_enabled\":1,\"monthly_limit\":500,\"used_credits\":725,\"utilization\":100,\"decimal_places\":5}}") ?? .Null
+    let s = build_usage_snapshot(raw, 7.0)
+    assert s.windows == [UsageWindow { window_type: "five_hour", utilization: .Some(0.425), resets_at: .Some(1798538400123.0) }, UsageWindow { window_type: "seven_day_fable_5", utilization: .Some(1.0), resets_at: .Some(1798761600000.0) }, UsageWindow { window_type: "seven_day_five_hour", utilization: .Some(0.05), resets_at: .None }]
+    assert s.extra_usage == .Some(ExtraUsageInfo { is_enabled: true, monthly_limit: 5.0, used_credits: 7.25, utilization: .Some(1.0), currency: "USD", exponent: 2.0 })
+    assert parse_iso_ms("2026-12-29") == .Some(1798502400000.0)
+    assert parse_iso_ms("2026-02-30T00:00:00Z") == .Some(1772409600000.0)
+    assert parse_iso_ms("2026-02-32T00:00:00Z") == .None
+    assert parse_iso_ms("2026-12-29T10:00:00-01:30") == .Some(1798543800000.0)
+}

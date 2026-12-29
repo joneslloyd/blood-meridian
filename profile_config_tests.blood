@@ -1,0 +1,181 @@
+namespace blood_meridian.routing
+
+priv fn test_paths() -> blood_meridian.config.Paths {
+    blood_meridian.config.resolve_paths(blood_meridian.config.Env.empty(), "/home/u")
+}
+
+priv fn profiles_of(json: str) -> Vec<ProfileConfig> {
+    match read_disk_profiles("profiles.json", .Some(json.clone())) {
+        .Loaded(ps) => ps,
+        _ => [],
+    }
+}
+
+priv fn rid(ps: [ProfileConfig], default_profile: Option<str>, requested: Option<str>, active: Option<str>) -> str {
+    resolve_profile(ps, test_paths(), default_profile, requested, .None, .None, active).profile.id
+}
+
+priv fn no_other_pool(id: str) -> bool {
+    id.is_empty() && !id.is_empty()
+}
+
+priv const THREE: str = "[{\"id\":\"personal\",\"type\":\"claude-max\",\"claudeConfigDir\":\"/home/.config/meridian/profiles/personal\"},{\"id\":\"work\",\"type\":\"claude-max\",\"claudeConfigDir\":\"/home/.config/meridian/profiles/work\"},{\"id\":\"api-test\",\"type\":\"api\",\"apiKey\":\"sk-test-123\",\"baseUrl\":\"https://api.example.com\"}]"
+
+test "resolveProfile chain (profiles-unit.test.ts:33-90)" {
+    let none: Vec<ProfileConfig> = []
+    let d = resolve_profile(none, test_paths(), .None, .None, .None, .None, .None).profile
+    assert d == ResolvedProfile { id: "default", profile_type: "claude-max", env: [] }
+    let ps = profiles_of(THREE)
+    let first = resolve_profile(ps, test_paths(), .None, .None, .None, .None, .None).profile
+    assert first == ResolvedProfile { id: "personal", profile_type: "claude-max", env: [("CLAUDE_CONFIG_DIR", "/home/.config/meridian/profiles/personal")] }
+    assert rid(ps, .None, .Some("work"), .None) == "work"
+    let api = resolve_profile(ps, test_paths(), .None, .Some("api-test"), .None, .None, .None).profile
+    assert api == ResolvedProfile { id: "api-test", profile_type: "api", env: [("ANTHROPIC_API_KEY", "sk-test-123"), ("ANTHROPIC_BASE_URL", "https://api.example.com")] }
+    assert rid(ps, .Some("work"), .None, .None) == "work"
+    assert rid(ps, .Some("personal"), .Some("api-test"), .Some("work")) == "api-test"
+    assert rid(ps, .Some("personal"), .None, .Some("api-test")) == "api-test"
+    let unknown = resolve_profile(ps, test_paths(), .None, .Some("nonexistent"), .None, .None, .None)
+    assert unknown.profile.id == "personal"
+    assert unknown.warning == .Some("[meridian] Unknown profile \"nonexistent\". Using first configured profile.")
+}
+
+test "credential shapes (profiles-unit.test.ts:92-168)" {
+    let bare = resolve_profile(profiles_of("[{\"id\":\"bare\",\"type\":\"claude-max\"}]"), test_paths(), .None, .None, .None, .None, .None).profile
+    assert bare.env.is_empty()
+    let bare_api = resolve_profile(profiles_of("[{\"id\":\"bare-api\",\"type\":\"api\"}]"), test_paths(), .None, .None, .None, .None, .None).profile
+    assert bare_api.profile_type == "api" && bare_api.env.is_empty()
+    let ci = resolve_profile(profiles_of("[{\"id\":\"ci\",\"type\":\"oauth-token\",\"oauthToken\":\"sk-ant-oat01-foo\"}]"), test_paths(), .None, .None, .None, .None, .None).profile
+    assert ci.profile_type == "oauth-token"
+    assert ci.env == [("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-foo"), ("CLAUDE_CONFIG_DIR", "/home/u/.config/meridian/profiles/ci")]
+    let inferred = resolve_profile(profiles_of("[{\"id\":\"ci\",\"oauthToken\":\"t\",\"claudeConfigDir\":\"/ignored\"}]"), test_paths(), .None, .None, .None, .None, .None).profile
+    assert inferred.profile_type == "oauth-token" && inferred.env_var("CLAUDE_CONFIG_DIR") == .Some("/home/u/.config/meridian/profiles/ci")
+    let bare_oauth = resolve_profile(profiles_of("[{\"id\":\"bare-oauth\",\"type\":\"oauth-token\"}]"), test_paths(), .None, .None, .None, .None, .None).profile
+    assert bare_oauth.profile_type == "oauth-token" && bare_oauth.env.is_empty()
+    let mixed = profiles_of("[{\"id\":\"personal\",\"claudeConfigDir\":\"/c1\"},{\"id\":\"ci\",\"oauthToken\":\"q\"}]")
+    assert resolve_profile(mixed, test_paths(), .None, .Some("ci"), .None, .None, .Some("personal")).profile.profile_type == "oauth-token"
+    let odd = resolve_profile(profiles_of("[{\"id\":\"x\",\"type\":\"weird\",\"claudeConfigDir\":\"/d\"}]"), test_paths(), .None, .None, .None, .None, .None).profile
+    assert odd.profile_type == "weird" && odd.env == [("CLAUDE_CONFIG_DIR", "/d")]
+}
+
+test "listProfiles (profiles-unit.test.ts:171-213)" {
+    let none: Vec<ProfileConfig> = []
+    assert list_profiles(none, .None, .None).is_empty()
+    let ps = profiles_of("[{\"id\":\"personal\",\"type\":\"claude-max\"},{\"id\":\"work\",\"type\":\"api\"}]")
+    let l = list_profiles(ps, .None, .None)
+    assert l == [ListedProfile { id: "personal", profile_type: "claude-max", is_active: true, aliases: .None }, ListedProfile { id: "work", profile_type: "api", is_active: false, aliases: .None }]
+    assert list_profiles(ps, .Some("work"), .None)[1].is_active
+    assert list_profiles(ps, .Some("personal"), .Some("work"))[1].is_active
+    assert list_profiles(profiles_of("[{\"id\":\"bare\"}]"), .None, .None)[0].profile_type == "claude-max"
+    let al = list_profiles(profiles_of("[{\"id\":\"w\",\"aliases\":[\"corp\"]},{\"id\":\"v\",\"aliases\":[]}]"), .None, .None)
+    assert js_stringify(al[0].to_js(), 0) == "{\"id\":\"w\",\"type\":\"claude-max\",\"isActive\":true,\"aliases\":[\"corp\"]}"
+    assert al[1].aliases == .None
+}
+
+test "authKeepaliveTargets and usesDefaultAuthContext (profiles-unit.test.ts:232-270)" {
+    let none: Vec<ProfileConfig> = []
+    assert auth_keepalive_targets(none, test_paths(), .None, .None) == [KeepaliveTarget { profile_id: .None, env_overrides: .None }]
+    let two = profiles_of("[{\"id\":\"personal\",\"claudeConfigDir\":\"/p\"},{\"id\":\"work\",\"claudeConfigDir\":\"/w\"}]")
+    assert auth_keepalive_targets(two, test_paths(), .None, .None) == [KeepaliveTarget { profile_id: .Some("personal"), env_overrides: .Some([("CLAUDE_CONFIG_DIR", "/p")]) }, KeepaliveTarget { profile_id: .Some("work"), env_overrides: .Some([("CLAUDE_CONFIG_DIR", "/w")]) }]
+    assert auth_keepalive_targets(profiles_of("[{\"id\":\"bare\"}]"), test_paths(), .None, .None).is_empty()
+    assert uses_default_auth_context(none, test_paths(), .None, .None)
+    let overridden = profiles_of("[{\"id\":\"personal\",\"claudeConfigDir\":\"/p\"},{\"id\":\"api-test\",\"type\":\"api\",\"apiKey\":\"k\"}]")
+    assert !uses_default_auth_context(overridden, test_paths(), .None, .None)
+    assert uses_default_auth_context(profiles_of("[{\"id\":\"personal\",\"claudeConfigDir\":\"/p\"},{\"id\":\"bare\"}]"), test_paths(), .None, .None)
+}
+
+priv fn sticky(ps: [ProfileConfig], key: Option<str>, header: Option<str>, active: Option<str>) -> str {
+    resolve_profile(ps, test_paths(), .None, header, key, .Some(.Sticky), active).profile.id
+}
+
+test "sticky resolution (profiles-unit.test.ts:420-475)" {
+    let ps = profiles_of("[{\"id\":\"personal\",\"claudeConfigDir\":\"/p\"},{\"id\":\"work\",\"claudeConfigDir\":\"/w\"}]")
+    assert sticky(ps, .Some("sess-a"), .Some("personal"), .None) == "personal"
+    assert sticky(ps, .Some("sess-a"), .None, .Some("personal")) == "work"
+    assert sticky(ps, .None, .None, .Some("work")) == "work"
+    assert resolve_profile(ps, test_paths(), .None, .None, .Some("sess-a"), .Some(.Active), .Some("personal")).profile.id == "personal"
+    let none: Vec<ProfileConfig> = []
+    assert resolve_profile(none, test_paths(), .None, .None, .Some("sess-a"), .Some(.Sticky), .None).profile.id == "default"
+}
+
+test "unknownPinnedProfile and its response (profiles-unit.test.ts:477-505)" {
+    let ps = profiles_of("[{\"id\":\"personal\",\"type\":\"claude-max\"},{\"id\":\"work\",\"type\":\"claude-max\",\"aliases\":[\"corp\"]}]")
+    assert unknown_pinned_profile(.Some("work"), ps, no_other_pool) == .None
+    assert unknown_pinned_profile(.Some("corp"), ps, no_other_pool) == .None
+    assert unknown_pinned_profile(.Some("seat-a"), ps, { id => id == "seat-a" }) == .None
+    assert unknown_pinned_profile(.None, ps, no_other_pool) == .None
+    assert unknown_pinned_profile(.Some("  "), ps, no_other_pool) == .None
+    let none: Vec<ProfileConfig> = []
+    assert unknown_pinned_profile(.Some("anything"), none, no_other_pool) == .None
+    assert unknown_pinned_profile(.Some("default"), ps, no_other_pool) == .None
+    assert unknown_pinned_profile(.Some(" typo "), ps, no_other_pool) == .Some("typo")
+    assert rid(ps, .None, .Some("typo"), .None) == "personal"
+    assert unknown_profile_response_body("typo") == "{\"type\":\"error\",\"error\":{\"type\":\"unknown_profile\",\"message\":\"Profile \\\"typo\\\" does not exist on this Meridian; a pinned request is never sent to another account\"}}"
+}
+
+test "a real profile id outranks another profile's alias (profiles.ts:379)" {
+    let ps = profiles_of("[{\"id\":\"old\",\"aliases\":[\"new\"]},{\"id\":\"new\"}]")
+    assert find_profile_by_id_or_alias(ps, "new") is .Some(p) && p.id == "new"
+    let s = profiles_of("[{\"id\":\"w\",\"aliases\":\"corporate\"}]")
+    assert find_profile_by_id_or_alias(s, "corp") is .Some(_)
+}
+
+priv fn refuses(text: str) -> bool {
+    let _ = read_profile_config_for_update(.Some(text.clone())) catch {
+        ProfileConfigInvalid { .. } => { return true },
+    }
+    false
+}
+
+test "profile config store: read for update and publish (profile-config-store.test.ts)" {
+    assert read_profile_config_for_update(.None)?.is_empty()
+    assert refuses("not json")
+    assert refuses("{}")
+    assert refuses("[{\"wrong\":\"shape\"}]")
+    assert refuses("[{\"id\":\"\"}]")
+    assert !refuses("[{\"id\":\"x\"}]")
+    let ps = read_profile_config_for_update(.Some("[{\"id\":\"old\",\"zeta\":1,\"2\":true,\"1\":[]}]")) ?? []
+    assert profile_config_text(ps) == "[\n  {\n    \"1\": [],\n    \"2\": true,\n    \"id\": \"old\",\n    \"zeta\": 1\n  }\n]\n"
+    let empty: Vec<ProfileConfig> = []
+    assert profile_config_text(empty) == "[]\n"
+}
+
+test "loadProfilesFromDisk outcomes (profiles.ts:74)" {
+    assert read_disk_profiles("f", .None) == .Loaded([])
+    assert read_disk_profiles("f", .Some("{}")) == .NotArray
+    assert read_disk_profiles("f", .Some("nope")) is .Unreadable(_)
+}
+
+test "effective profiles: config, disk, then adopted (profiles.ts:258, follow-active.test.ts:489-513)" {
+    let local = profiles_of("[{\"id\":\"personal\",\"claudeConfigDir\":\"/local/personal\"}]")
+    let adopted = [FollowedProfile { id: "kwiat-personal", credential_dir: "/shared/kwiat-personal" }]
+    let eff = effective_profiles(.Some(local.clone()), .None, adopted)
+    assert profile_ids(eff) == ["personal", "kwiat-personal"]
+    assert resolve_profile(eff, test_paths(), .None, .Some("kwiat-personal"), .None, .None, .None).profile.env == [("CLAUDE_CONFIG_DIR", "/shared/kwiat-personal")]
+    let same = effective_profiles(.Some(local.clone()), .None, [FollowedProfile { id: "personal", credential_dir: "/shared/personal" }])
+    assert same == local
+    let disk = profiles_of("[{\"id\":\"personal\"},{\"id\":\"disk\"}]")
+    assert profile_ids(effective_profiles(.Some(local.clone()), .Some(disk), [])) == ["personal", "disk"]
+    let no_config: Option<Vec<ProfileConfig>> = .None
+    assert effective_profiles(no_config, .None, []).is_empty()
+}
+
+test "restoreActiveProfile and the relocation notice (profiles.ts:44, 218)" {
+    let ps = profiles_of("[{\"id\":\"personal\"}]")
+    assert restore_active_profile(.Some("already-set"), true, .Str("personal"), ps).active == .Some("already-set")
+    assert restore_active_profile(.None, false, .Str("personal"), ps).active == .None
+    assert restore_active_profile(.None, true, .Str("personal"), ps).active == .Some("personal")
+    let gone = restore_active_profile(.None, true, .Str("gone"), ps)
+    assert gone.active == .None && gone.warning == .Some("[meridian] Saved active profile \"gone\" not found. Using default.")
+    let none: Vec<ProfileConfig> = []
+    assert restore_active_profile(.None, true, .Str("gone"), none).active == .Some("gone")
+    assert profiles_relocation_notice("/a/profiles.json", "/a/profiles.json", true) == .None
+    assert profiles_relocation_notice("/b/profiles.json", "/a/profiles.json", false) == .None
+    assert profiles_relocation_notice("/b/profiles.json", "/a/profiles.json", true) is .Some(_)
+}
+
+test "shareableCredentialDir (follow-active.test.ts:353-368)" {
+    assert shareable_credential_dir(ResolvedProfile { id: "p", profile_type: "claude-max", env: [("CLAUDE_CONFIG_DIR", "/c/p")] }) == .Some("/c/p")
+    assert shareable_credential_dir(ResolvedProfile { id: "p", profile_type: "api", env: [("ANTHROPIC_API_KEY", "k")] }) == .None
+    assert shareable_credential_dir(ResolvedProfile { id: "p", profile_type: "oauth-token", env: [("CLAUDE_CODE_OAUTH_TOKEN", "t"), ("CLAUDE_CONFIG_DIR", "/c")] }) == .None
+    assert shareable_credential_dir(ResolvedProfile { id: "p", profile_type: "claude-max", env: [] }) == .None
+}

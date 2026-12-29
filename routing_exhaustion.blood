@@ -1,0 +1,653 @@
+namespace blood_meridian.routing
+
+// In-memory per-profile exhaustion marks and session assignments
+// (src/proxy/routing.ts:273-731). Upstream injects a clock into the
+// constructor; here every operation that reads the clock takes `now`.
+
+/// `ExhaustionEntry` / `ModelExhaustionEntry` (routing.ts:273-282).
+/// `model_family` is `.None` for a profile-wide mark.
+@derive(Eq, Show)
+pub struct ExhaustionEntry {
+    pub id: str
+    pub model_family: Option<blood_meridian.models.ClaudeModelFamily>
+    pub until: f64
+    pub reason: str
+}
+
+/// `ExhaustionMarkOptions` (routing.ts:284).
+@derive(Eq, Show)
+pub struct MarkOptions {
+    pub marked_at: Option<f64> = .None
+    pub buckets: Option<Vec<str>> = .None
+    pub quota: Option<bool> = .None
+}
+
+/// `ExhaustionMarkIdentity` (routing.ts:293).
+@derive(Copy, Eq, Show)
+pub struct MarkIdentity {
+    pub token: u64
+    pub marked_at: f64
+}
+
+/// The internal `Mark` (routing.ts:312), also `ExhaustionMarkDetail`'s
+/// recovery fields.
+@derive(Eq, Show)
+pub struct Mark {
+    pub token: u64
+    pub until: f64
+    pub reason: str
+    pub marked_at: f64
+    pub buckets: Vec<str>
+    pub quota: bool
+    pub non_quota_until: Option<f64>
+    pub unidentified_quota_until: Option<f64>
+}
+
+/// `ExhaustionMarkDetail` / `ModelExhaustionMarkDetail` (routing.ts:298-310).
+@derive(Eq, Show)
+pub struct MarkDetail {
+    pub id: str
+    pub model_family: Option<blood_meridian.models.ClaudeModelFamily>
+    pub mark: Mark
+}
+
+/// `ProfileExhaustion` (routing.ts:334). Profile-wide marks and per-model
+/// marks, each in JavaScript `Map` insertion order.
+@derive(Eq, Show)
+pub struct ProfileExhaustion {
+    pub marks: Vec<(str, Mark)>
+    pub model_marks: Vec<(str, Vec<(blood_meridian.models.ClaudeModelFamily, Mark)>)>
+    pub next_token: u64
+}
+
+pub fn ProfileExhaustion.new() -> ProfileExhaustion {
+    ProfileExhaustion { marks: [], model_marks: [], next_token: 0 }
+}
+
+priv fn live_value(v: Option<f64>, now: f64) -> Option<f64> {
+    if v is .Some(x) && x > now {
+        return .Some(x)
+    }
+    .None
+}
+
+priv fn union_buckets(a: [str], b: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in a {
+        if !out.contains(x) {
+            out.push(x.clone())
+        }
+    }
+    for x in b {
+        if !out.contains(x) {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+/// `mergeMark` (routing.ts:493): a later `until` replaces the mark; an
+/// earlier one keeps it but still takes a new token, folds in quota buckets
+/// and records overlapping non-quota or unidentified refusals.
+priv fn merge_mark(mut ex: ProfileExhaustion, existing: Option<Mark>, now: f64, until: f64, reason: str, opts: MarkOptions) -> Mark {
+    let live: Option<Mark> = .None
+    if existing is .Some(e) && e.until > now {
+        live = .Some(e.clone())
+    }
+    let marked_at = opts.marked_at ?? now
+    let quota = opts.quota ?? false
+    let buckets: Vec<str> = []
+    if opts.buckets is .Some(bs) {
+        for b in bs {
+            if !b.is_empty() && !buckets.contains(b) {
+                buckets.push(b.clone())
+            }
+        }
+    }
+    let unidentified = quota && buckets.is_empty()
+    let live_non_quota: Option<f64> = .None
+    let live_unidentified: Option<f64> = .None
+    if live is .Some(l) {
+        live_non_quota = live_value(l.non_quota_until, now)
+        live_unidentified = live_value(l.unidentified_quota_until, now)
+    }
+    let non_quota_until: Option<f64> = if quota { live_non_quota } else { .Some((live_non_quota ?? 0.0).max(until)) }
+    let unidentified_quota_until: Option<f64> = if unidentified { .Some((live_unidentified ?? 0.0).max(until)) } else { live_unidentified }
+    ex.next_token += 1
+    let token = ex.next_token
+    if live is .Some(l) && l.until >= until {
+        let merged = if l.quota && quota && !buckets.is_empty() { union_buckets(l.buckets, buckets) } else { l.buckets.clone() }
+        let next_marked_at = if l.quota && quota && opts.marked_at is .Some(_) { l.marked_at.max(marked_at) } else { l.marked_at }
+        return Mark {
+            token,
+            until: l.until,
+            reason: l.reason.clone(),
+            marked_at: next_marked_at,
+            buckets: merged,
+            quota: l.quota,
+            non_quota_until,
+            unidentified_quota_until,
+        }
+    }
+    let live_quota = live is .Some(l) && l.quota
+    let merged: Vec<str> = buckets.clone()
+    let next_marked_at = marked_at
+    if live is .Some(l) && live_quota && quota {
+        if !l.buckets.is_empty() {
+            merged = union_buckets(l.buckets, buckets)
+        }
+        next_marked_at = l.marked_at.max(marked_at)
+    }
+    Mark {
+        token,
+        until,
+        reason: reason.clone(),
+        marked_at: next_marked_at,
+        buckets: if quota { merged } else { [] },
+        quota,
+        non_quota_until,
+        unidentified_quota_until,
+    }
+}
+
+priv fn find_mark(marks: [(str, Mark)], id: str) -> Option<Mark> {
+    for m in marks {
+        if m.0 == id {
+            return .Some(m.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn put_mark(mut marks: Vec<(str, Mark)>, id: str, move m: Mark) {
+    for e in mut marks {
+        if e.0 == id {
+            e.1 = m
+            return
+        }
+    }
+    marks.push((id.clone(), m))
+}
+
+priv fn drop_mark(mut marks: Vec<(str, Mark)>, id: str) {
+    let kept: Vec<(str, Mark)> = []
+    for e in marks {
+        if e.0 != id {
+            kept.push(e.clone())
+        }
+    }
+    marks = kept
+}
+
+priv fn family_marks(ex: ProfileExhaustion, id: str) -> Option<Vec<(blood_meridian.models.ClaudeModelFamily, Mark)>> {
+    for e in ex.model_marks {
+        if e.0 == id {
+            return .Some(e.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_family(fams: [(blood_meridian.models.ClaudeModelFamily, Mark)], family: blood_meridian.models.ClaudeModelFamily) -> Option<Mark> {
+    for f in fams {
+        if f.0 == family {
+            return .Some(f.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn put_families(mut ex: ProfileExhaustion, id: str, move fams: Vec<(blood_meridian.models.ClaudeModelFamily, Mark)>) {
+    if fams.is_empty() {
+        let kept: Vec<(str, Vec<(blood_meridian.models.ClaudeModelFamily, Mark)>)> = []
+        for e in ex.model_marks {
+            if e.0 != id {
+                kept.push(e.clone())
+            }
+        }
+        ex.model_marks = kept
+        return
+    }
+    for e in mut ex.model_marks {
+        if e.0 == id {
+            e.1 = fams
+            return
+        }
+    }
+    ex.model_marks.push((id.clone(), fams))
+}
+
+priv fn without_family(fams: [(blood_meridian.models.ClaudeModelFamily, Mark)], family: blood_meridian.models.ClaudeModelFamily) -> Vec<(blood_meridian.models.ClaudeModelFamily, Mark)> {
+    let out: Vec<(blood_meridian.models.ClaudeModelFamily, Mark)> = []
+    for f in fams {
+        if f.0 != family {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+/// `mark(id, until, reason, opts)`.
+pub fn ProfileExhaustion.mark(mut ex: ProfileExhaustion, now: f64, id: str, until: f64, reason: str, opts: MarkOptions) {
+    let existing = find_mark(ex.marks, id)
+    let m = merge_mark(mut ex, existing, now, until, reason, opts)
+    put_mark(mut ex.marks, id, m)
+}
+
+/// `markModel(id, family, until, reason, opts)`.
+pub fn ProfileExhaustion.mark_model(mut ex: ProfileExhaustion, now: f64, id: str, family: blood_meridian.models.ClaudeModelFamily, until: f64, reason: str, opts: MarkOptions) {
+    let fams = family_marks(ex, id) ?? []
+    let m = merge_mark(mut ex, find_family(fams, family), now, until, reason, opts)
+    let placed = false
+    for f in mut fams {
+        if f.0 == family {
+            f.1 = m.clone()
+            placed = true
+        }
+    }
+    if !placed {
+        fams.push((family, m))
+    }
+    for e in mut ex.model_marks {
+        if e.0 == id {
+            e.1 = fams
+            return
+        }
+    }
+    ex.model_marks.push((id.clone(), fams))
+}
+
+/// `live(marks, key)` for a profile-wide mark: expired marks are dropped.
+priv fn live_mark(mut ex: ProfileExhaustion, now: f64, id: str) -> Option<Mark> {
+    let .Some(m) = find_mark(ex.marks, id) else { return .None }
+    if m.until <= now {
+        drop_mark(mut ex.marks, id)
+        return .None
+    }
+    .Some(m)
+}
+
+priv fn live_model_mark(mut ex: ProfileExhaustion, now: f64, id: str, family: blood_meridian.models.ClaudeModelFamily) -> Option<Mark> {
+    let .Some(fams) = family_marks(ex, id) else { return .None }
+    let .Some(m) = find_family(fams, family) else { return .None }
+    if m.until <= now {
+        let rest = without_family(fams, family)
+        for e in mut ex.model_marks {
+            if e.0 == id {
+                e.1 = rest.clone()
+            }
+        }
+        return .None
+    }
+    .Some(m)
+}
+
+/// `markIdentity(id)`.
+pub fn ProfileExhaustion.mark_identity(mut ex: ProfileExhaustion, now: f64, id: str) -> Option<MarkIdentity> {
+    let .Some(m) = live_mark(mut ex, now, id) else { return .None }
+    .Some(MarkIdentity { token: m.token, marked_at: m.marked_at })
+}
+
+/// `modelMarkIdentity(id, family)`.
+pub fn ProfileExhaustion.model_mark_identity(mut ex: ProfileExhaustion, now: f64, id: str, family: blood_meridian.models.ClaudeModelFamily) -> Option<MarkIdentity> {
+    let .Some(m) = live_model_mark(mut ex, now, id, family) else { return .None }
+    .Some(MarkIdentity { token: m.token, marked_at: m.marked_at })
+}
+
+/// `markIfMatching(id, expected, ...)`: `expected` `.None` stands for
+/// `null`, which writes only when no live profile-wide mark exists.
+pub fn ProfileExhaustion.mark_if_matching(mut ex: ProfileExhaustion, now: f64, id: str, expected: Option<MarkIdentity>, until: f64, reason: str, opts: MarkOptions) -> bool {
+    let current = ex.mark_identity(now, id)
+    match expected {
+        .None => {
+            if current is .Some(_) {
+                return false
+            }
+        },
+        .Some(e) => {
+            let .Some(c) = current else { return false }
+            if c.token != e.token || c.marked_at != e.marked_at {
+                return false
+            }
+        },
+    }
+    ex.mark(now, id, until, reason, opts)
+    true
+}
+
+/// `markModelIfMatching(id, family, expected, ...)`.
+pub fn ProfileExhaustion.mark_model_if_matching(mut ex: ProfileExhaustion, now: f64, id: str, family: blood_meridian.models.ClaudeModelFamily, expected: MarkIdentity, until: f64, reason: str, opts: MarkOptions) -> bool {
+    let .Some(c) = ex.model_mark_identity(now, id, family) else { return false }
+    if c.token != expected.token || c.marked_at != expected.marked_at {
+        return false
+    }
+    ex.mark_model(now, id, family, until, reason, opts)
+    true
+}
+
+/// `isExhausted(id, family?)`: a live profile-wide mark, or a live mark for
+/// the request's model family.
+pub fn ProfileExhaustion.is_exhausted(mut ex: ProfileExhaustion, now: f64, id: str, family: Option<blood_meridian.models.ClaudeModelFamily>) -> bool {
+    if live_mark(mut ex, now, id) is .Some(_) {
+        return true
+    }
+    let .Some(f) = family else { return false }
+    let benched = live_model_mark(mut ex, now, id, f) is .Some(_)
+    if family_marks(ex, id) is .Some(fams) && fams.is_empty() {
+        put_families(mut ex, id, [])
+    }
+    benched
+}
+
+/// `forget(id)`.
+pub fn ProfileExhaustion.forget(mut ex: ProfileExhaustion, id: str) {
+    drop_mark(mut ex.marks, id)
+    put_families(mut ex, id, [])
+}
+
+/// `forgetProfileWide(id)`.
+pub fn ProfileExhaustion.forget_profile_wide(mut ex: ProfileExhaustion, id: str) {
+    drop_mark(mut ex.marks, id)
+}
+
+/// `forgetModel(id, family)`.
+pub fn ProfileExhaustion.forget_model(mut ex: ProfileExhaustion, id: str, family: blood_meridian.models.ClaudeModelFamily) {
+    let .Some(fams) = family_marks(ex, id) else { return }
+    put_families(mut ex, id, without_family(fams, family))
+}
+
+/// `detailSnapshot()`: live profile-wide marks with recovery metadata;
+/// expired ones are dropped.
+pub fn ProfileExhaustion.detail_snapshot(mut ex: ProfileExhaustion, now: f64) -> Vec<MarkDetail> {
+    let out: Vec<MarkDetail> = []
+    let kept: Vec<(str, Mark)> = []
+    for e in ex.marks {
+        if e.1.until <= now {
+            continue
+        }
+        out.push(MarkDetail { id: e.0.clone(), model_family: .None, mark: e.1.clone() })
+        kept.push(e.clone())
+    }
+    ex.marks = kept
+    out
+}
+
+/// `modelDetailSnapshot()`.
+pub fn ProfileExhaustion.model_detail_snapshot(mut ex: ProfileExhaustion, now: f64) -> Vec<MarkDetail> {
+    let out: Vec<MarkDetail> = []
+    let kept: Vec<(str, Vec<(blood_meridian.models.ClaudeModelFamily, Mark)>)> = []
+    for e in ex.model_marks {
+        let fams: Vec<(blood_meridian.models.ClaudeModelFamily, Mark)> = []
+        for f in e.1 {
+            if f.1.until <= now {
+                continue
+            }
+            out.push(MarkDetail { id: e.0.clone(), model_family: .Some(f.0), mark: f.1.clone() })
+            fams.push(f.clone())
+        }
+        if !fams.is_empty() {
+            kept.push((e.0.clone(), fams))
+        }
+    }
+    ex.model_marks = kept
+    out
+}
+
+/// `snapshot()`: live profile-wide entries.
+pub fn ProfileExhaustion.snapshot(mut ex: ProfileExhaustion, now: f64) -> Vec<ExhaustionEntry> {
+    let out: Vec<ExhaustionEntry> = []
+    for d in ex.detail_snapshot(now) {
+        out.push(ExhaustionEntry { id: d.id.clone(), model_family: .None, until: d.mark.until, reason: d.mark.reason.clone() })
+    }
+    out
+}
+
+/// `modelSnapshot()`: live model-scoped entries.
+pub fn ProfileExhaustion.model_snapshot(mut ex: ProfileExhaustion, now: f64) -> Vec<ExhaustionEntry> {
+    let out: Vec<ExhaustionEntry> = []
+    for d in ex.model_detail_snapshot(now) {
+        out.push(ExhaustionEntry { id: d.id.clone(), model_family: d.model_family, until: d.mark.until, reason: d.mark.reason.clone() })
+    }
+    out
+}
+
+/// `QuotaRecoveryWindow` / the OAuth usage window (routing.ts:559).
+@derive(Eq, Show)
+pub struct UsageWindow {
+    pub window_type: str
+    pub utilization: Option<f64>
+    pub resets_at: Option<f64>
+}
+
+/// `QuotaMarkRecoveryInput` (routing.ts:575).
+@derive(Eq, Show)
+pub struct QuotaMarkRecoveryInput {
+    pub mark: Mark
+    pub model_scoped: bool
+    pub windows: Vec<UsageWindow>
+    pub observed_at: f64
+    pub stale: bool = false
+    pub weekly_reserve_percent: Option<f64> = .None
+    pub sdk_entries: Vec<RateLimitEntry>
+    pub now: f64
+}
+
+/// `ACCOUNT_WIDE_QUOTA_WINDOWS` (routing.ts:591).
+pub const BENCHED_REFRESH_EXPIRY_MARGIN_MS: f64 = 60000.0
+
+priv fn window_of(windows: [UsageWindow], t: str) -> Option<UsageWindow> {
+    // `byType.set` keeps the last window of each type.
+    let found: Option<UsageWindow> = .None
+    for w in windows {
+        if w.window_type == t {
+            found = .Some(w.clone())
+        }
+    }
+    found
+}
+
+/// `canClearQuotaMarkFromUsage` (routing.ts:599).
+pub fn can_clear_quota_mark_from_usage(input: QuotaMarkRecoveryInput) -> bool {
+    let mark = input.mark
+    let now = input.now
+    if input.stale || !mark.quota || mark.until <= now {
+        return false
+    }
+    if mark.non_quota_until is .Some(n) && n > now {
+        return false
+    }
+    if mark.unidentified_quota_until is .Some(n) && n > now {
+        return false
+    }
+    if mark.buckets.is_empty() {
+        return false
+    }
+    if !input.observed_at.is_finite() || input.observed_at <= mark.marked_at {
+        return false
+    }
+    for bucket in mark.buckets {
+        let .Some(w) = window_of(input.windows, bucket) else { return false }
+        let .Some(u) = w.utilization else { return false }
+        if !u.is_finite() || u >= 1.0 {
+            return false
+        }
+        if bucket == WEEKLY_RESERVE_WINDOW && input.weekly_reserve_percent is .Some(pct) && pct.is_finite() && pct > 0.0 && pct < 100.0 {
+            if u >= 1.0 - pct / 100.0 {
+                return false
+            }
+        }
+    }
+    if !input.model_scoped {
+        for t in ["five_hour", "seven_day"] {
+            let .Some(w) = window_of(input.windows, t) else { continue }
+            let .Some(u) = w.utilization else { continue }
+            if !u.is_finite() {
+                continue
+            }
+            let reset_live = match w.resets_at {
+                .None => true,
+                .Some(r) => r > now,
+            }
+            if u >= 1.0 && reset_live {
+                return false
+            }
+        }
+    }
+    for entry in input.sdk_entries {
+        let entry_type = entry.rate_limit_type()
+        let is_marked = entry_type is .Some(t) && mark.buckets.contains(t)
+        let resets_live = match entry.resets_at() {
+            .None => true,
+            .Some(r) => r > now,
+        }
+        let live_window = (entry.status() == .Some("rejected") || (entry.utilization() ?? 0.0) >= 1.0) && resets_live
+        let overage_live = match entry.overage_resets_at() {
+            .None => true,
+            .Some(r) => r > now,
+        }
+        let live_overage = entry.overage_status() == .Some("rejected") && overage_live
+        if input.model_scoped {
+            if is_marked && live_window && entry.observed_at >= input.observed_at {
+                return false
+            }
+            continue
+        }
+        if live_overage {
+            return false
+        }
+        if !live_window {
+            continue
+        }
+        if !is_marked || entry.observed_at >= input.observed_at {
+            return false
+        }
+    }
+    true
+}
+
+/// `eligibleBenchedRefreshIds` (routing.ts:660): profiles with a live,
+/// identified quota mark old enough for a low-rate usage refresh, profile
+/// marks first, each id once.
+pub fn eligible_benched_refresh_ids(mut ex: ProfileExhaustion, now: f64, min_age_ms: f64, last_attempt_at: [(str, f64)]) -> Vec<str> {
+    let eligible: Vec<str> = []
+    let all: Vec<MarkDetail> = ex.detail_snapshot(now)
+    for d in ex.model_detail_snapshot(now) {
+        all.push(d.clone())
+    }
+    for d in all {
+        let m = d.mark
+        if !m.quota {
+            continue
+        }
+        if m.non_quota_until is .Some(n) && n > now {
+            continue
+        }
+        if m.unidentified_quota_until is .Some(n) && n > now {
+            continue
+        }
+        if m.buckets.is_empty() || m.until <= now + BENCHED_REFRESH_EXPIRY_MARGIN_MS || now - m.marked_at < min_age_ms {
+            continue
+        }
+        let recent = false
+        for a in last_attempt_at {
+            if a.0 == d.id && now - a.1 < min_age_ms {
+                recent = true
+            }
+        }
+        if recent {
+            continue
+        }
+        if !eligible.contains(d.id) {
+            eligible.push(d.id.clone())
+        }
+    }
+    eligible
+}
+
+/// An assignment as read from the store, with the identity of the stored
+/// object, so `compare_and_set` matches the object and not merely an equal
+/// value (upstream compares with `!==`).
+@derive(Eq, Show)
+pub struct StoredAssignment {
+    pub assignment: PriorityAssignment
+    pub generation: u64
+}
+
+/// `AssignmentStore` (routing.ts:694): an LRU of session-to-profile
+/// assignments. Reads and writes both refresh recency.
+@derive(Eq, Show)
+pub struct AssignmentStore {
+    pub entries: Vec<(str, StoredAssignment)>
+    pub max: u64
+    pub next_generation: u64
+}
+
+pub fn AssignmentStore.new(max: u64) -> AssignmentStore {
+    AssignmentStore { entries: [], max, next_generation: 0 }
+}
+
+priv fn take_entry(mut st: AssignmentStore, key: str) -> Option<StoredAssignment> {
+    let found: Option<StoredAssignment> = .None
+    let kept: Vec<(str, StoredAssignment)> = []
+    for e in st.entries {
+        if e.0 == key {
+            found = .Some(e.1.clone())
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    st.entries = kept
+    found
+}
+
+/// `get(key)` with the stored object's identity.
+pub fn AssignmentStore.get_stored(mut st: AssignmentStore, key: str) -> Option<StoredAssignment> {
+    let .Some(v) = take_entry(mut st, key) else { return .None }
+    st.entries.push((key.clone(), v.clone()))
+    .Some(v)
+}
+
+/// `get(key)`: the assignment, marked most recently used.
+pub fn AssignmentStore.get(mut st: AssignmentStore, key: str) -> Option<PriorityAssignment> {
+    match st.get_stored(key) {
+        .Some(s) => .Some(s.assignment.clone()),
+        .None => .None,
+    }
+}
+
+/// `set(key, value)`: marks it most recently used and evicts the oldest
+/// entry when over capacity.
+pub fn AssignmentStore.set(mut st: AssignmentStore, key: str, value: PriorityAssignment) {
+    let _ = take_entry(mut st, key)
+    st.next_generation += 1
+    st.entries.push((key.clone(), StoredAssignment { assignment: value.clone(), generation: st.next_generation }))
+    if st.entries.len() > st.max && st.entries.len() > 0 {
+        let oldest = st.entries[0].0.clone()
+        let _ = take_entry(mut st, oldest)
+    }
+}
+
+/// `compareAndSet(key, expected, value)`: writes only when the stored
+/// object is still `expected` (`.None` when the key must be absent).
+pub fn AssignmentStore.compare_and_set(mut st: AssignmentStore, key: str, expected: Option<StoredAssignment>, value: PriorityAssignment) -> bool {
+    let current: Option<u64> = .None
+    for e in st.entries {
+        if e.0 == key {
+            current = .Some(e.1.generation)
+        }
+    }
+    let matches = match expected {
+        .None => current is .None,
+        .Some(x) => current == .Some(x.generation),
+    }
+    if !matches {
+        return false
+    }
+    st.set(key, value)
+    true
+}
+
+/// `size`.
+pub fn AssignmentStore.size(st: AssignmentStore) -> u64 {
+    st.entries.len()
+}
