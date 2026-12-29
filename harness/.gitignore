@@ -1,2 +1,4 @@
 node_modules/
 .out/
+# Third-party packages fetched by setup.ts (the opencode-scrub plugin).
+.vendor/

@@ -16,11 +16,18 @@
  *    `.git/modules/upstream/`; the uncertified path writes only `dist/`.
  *    This is how Meridian runs in production: `node dist/cli.js`.
  * 4. Check `git -C upstream status` is clean apart from ignored files.
+ * 5. Fetch the third-party plugin packages the plugin scenarios load
+ *    (`VENDORED`) with `npm pack`, check each tarball against its pinned
+ *    integrity, and unpack it under `harness/.vendor/`. Scenarios copy the
+ *    unpacked tree into their sandbox config dir; nothing is ever read from
+ *    the operator's own `~/.config`. Skip with `--no-vendor`.
  *
- * Only gitignored paths (`upstream/node_modules/`) are written.
+ * Only gitignored paths (`upstream/node_modules/`, `upstream/dist/`,
+ * `harness/.vendor/`) are written.
  */
 import { spawnSync } from "node:child_process"
-import { chmodSync, readdirSync, statSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 
 export const HARNESS_DIR = import.meta.dir
@@ -72,6 +79,41 @@ export function neutraliseRealBinaries(): string[] {
   return replaced
 }
 
+export const VENDOR_DIR = join(HARNESS_DIR, ".vendor")
+
+/** Plugin packages the scenarios load, pinned by npm integrity. `dir` is relative to `harness/`. */
+export const VENDORED = [
+  {
+    spec: "@rynfar/meridian-plugin-opencode-scrub@0.2.0",
+    integrity: "sha512-RaXNkIwPB2NmicdNvDmYLKbLz5KsnAlNt3XfuejstPpMZBbogxhi6JSsU3k6nHGj/yoYmbpLYMGD4Bv4v30Tvg==",
+    dir: ".vendor/opencode-scrub-0.2.0",
+  },
+]
+
+export function vendorPackages(): void {
+  mkdirSync(VENDOR_DIR, { recursive: true })
+  for (const pkg of VENDORED) {
+    const target = join(HARNESS_DIR, pkg.dir)
+    if (existsSync(`${target}.integrity`) && readFileSync(`${target}.integrity`, "utf8") === pkg.integrity) continue
+    // Each download lands in its own empty directory and is only unpacked here, never run.
+    const scratch = mkdtempSync(join(VENDOR_DIR, "download-"))
+    try {
+      run("npm", ["pack", pkg.spec, "--ignore-scripts", "--pack-destination", scratch], scratch)
+      const tgz = readdirSync(scratch).find((f) => f.endsWith(".tgz"))
+      if (!tgz) throw new Error(`npm pack ${pkg.spec} produced no tarball`)
+      const integrity = "sha512-" + createHash("sha512").update(readFileSync(join(scratch, tgz))).digest("base64")
+      if (integrity !== pkg.integrity) throw new Error(`${pkg.spec}: integrity ${integrity} does not match the pinned ${pkg.integrity}`)
+      run("tar", ["-xzf", join(scratch, tgz), "-C", scratch], scratch)
+      rmSync(target, { recursive: true, force: true })
+      renameSync(join(scratch, "package"), target)
+      writeFileSync(`${target}.integrity`, pkg.integrity)
+      console.log(`Vendored ${pkg.spec} into harness/${pkg.dir}`)
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  }
+}
+
 export function upstreamIsClean(): { clean: boolean; status: string } {
   const status = run("git", ["-C", UPSTREAM_DIR, "status", "--porcelain"], HARNESS_DIR)
   return { clean: status.trim() === "", status }
@@ -87,6 +129,7 @@ if (import.meta.main) {
     console.log("Building upstream/dist without Git provenance...")
     run("bun", ["scripts/build.ts"], UPSTREAM_DIR, { ...process.env, GIT_DIR: "/nonexistent-harness-git-dir" })
   }
+  if (!process.argv.includes("--no-vendor")) vendorPackages()
   const { clean, status } = upstreamIsClean()
   if (!clean) {
     console.error(`upstream/ has tracked changes:\n${status}`)

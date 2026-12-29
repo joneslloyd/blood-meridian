@@ -4,9 +4,22 @@ import { existsSync, readdirSync, readFileSync, statSync, truncateSync, rmSync, 
 import { dirname, join, relative } from "node:path"
 import type { Layout } from "./impl"
 import type { ScenarioRequest } from "./scenario"
+import { dumpSqlite, isSqlite, isSqliteSidecar } from "./sqlite"
 
 /** Response headers that are dropped before comparison (rule header-date). */
 export const VOLATILE_HEADERS = new Set(["date"])
+
+/**
+ * Rules connection-keep-alive and sse-connection: the `Connection` header is
+ * the HTTP transport's, not the route's. Blood's `http` package writes none on
+ * a persistent HTTP/1.1 reply (keep-alive is the default) and always writes
+ * `close` on a streamed (`Outcome.Pull`) body, where Node writes `keep-alive`.
+ */
+export function transportConnectionHeader(name: string, value: string, contentType: string): boolean {
+  if (name !== "connection") return false
+  if (value.toLowerCase() === "keep-alive") return true
+  return contentType.includes("text/event-stream")
+}
 
 export interface SseEvent {
   event?: string
@@ -55,9 +68,9 @@ export async function send(url: string, req: ScenarioRequest): Promise<CapturedR
     signal: AbortSignal.timeout(120_000),
   })
   const headers: Record<string, string> = {}
-  for (const [k, v] of res.headers) if (!VOLATILE_HEADERS.has(k)) headers[k] = v
-  const text = await res.text()
   const ct = res.headers.get("content-type") ?? ""
+  for (const [k, v] of res.headers) if (!VOLATILE_HEADERS.has(k) && !transportConnectionHeader(k, v, ct)) headers[k] = v
+  const text = await res.text()
   if (ct.includes("text/event-stream")) return { status: res.status, headers, kind: "sse", body: parseSse(text) }
   if (!text) return { status: res.status, headers, kind: "empty", body: "" }
   try {
@@ -97,11 +110,11 @@ export const STATE_EXCLUDES = [
 
 export interface StateFile {
   path: string
-  kind: "json" | "jsonl" | "text" | "binary"
+  kind: "json" | "jsonl" | "text" | "binary" | "sqlite" | "sqlite-sidecar"
   content: unknown
 }
 
-function walk(root: string, dir: string, out: string[]): void {
+function walk(root: string, dir: string, out: string[], excludes: string[] = STATE_EXCLUDES): void {
   let names: string[]
   try {
     names = readdirSync(dir).sort()
@@ -111,7 +124,7 @@ function walk(root: string, dir: string, out: string[]): void {
   for (const name of names) {
     const full = join(dir, name)
     const rel = relative(root, full)
-    if (STATE_EXCLUDES.some((x) => rel === x || rel.startsWith(x + "/"))) continue
+    if (excludes.some((x) => rel === x || rel.startsWith(x + "/"))) continue
     let st
     try {
       st = statSync(full)
@@ -120,14 +133,20 @@ function walk(root: string, dir: string, out: string[]): void {
     }
     if (st.isDirectory()) {
       out.push(rel + "/")
-      walk(root, full, out)
+      walk(root, full, out, excludes)
     } else out.push(rel)
   }
 }
 
-export function captureState(root: string): StateFile[] {
+/**
+ * Snapshot every file under the side root. `extraExcludes` are root-relative
+ * prefixes a scenario copied in as input (a vendored plugin package).
+ * SQLite databases are compared by content (lib/sqlite.ts), and their
+ * `-wal`/`-shm`/`-journal` sidecars by presence only.
+ */
+export function captureState(root: string, extraExcludes: string[] = []): StateFile[] {
   const paths: string[] = []
-  walk(root, root, paths)
+  walk(root, root, paths, [...STATE_EXCLUDES, ...extraExcludes])
   const files: StateFile[] = []
   for (const rel of paths) {
     if (rel.endsWith("/")) {
@@ -135,6 +154,14 @@ export function captureState(root: string): StateFile[] {
       continue
     }
     const full = join(root, rel)
+    if (isSqlite(full)) {
+      files.push({ path: rel, kind: "sqlite", content: dumpSqlite(full) })
+      continue
+    }
+    if (isSqliteSidecar(full)) {
+      files.push({ path: rel, kind: "sqlite-sidecar", content: "<sqlite sidecar>" })
+      continue
+    }
     const buf = readFileSync(full)
     if (rel.endsWith(".json")) {
       try {

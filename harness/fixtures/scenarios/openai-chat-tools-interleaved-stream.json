@@ -1,0 +1,397 @@
+{
+  "name": "openai-chat-tools-interleaved-stream",
+  "task": "P5",
+  "description": "Streamed tool calls whose argument fragments interleave across two blocks, after a text block: each call keeps its own arguments.",
+  "sources": [
+    "proxy-openai-compat.test.ts :: POST /v1/chat/completions — streaming › keeps each tool's arguments on its own call when they arrive after a later tool starts",
+    "proxy-openai-compat.test.ts :: POST /v1/chat/completions — streaming › text-then-tool stream: tool indexes start at 0 (not affected by preceding text block)"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-chat-interleaved-1"
+      },
+      "body": {
+        "stream": true,
+        "messages": [
+          {
+            "role": "user",
+            "content": "read a and b"
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-chat-interleaved-2"
+      },
+      "body": {
+        "stream": true,
+        "messages": [
+          {
+            "role": "user",
+            "content": "go"
+          }
+        ]
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "f2bf8906-5eb4-4fcb-8ce1-6bdb7051560f",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_start",
+              "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "claude-sonnet-4-5-20250929",
+                "stop_reason": null,
+                "usage": {
+                  "input_tokens": 10,
+                  "output_tokens": 0
+                }
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "a9b07429-4be6-4ea4-86fc-150b55f45604",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_start",
+              "index": 0,
+              "content_block": {
+                "type": "tool_use",
+                "id": "tu_a",
+                "name": "read",
+                "input": {}
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "74256576-d7bc-4261-8efe-bb4f47595757",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_start",
+              "index": 1,
+              "content_block": {
+                "type": "tool_use",
+                "id": "tu_b",
+                "name": "read",
+                "input": {}
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "fe2480a9-24db-46a7-84c4-9801487bac21",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_delta",
+              "index": 0,
+              "delta": {
+                "type": "input_json_delta",
+                "partial_json": "{\"path\":"
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "f2b11655-c15d-418b-83d7-017b00c62a3c",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_delta",
+              "index": 1,
+              "delta": {
+                "type": "input_json_delta",
+                "partial_json": "{\"path\":\"b.txt\"}"
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "b6ef5448-fe76-4b09-8897-26da3e2dc9c7",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_delta",
+              "index": 0,
+              "delta": {
+                "type": "input_json_delta",
+                "partial_json": "\"a.txt\"}"
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "c19cc2be-eb2d-4c41-8c77-18e440a79e3f",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_stop",
+              "index": 0
+            },
+            "parent_tool_use_id": null,
+            "uuid": "0c6c63df-21f5-47de-8e34-579988fbc468",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_stop",
+              "index": 1
+            },
+            "parent_tool_use_id": null,
+            "uuid": "8e078288-ee5e-4fde-814f-5c78ee041e79",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_delta",
+              "delta": {
+                "stop_reason": "tool_use"
+              },
+              "usage": {
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "48ceeb4b-5a7c-4b9f-8a29-379967f672ec",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_stop"
+            },
+            "parent_tool_use_id": null,
+            "uuid": "f4cd8553-b89b-4b04-884f-ce70a6f6a6b4",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "f05e7cd9-f3bf-4c6a-8336-f0cd03644445",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "62b12554-fa94-4233-826a-fd772b8358c7",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_start",
+              "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "claude-sonnet-4-5-20250929",
+                "stop_reason": null,
+                "usage": {
+                  "input_tokens": 10,
+                  "output_tokens": 0
+                }
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "3d59fcfe-14f3-4ac8-8657-583ead0eacc8",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_start",
+              "index": 0,
+              "content_block": {
+                "type": "text",
+                "text": ""
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "d6398940-bb1c-42dc-8008-75aea3b5e9ee",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_delta",
+              "index": 0,
+              "delta": {
+                "type": "text_delta",
+                "text": "let me check"
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "e5312000-167c-408f-856b-b7d4e893b36b",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_stop",
+              "index": 0
+            },
+            "parent_tool_use_id": null,
+            "uuid": "e3a72055-e435-4a39-8043-2fe84d9a2b1f",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_start",
+              "index": 1,
+              "content_block": {
+                "type": "tool_use",
+                "id": "tu_1",
+                "name": "search",
+                "input": {}
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "07df51c3-fb96-4fc8-8c7e-6433d8613869",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_delta",
+              "index": 1,
+              "delta": {
+                "type": "input_json_delta",
+                "partial_json": "{\"q\":\"x\"}"
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "26f1ae88-c499-4ac0-8a9a-ffd050adf6e7",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_stop",
+              "index": 1
+            },
+            "parent_tool_use_id": null,
+            "uuid": "6d66bffd-324b-4413-849a-b706bcf1edfc",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_delta",
+              "delta": {
+                "stop_reason": "tool_use"
+              },
+              "usage": {
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "7658423c-67fc-4799-86ca-c11765146af5",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_stop"
+            },
+            "parent_tool_use_id": null,
+            "uuid": "e43eec8f-fd9d-431e-8216-24d6093b20f6",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "3120be5a-648e-465f-819c-a06f4e99fbd8",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ]
+}

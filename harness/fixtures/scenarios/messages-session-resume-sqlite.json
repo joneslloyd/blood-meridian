@@ -1,0 +1,204 @@
+{
+  "name": "messages-session-resume-sqlite",
+  "description": "Two requests with the same x-opencode-session: the second resumes the SDK session the first created (--resume). With MERIDIAN_BOOKKEEPING=sqlite.",
+  "sources": [
+    "proxy-session-resume.test.ts :: Session resume: session ID tracking › should use resume option on follow-up requests with same session",
+    "E2E.md :: Asynchronous JSON store and SQLite transaction parity (#1220)",
+    "docs/configuration.md :: SQLite session bookkeeping"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-opencode-session": "oc-session-1",
+        "x-request-id": "harness-req-resume-1"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "stream": false,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hello"
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-opencode-session": "oc-session-1",
+        "x-request-id": "harness-req-resume-2"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "stream": false,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Hello"
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "Hello"
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "Do you remember me?"
+          }
+        ]
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "e498371f-1e23-4f3a-8a7f-385b702da096",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_1e6ac461-0bdf-451a-854f-70d96ab0252c",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "3b3a2739-0ce7-476f-8ee1-879aa1bd8c82",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "f880e6ce-579f-4fe7-8c38-9aa63e8f3eae",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "ddac74e3-86e6-404a-87cd-ef11c73bb561",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_83c11a78-587d-4549-882e-72362b5314d2",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "I remember!"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "33f16834-2704-49ae-81fe-223adae68fd2",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "I remember!",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "d8d9a2ea-e7e0-477e-83f5-1ee5cc8bbd1e",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ],
+  "task": "P1b",
+  "serverEnv": {
+    "MERIDIAN_BOOKKEEPING": "sqlite"
+  }
+}

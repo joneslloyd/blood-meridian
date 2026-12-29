@@ -1,0 +1,76 @@
+{
+  "name": "settings-api-read",
+  "task": "P7",
+  "description": "Every GET /settings/api/* route on a fresh config dir (features and claude-executable for P4 and P2, routing for P6, chatgpt for L2, the rest P7).",
+  "sources": [
+    "telemetry-settings-routes.test.ts :: telemetry settings routes › reports saved, wanted and effective separately",
+    "routing-settings-routes.test.ts :: routing settings route › reports nothing saved as null",
+    "update-settings-routes.test.ts :: update settings routes › reports the running version, and is off until asked",
+    "header-settings-routes.test.ts :: defaults off, exposes the OS name only to settings, and prevents cached consent",
+    "claude-executable-settings.test.ts"
+  ],
+  "requests": [
+    {
+      "method": "GET",
+      "path": "/settings/api/features",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/settings/api/routing",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/settings/api/telemetry",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/settings/api/updates",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/settings/api/header",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/settings/api/chatgpt",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/settings/api/layout",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/settings/api/claude-executable",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/settings/api/transcripts",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/settings/api/pricing",
+      "headers": {}
+    }
+  ],
+  "cli": [
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {}
+  ]
+}

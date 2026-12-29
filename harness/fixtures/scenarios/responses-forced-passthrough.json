@@ -1,0 +1,105 @@
+{
+  "name": "responses-forced-passthrough",
+  "task": "P5",
+  "description": "/v1/responses forces passthrough (client tools as MCP, no claude_code preset) even with MERIDIAN_PASSTHROUGH=0.",
+  "sources": [
+    "proxy-responses-endpoint.test.ts :: /v1/responses (#475) › forces passthrough even when the global default is internal"
+  ],
+  "serverEnv": {
+    "MERIDIAN_PASSTHROUGH": "0"
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-forced-pt"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": "list files",
+        "stream": false,
+        "tools": [
+          {
+            "type": "function",
+            "name": "shell",
+            "description": "run",
+            "parameters": {
+              "type": "object",
+              "properties": {}
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "91f3c344-1b40-4709-8bd6-96db23639b5b",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "c2696947-53ef-4b4c-83de-94f4f0b840e4",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "6a280e3f-b69c-424e-8e07-1d643333f98f",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -7,20 +7,22 @@
  *   bun run.ts                          Meridian vs Meridian, all scenarios
  *   bun run.ts --impl-b ../blood-meridian --impl-b-cwd ..
  *   bun run.ts --scenario messages-text-stream --scenario models-list
+ *   bun run.ts --task P5                the scenarios that gate plan task P5
  *   bun run.ts --mutate                 perturb B's CLI output (must fail)
  *   bun run.ts --self-check             both of the above, asserting outcomes
  *
  * See README.md for the options and every normalisation.
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { armStub, captureState, drainStubLog, send, waitForQuiet, waitForStubs, type CapturedResponse } from "./lib/capture"
+import { armStub, captureState, drainStubLog, send, waitForQuiet, waitForStubs, type CapturedResponse, type StateFile } from "./lib/capture"
 import { replaceDerived } from "./lib/derived"
 import { diff, formatValue, type Difference } from "./lib/diff"
 import { baseEnv, freePort, installStub, makeLayout, startImpl, type ImplSpec, type Running } from "./lib/impl"
 import { Normaliser } from "./lib/normalise"
+import { isTelemetryPath, normaliseTelemetryTiming, VolatileNormaliser } from "./lib/volatile"
 import { verifySandbox, which } from "./lib/sandbox"
 import type { Scenario } from "./lib/scenario"
 import { findRealBinaries, UPSTREAM_DIR } from "./setup"
@@ -60,6 +62,7 @@ const { values } = parseArgs({
     "impl-a-cwd": { type: "string" },
     "impl-b-cwd": { type: "string" },
     scenario: { type: "string", multiple: true },
+    task: { type: "string", multiple: true },
     mutate: { type: "boolean", default: false },
     "self-check": { type: "boolean", default: false },
     "no-sandbox": { type: "boolean", default: false },
@@ -85,14 +88,14 @@ interface ScenarioResult {
   error?: string
 }
 
-function loadScenarios(names?: string[]): Scenario[] {
+function loadScenarios(names?: string[], tasks?: string[]): Scenario[] {
   const all = readdirSync(SCENARIOS_DIR).filter((f) => f.endsWith(".json")).sort()
     .map((f) => JSON.parse(readFileSync(join(SCENARIOS_DIR, f), "utf8")) as Scenario)
-  if (!names?.length) return all
-  const picked = all.filter((s) => names.includes(s.name))
-  const missing = names.filter((n) => !all.some((s) => s.name === n))
+  if (!names?.length && !tasks?.length) return all
+  // --scenario and --task select the union of what each names.
+  const missing = (names ?? []).filter((n) => !all.some((s) => s.name === n))
   if (missing.length) throw new Error(`Unknown scenario(s): ${missing.join(", ")}`)
-  return picked
+  return all.filter((s) => names?.includes(s.name) || (s.task !== undefined && tasks?.includes(s.task)))
 }
 
 /** Split stub records: `--version` and `auth status` probes are compared as a set (see README). */
@@ -108,6 +111,22 @@ function splitProbes(records: Record<string, unknown>[]): { turn: Record<string,
   return { turn, probes }
 }
 
+/** Write a scenario's config files and copy its vendored trees under the side root. */
+function placeInputs(scenario: Scenario, root: string): void {
+  const sub = (s: string) => s.replaceAll("{ROOT}", root)
+  for (const c of scenario.copies ?? []) {
+    const from = join(HARNESS, c.from)
+    if (!existsSync(from)) throw new Error(`${scenario.name}: ${c.from} is missing. Run \`bun setup.ts\` first.`)
+    cpSync(from, join(root, c.to), { recursive: true })
+  }
+  for (const f of scenario.files ?? []) {
+    const path = join(root, f.path)
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    writeFileSync(path, sub(typeof f.content === "string" ? f.content : JSON.stringify(f.content, null, 2) + "\n"))
+    if (f.mode !== undefined) chmodSync(path, f.mode)
+  }
+}
+
 /**
  * Run one side of a scenario at `root`. Both sides use the same root path and
  * port, one after the other, so values Meridian derives from paths (session
@@ -117,7 +136,9 @@ async function runSide(spec: ImplSpec, scenario: Scenario, root: string, port: n
   mkdirSync(root, { recursive: true })
   const layout = makeLayout(root)
   installStub(layout, which("bun") ?? process.execPath, STUB_SOURCE)
-  const env = baseEnv(layout, port, scenario.serverEnv)
+  placeInputs(scenario, root)
+  const serverEnv = Object.fromEntries(Object.entries(scenario.serverEnv ?? {}).map(([k, v]) => [k, v.replaceAll("{ROOT}", root)]))
+  const env = baseEnv(layout, port, serverEnv)
   if (mutate) writeFileSync(join(dirname(layout.stubScenario), "mutate"), "")
   const running = await startImpl(spec, layout, env, sandbox, port)
   const side: SideResult = { responses: [], cli: [], probes: [], state: null, exit: { code: null, signal: null } }
@@ -127,6 +148,8 @@ async function runSide(spec: ImplSpec, scenario: Scenario, root: string, port: n
     await Bun.sleep(300)
     addProbes(splitProbes(drainStubLog(layout)).probes)
     for (let i = 0; i < scenario.requests.length; i++) {
+      const delay = scenario.requests[i]!.delayMs
+      if (delay) await Bun.sleep(delay)
       armStub(layout, scenario.cli[i])
       side.responses.push(await send(running.url, scenario.requests[i]!))
       await waitForStubs(layout)
@@ -140,14 +163,27 @@ async function runSide(spec: ImplSpec, scenario: Scenario, root: string, port: n
   }
   side.exit = { code: running.child.exitCode, signal: running.child.signalCode }
   addProbes(splitProbes(drainStubLog(layout)).probes)
-  side.state = captureState(root)
+  side.state = captureState(root, scenario.stateExcludes)
   if (existsSync(layout.tombstoneLog)) throw new Error(`${spec.label} tried to run a real Claude binary:\n${readFileSync(layout.tombstoneLog, "utf8")}`)
   return { side, running }
 }
 
-function normaliseSide(side: SideResult, root: string, port: number): unknown {
+/** Rule telemetry-timing (lib/volatile.ts), scoped to telemetry routes and telemetry.db. */
+function scopeTelemetryTiming(side: SideResult, scenario: Scenario): SideResult {
+  const responses = side.responses.map((r, i) => {
+    if (!isTelemetryPath(scenario.requests[i]?.path ?? "")) return r
+    const { "content-length": _, ...headers } = r.headers
+    return { ...r, headers, body: normaliseTelemetryTiming(r.body) }
+  })
+  const state = (side.state as StateFile[]).map((f) => (f.kind === "sqlite" && f.path.endsWith("telemetry.db") ? { ...f, content: normaliseTelemetryTiming(f.content) } : f))
+  return { ...side, responses, state }
+}
+
+function normaliseSide(raw: SideResult, scenario: Scenario, root: string, port: number): unknown {
+  const side = scopeTelemetryTiming(raw, scenario)
   const n = new Normaliser(root, port)
-  const d = replaceDerived({ responses: side.responses, cli: side.cli, state: side.state })
+  // lib/derived.ts, then lib/volatile.ts (responses, CLI, state, in that order for numbering), then lib/normalise.ts.
+  const d = new VolatileNormaliser().value(replaceDerived({ responses: side.responses, cli: side.cli, state: side.state })) as { responses: unknown[]; cli: unknown[]; state: unknown }
   // Order matters for <uuid:N> numbering: responses first, then CLI, then state.
   return {
     responses: d.responses.map((r) => n.value(r)),
@@ -173,7 +209,7 @@ async function runScenario(scenario: Scenario, a: ImplSpec, b: ImplSpec, opts: {
         const log = join(root, "harness", "server.log")
         if (existsSync(log)) writeFileSync(join(opts.outDir, `${scenario.name}.${spec.label}.server.log`), readFileSync(log))
       }
-      normalised.push(normaliseSide(result.side, root, port))
+      normalised.push(normaliseSide(result.side, scenario, root, port))
       renameSync(root, join(runRoot, spec.label))
     }
     const [na, nb] = normalised as [any, any]
@@ -223,7 +259,7 @@ async function runAll(mutate: boolean): Promise<{ results: ScenarioResult[]; fai
   console.log(`B: ${b.command.join(" ")}  (cwd ${b.cwd})${mutate ? "  [mutated: B's stub perturbs the first text it emits]" : ""}`)
   console.log(`Sandbox: ${values["no-sandbox"] ? "OFF" : "on"}.  Normalised artefacts: ${outDir}\n`)
   const results: ScenarioResult[] = []
-  for (const s of loadScenarios(values.scenario)) {
+  for (const s of loadScenarios(values.scenario, values.task)) {
     results.push(await runScenario(s, a, b, { sandbox: !values["no-sandbox"], mutate, keep: values.keep!, outDir }))
   }
   const { failed, differing } = report(results, Number(values["max-diffs"]))
@@ -269,7 +305,7 @@ if (values["self-check"]) {
     walk(sc.cli)
     return out
   }
-  const scenarios = loadScenarios(values.scenario)
+  const scenarios = loadScenarios(values.scenario, values.task)
   const expected = scenarios.filter((sc) => {
     const a = mutated.results.find((r) => r.name === sc.name)?.aResponses ?? ""
     return scriptTexts(sc).some((t) => a.includes(JSON.stringify(t).slice(1, -1)))

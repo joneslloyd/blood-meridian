@@ -1,0 +1,348 @@
+{
+  "name": "responses-codex-namespaces-nonstream",
+  "task": "P5",
+  "description": "Codex namespaced and custom tools: tools flattened under aliases, an aliased call returned as a namespaced function_call, then a follow-up whose function_call_output is an array of content items.",
+  "sources": [
+    "openai-responses-namespaces.test.ts :: translateResponsesToAnthropic with namespaces › flattens namespace tools and exposes custom tools as a single-string function",
+    "openai-responses-namespaces.test.ts :: translateAnthropicToResponses with aliases › turns an aliased tool_use into a namespaced function_call",
+    "openai-responses-namespaces.test.ts :: function_call_output content items › maps input_text and data-URL input_image items to tool_result blocks",
+    "E2E.md :: E46: Codex namespace and MCP tools"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-responses-codex-namespaces-nonstream-1"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "stream": false,
+        "tools": [
+          {
+            "type": "function",
+            "name": "shell",
+            "description": "run",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          {
+            "type": "custom",
+            "name": "apply_patch",
+            "description": "The `apply_patch` tool can be used to edit files.",
+            "format": {
+              "type": "grammar",
+              "syntax": "lark",
+              "definition": "start: begin_patch hunk+ end_patch"
+            }
+          },
+          {
+            "type": "namespace",
+            "name": "mcp__iskron-bridge",
+            "description": "Graph tools.",
+            "tools": [
+              {
+                "type": "function",
+                "name": "iskron_orient",
+                "description": "Orient in a realm.",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "realm": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "realm"
+                  ]
+                }
+              },
+              {
+                "type": "function",
+                "name": "iskron_look",
+                "description": "Read one node.",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "node_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "type": "web_search",
+            "external_web_access": true
+          }
+        ],
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          }
+        ],
+        "prompt_cache_key": "ns-n"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-responses-codex-namespaces-nonstream-2"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "stream": false,
+        "tools": [
+          {
+            "type": "function",
+            "name": "shell",
+            "description": "run",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          {
+            "type": "custom",
+            "name": "apply_patch",
+            "description": "The `apply_patch` tool can be used to edit files.",
+            "format": {
+              "type": "grammar",
+              "syntax": "lark",
+              "definition": "start: begin_patch hunk+ end_patch"
+            }
+          },
+          {
+            "type": "namespace",
+            "name": "mcp__iskron-bridge",
+            "description": "Graph tools.",
+            "tools": [
+              {
+                "type": "function",
+                "name": "iskron_orient",
+                "description": "Orient in a realm.",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "realm": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "realm"
+                  ]
+                }
+              },
+              {
+                "type": "function",
+                "name": "iskron_look",
+                "description": "Read one node.",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "node_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "type": "web_search",
+            "external_web_access": true
+          }
+        ],
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "go"
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "name": "iskron_orient",
+            "namespace": "mcp__iskron-bridge",
+            "arguments": "{\"realm\":\"r60\"}",
+            "call_id": "toolu_9"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "toolu_9",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "realm r60: 3 nodes"
+              }
+            ]
+          }
+        ],
+        "prompt_cache_key": "ns-n"
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "05a96353-f5d5-4255-8bed-b2ea7b1f70b3",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_d0e12c9c-c5e8-49f3-87dc-b0414dfebd0f",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "tool_use",
+                  "id": "toolu_9",
+                  "name": "mcp__oc__mcp__iskron-bridge__iskron_orient",
+                  "input": {
+                    "realm": "r60"
+                  }
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "673bb94d-f549-4e10-80a7-a37619ffd8c5",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "0f25b434-28cc-48d4-88ef-fb04ea39f082",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "a4709cf9-9039-4140-857d-a16b8cfe2e17",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_53e478a9-eb32-4894-8f73-47b59a8bce1f",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Realm r60 has 3 nodes."
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "e90d141c-9efc-4357-8ea1-a1d91864f384",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Realm r60 has 3 nodes.",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "32d341ac-4d7f-42f2-899f-0997e945bfce",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ]
+}

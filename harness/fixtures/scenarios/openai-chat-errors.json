@@ -1,0 +1,82 @@
+{
+  "name": "openai-chat-errors",
+  "task": "P5",
+  "description": "Requests rejected with 400 before any CLI spawn: truncated JSON, empty, null and array bodies, missing and empty messages.",
+  "sources": [
+    "proxy-openai-compat.test.ts :: POST /v1/chat/completions — non-streaming › rejects $label before calling the SDK",
+    "proxy-openai-compat.test.ts :: POST /v1/chat/completions — non-streaming › returns 400 for missing messages field",
+    "proxy-openai-compat.test.ts :: POST /v1/chat/completions — non-streaming › returns 400 for empty messages array",
+    "E2E.md :: E16: Error Handling"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-chat-err-truncated"
+      },
+      "rawBody": "{\"model\":\"claude-haiku-4-5-20251001\",\"messages\":"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-chat-err-empty"
+      },
+      "rawBody": ""
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-chat-err-null"
+      },
+      "rawBody": "null"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-chat-err-array"
+      },
+      "rawBody": "[]"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-chat-err-missing"
+      },
+      "body": {
+        "model": "claude-haiku-4-5-20251001",
+        "stream": false
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-chat-err-empty-messages"
+      },
+      "body": {
+        "model": "claude-haiku-4-5-20251001",
+        "stream": false,
+        "messages": []
+      }
+    }
+  ],
+  "cli": [
+    {},
+    {},
+    {},
+    {},
+    {},
+    {}
+  ]
+}

@@ -1,0 +1,306 @@
+{
+  "name": "responses-codex-thread",
+  "task": "P5",
+  "description": "Codex thread identity: a subagent sharing the parent's prompt_cache_key gets its own session, and the parent's next turn still resumes its own.",
+  "sources": [
+    "proxy-responses-endpoint.test.ts :: /v1/responses keeps a spawned Codex thread out of its parent's session › gives the subagent its own SDK session and leaves the parent's resumable",
+    "E2E.md :: E47: Codex thread identity"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-codex-parent-1"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Read data.txt and count the lines."
+              }
+            ]
+          }
+        ],
+        "stream": false,
+        "prompt_cache_key": "01a077c4-9c1c-73d1-bddb-7887bef18554",
+        "client_metadata": {
+          "x-codex-turn-metadata": "{\"session_id\":\"01a077c4-9c1c-73d1-bddb-7887bef18554\",\"thread_id\":\"01a077c4-9c1c-73d1-bddb-7887bef18554\",\"turn_id\":\"01a07829-00f7-7a71-82d6-6b3a2626ebc8\",\"request_kind\":\"turn\",\"thread_source\":\"user\"}"
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-codex-subagent"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Read data.txt and count the lines."
+              }
+            ]
+          }
+        ],
+        "stream": false,
+        "prompt_cache_key": "01a077c4-9c1c-73d1-bddb-7887bef18554",
+        "client_metadata": {
+          "x-codex-turn-metadata": "{\"session_id\":\"01a077c4-9c1c-73d1-bddb-7887bef18554\",\"thread_id\":\"01a07806-a29d-79b3-af96-876d8fa1be83\",\"turn_id\":\"01a07829-00f7-7a71-82d6-6b3a2626ebc8\",\"request_kind\":\"turn\",\"thread_source\":\"subagent\"}"
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-codex-parent-2"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Read data.txt and count the lines."
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "name": "exec_command",
+            "arguments": "{\"cmd\":\"wc -l data.txt\"}",
+            "call_id": "toolu_test_1"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "toolu_test_1",
+            "output": "3 data.txt"
+          }
+        ],
+        "stream": false,
+        "prompt_cache_key": "01a077c4-9c1c-73d1-bddb-7887bef18554",
+        "client_metadata": {
+          "x-codex-turn-metadata": "{\"session_id\":\"01a077c4-9c1c-73d1-bddb-7887bef18554\",\"thread_id\":\"01a077c4-9c1c-73d1-bddb-7887bef18554\",\"turn_id\":\"01a07829-00f7-7a71-82d6-6b3a2626ebc8\",\"request_kind\":\"turn\",\"thread_source\":\"user\"}"
+        }
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "b726394b-6344-4964-8d38-7cfd67270c9b",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "c41c322f-e58b-4774-8bf6-4812c813a2e2",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "7414eb15-9c4b-409e-8ecb-91fdda1cfa25",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "dc7453ca-c238-4942-8158-a77dac3ea784",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "fd98d15f-b525-447d-8fd7-8b409108d6b1",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "83e4226d-e3f3-47aa-8983-c7c1a4cf3423",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "3a2f099f-3424-46bc-8b3c-67ae59faa6f0",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "fdfd6d8b-a0f3-4f61-85ea-fcb39c7b903a",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "e83401c3-a0fb-40f5-808d-019c63e63b69",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ]
+}

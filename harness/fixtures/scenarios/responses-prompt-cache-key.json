@@ -1,0 +1,591 @@
+{
+  "name": "responses-prompt-cache-key",
+  "task": "P5",
+  "description": "Codex session continuity: a stable prompt_cache_key resumes the prior session; a different key and no key do not.",
+  "sources": [
+    "proxy-responses-endpoint.test.ts :: /v1/responses session continuity via prompt_cache_key (#655) › resumes the prior SDK session when prompt_cache_key is stable",
+    "proxy-responses-endpoint.test.ts :: /v1/responses session continuity via prompt_cache_key (#655) › does not resume across different prompt_cache_keys",
+    "proxy-responses-endpoint.test.ts :: /v1/responses session continuity via prompt_cache_key (#655) › without prompt_cache_key, tool-loop turns stay independent (pre-#655 behavior)"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-pck-1"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Read data.txt and count the lines."
+              }
+            ]
+          }
+        ],
+        "stream": false,
+        "prompt_cache_key": "019f7945-b6ff-77a2-85a7-8875ef953a68"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-pck-2"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Read data.txt and count the lines."
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "name": "exec_command",
+            "arguments": "{\"cmd\":\"wc -l data.txt\"}",
+            "call_id": "toolu_test_1"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "toolu_test_1",
+            "output": "3 data.txt"
+          }
+        ],
+        "stream": false,
+        "prompt_cache_key": "019f7945-b6ff-77a2-85a7-8875ef953a68"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-pck-a"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Read data.txt and count the lines."
+              }
+            ]
+          }
+        ],
+        "stream": false,
+        "prompt_cache_key": "conv-a"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-pck-b"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Read data.txt and count the lines."
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "name": "exec_command",
+            "arguments": "{\"cmd\":\"wc -l data.txt\"}",
+            "call_id": "toolu_test_1"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "toolu_test_1",
+            "output": "3 data.txt"
+          }
+        ],
+        "stream": false,
+        "prompt_cache_key": "conv-b"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-nokey-1"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Read data.txt and count the lines."
+              }
+            ]
+          }
+        ],
+        "stream": false
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-nokey-2"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Read data.txt and count the lines."
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "name": "exec_command",
+            "arguments": "{\"cmd\":\"wc -l data.txt\"}",
+            "call_id": "toolu_test_1"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "toolu_test_1",
+            "output": "3 data.txt"
+          }
+        ],
+        "stream": false
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "78548783-19f8-4bfd-8157-6386a7b060b1",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "9bf4eb2a-8c6f-4223-8111-0ded2603d0d2",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "68523db2-3490-4344-87e5-26569b60e0fb",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "c31e24c2-1494-407e-8fe9-be6363ee0727",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "e6048aac-218d-4a83-838e-f37cbc199f95",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "6f757882-74aa-469e-890e-5affc0ea4af8",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "8042e98d-1d6f-493f-896c-0835575d5acf",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "374d79f0-ddbc-47eb-8beb-285ca6c46267",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "24c66243-c0d8-461b-8991-863d993bbf76",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "ded4657d-09e6-43fc-8ced-337b86463596",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "d8e71288-ea85-42f8-8c55-3c40fb6f5dba",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "07b14c7c-4890-4cd4-8e60-0b5c1215de7d",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "ddb58e63-2df3-4be5-8eb2-22617ecc3a3c",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "9d23c56e-9754-48c9-8cee-e54cb54b0976",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "107b193f-fc80-412e-863a-342562ab13cf",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "776e0acf-2a3d-4f94-8009-888bd09dee6a",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "91eace15-6983-4abb-817f-15b682c1ac3e",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "303dc01d-5b2e-46a8-8b49-c119dfa5c1ff",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,381 @@
+{
+  "name": "responses-images",
+  "task": "P5",
+  "description": "/v1/responses image input (streamed and not) and an input_file PDF reach the CLI as image and document blocks.",
+  "sources": [
+    "proxy-responses-image.test.ts :: /v1/responses image input reaches the SDK › non-stream: delivers the PNG as an image block with the exact payload",
+    "proxy-responses-image.test.ts :: /v1/responses image input reaches the SDK › stream: delivers the PNG as an image block with the exact payload",
+    "proxy-responses-image.test.ts :: /v1/responses PDF input reaches the SDK › delivers an input_file PDF as a document block",
+    "E2E.md :: E18: Multimodal Content"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-image"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "stream": false,
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "What color is this pixel?"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-image-stream"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "stream": true,
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "What color is this pixel?"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-pdf"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "stream": false,
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Summarize this PDF."
+              },
+              {
+                "type": "input_file",
+                "file_data": "data:application/pdf;base64,JVBERi0xLjQK",
+                "filename": "report.pdf"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "3317e875-7c9e-40e5-8f14-396f39306a00",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "f40231bb-45de-4eab-8c47-752292463c95",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "8c86bf89-6036-4e1e-8d29-f5ad21238a81",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "89c58b6a-76e5-4ca9-89a8-64c6853365c2",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_start",
+              "message": {
+                "id": "msg-1",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "claude-sonnet-4-5-20250929",
+                "stop_reason": null,
+                "usage": {
+                  "input_tokens": 10,
+                  "output_tokens": 0
+                }
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "5f8d8a3a-7549-4485-8ae0-676371f90a10",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_start",
+              "index": 0,
+              "content_block": {
+                "type": "text",
+                "text": ""
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "fe78d5f8-051a-4fc3-8a06-f8bc5b9a8f28",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_delta",
+              "index": 0,
+              "delta": {
+                "type": "text_delta",
+                "text": "Hello from Codex"
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "95d08a4d-c52b-47e6-8ad8-d7b49b556d8c",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_stop",
+              "index": 0
+            },
+            "parent_tool_use_id": null,
+            "uuid": "999d32e2-62dc-4233-8304-e6f9b4f5b48b",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_delta",
+              "delta": {
+                "stop_reason": "end_turn"
+              },
+              "usage": {
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "baa185e4-f613-493d-8619-1737a852b52d",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_stop"
+            },
+            "parent_tool_use_id": null,
+            "uuid": "1114d26a-e0c5-466c-8e6e-c68285cc9417",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "cf0e6296-3e76-465d-83eb-23004eeb4a7d",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "19cbf060-3bb3-44e3-8673-49aad0f1e2ea",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "e0ed0a3d-bbdd-4a91-85cc-439f037e747d",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "9d05c39a-02bd-4ee6-8d42-e90d11eff180",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "eff020a4-2f5d-4a9d-80d3-0930b7698e3b",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ]
+}

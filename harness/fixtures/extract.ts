@@ -48,17 +48,61 @@ function parseSource(source: string): { file: string; title?: string } {
   return { file: file!.trim(), title }
 }
 
+/**
+ * Where a cited file lives. Test files and their fixtures are cited relative
+ * to `upstream/src/__tests__/`; upstream's E2E procedures, docs, scripts and
+ * sources are cited relative to `upstream/` (`E2E.md`, `docs/…`, `scripts/…`,
+ * `src/…`).
+ */
+function sourcePath(file: string): { path: string; key: string } {
+  if (/^(E2E\.md$|docs\/|scripts\/|src\/)/.test(file)) return { path: join(UPSTREAM, file), key: file }
+  return { path: join(TESTS, file), key: `src/__tests__/${file}` }
+}
+
+/**
+ * The text of a markdown section: from the heading line whose text equals
+ * `heading` (any level) up to the next heading of the same or a higher
+ * level. A section is cited instead of the whole of E2E.md, which changes in
+ * most releases, so the manifest flags only the procedures a scenario uses.
+ */
+function markdownSection(text: string, heading: string): string | undefined {
+  const lines = text.split("\n")
+  const start = lines.findIndex((l) => /^#{1,6} /.test(l) && l.replace(/^#+ /, "").trim() === heading)
+  if (start < 0) return undefined
+  const level = lines[start]!.match(/^#+/)![0].length
+  let end = lines.length
+  for (let i = start + 1; i < lines.length; i++) {
+    const m = lines[i]!.match(/^(#{1,6}) /)
+    // Lines inside fenced code blocks such as "# 1. Build" are shell comments, not headings.
+    if (m && m[1]!.length <= level && !inFence(lines, i)) {
+      end = i
+      break
+    }
+  }
+  return lines.slice(start, end).join("\n")
+}
+
+function inFence(lines: string[], index: number): boolean {
+  let fenced = false
+  for (let i = 0; i < index; i++) if (lines[i]!.startsWith("```")) fenced = !fenced
+  return fenced
+}
+
 function checkSources(scenarios: Scenario[]): string[] {
   const problems: string[] = []
   for (const s of scenarios) {
     for (const src of s.sources) {
       const { file, title } = parseSource(src)
-      const path = join(TESTS, file)
+      const { path, key } = sourcePath(file)
       if (!existsSync(path)) {
-        problems.push(`${s.name}: cited upstream file is gone: src/__tests__/${file}`)
+        problems.push(`${s.name}: cited upstream file is gone: ${key}`)
         continue
       }
-      if (title && file.endsWith(".ts")) {
+      if (title && file.endsWith(".md")) {
+        if (markdownSection(readFileSync(path, "utf8"), title) === undefined) problems.push(`${s.name}: section not found in ${key}: "${title}"`)
+        continue
+      }
+      if (title && /\.(ts|mjs|js)$/.test(file)) {
         const text = readFileSync(path, "utf8")
         // Titles may be descriptive ("SDK mock event list …"); only check those that look like test titles.
         const literal = title.replace(/ \(.*\)$/, "")
@@ -80,12 +124,26 @@ function render(): { files: Map<string, string>; manifest: Record<string, unknow
     files.set(`${s.name}.json`, JSON.stringify(s, null, 2) + "\n")
   }
   const cited = new Set<string>(["helpers.ts"])
-  for (const s of scenarios) for (const src of s.sources) cited.add(parseSource(src).file)
-  const upstreamFiles: Record<string, string> = {}
-  for (const f of [...cited].sort()) {
-    const p = join(TESTS, f)
-    if (existsSync(p)) upstreamFiles[`src/__tests__/${f}`] = sha(p)
+  for (const s of scenarios) {
+    for (const src of s.sources) {
+      const { file, title } = parseSource(src)
+      // A markdown source is hashed per cited section; anything else whole.
+      cited.add(file.endsWith(".md") && title ? `${file}#${title}` : file)
+    }
   }
+  const entries: Array<[string, string]> = []
+  for (const c of cited) {
+    const [file, section] = c.split("#") as [string, string | undefined]
+    const { path, key } = sourcePath(file)
+    if (!existsSync(path)) continue
+    if (section === undefined) entries.push([key, sha(path)])
+    else {
+      const text = markdownSection(readFileSync(path, "utf8"), section)
+      if (text !== undefined) entries.push([`${key}#${section}`, createHash("sha256").update(text).digest("hex")])
+    }
+  }
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  const upstreamFiles: Record<string, string> = Object.fromEntries(entries)
   const version = readFileSync(join(UPSTREAM, "..", "UPSTREAM_VERSION"), "utf8").trim()
   const manifest = { upstream: version, scenarios: scenarios.map((s) => s.name), upstreamFiles }
   return { files, manifest, scenarios }

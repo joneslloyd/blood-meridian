@@ -1,0 +1,362 @@
+{
+  "name": "telemetry-json-persisted",
+  "task": "P7",
+  "description": "Two model requests, then every telemetry JSON route and /metrics, with telemetry persisted to telemetry.db (MERIDIAN_TELEMETRY_PERSIST=1), compared by content.",
+  "sources": [
+    "telemetry-routes.test.ts :: Telemetry routes › GET /telemetry/requests returns recent metrics as JSON",
+    "telemetry-routes.test.ts :: Telemetry routes › GET /telemetry/requests respects limit param",
+    "telemetry-routes.test.ts :: Telemetry routes › GET /telemetry/requests filters by model",
+    "telemetry-routes.test.ts :: Telemetry routes › GET /telemetry/requests?hops=1 returns the raw per-account attempts",
+    "telemetry-routes.test.ts :: Telemetry routes › GET /telemetry/routes honours the window and is empty when nothing is in it",
+    "telemetry-routes.test.ts :: Telemetry routes › GET /telemetry/retention says what the store actually holds",
+    "telemetry-routes.test.ts :: Telemetry routes › GET /telemetry/summary returns aggregate stats",
+    "telemetry-routes.test.ts :: Telemetry routes › GET /telemetry/summary respects window param",
+    "telemetry-routes.test.ts :: Telemetry routes › GET /telemetry/logs filters by token category",
+    "telemetry-routes.test.ts :: Telemetry routes › GET /metrics returns Prometheus format with correct content type",
+    "telemetry-timeseries.test.ts",
+    "E2E.md :: E11: Telemetry",
+    "telemetry-sqlite.test.ts",
+    "telemetry-settings-routes.test.ts :: telemetry config precedence › puts the database inside MERIDIAN_CONFIG_DIR, not beside another instance's"
+  ],
+  "serverEnv": {
+    "MERIDIAN_TELEMETRY_PERSIST": "1"
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-telemetry-1"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 64,
+        "stream": false,
+        "messages": [
+          {
+            "role": "user",
+            "content": "ping"
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-telemetry-2"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 64,
+        "stream": true,
+        "messages": [
+          {
+            "role": "user",
+            "content": "pong"
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/requests",
+      "headers": {},
+      "delayMs": 500
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/requests?limit=1",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/requests?model=claude-sonnet-4-5",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/requests?hops=1",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/routes",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/retention",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/summary",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/summary?window=3600000",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/timeseries",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/logs",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/logs?category=token",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/settings/api/telemetry",
+      "headers": {}
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "724bdb3d-6f66-49f2-8b93-3ac286537691",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_380ab087-9f3e-451f-8c2e-9e6eea83dd0b",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Done."
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "36d42a7b-3176-4ec0-8a89-e0d0e3b7d11c",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Done.",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "d272483b-3279-4bd9-8111-f97195951c2f",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "ca7b84fc-ada0-4cf4-822b-4875c5638f1c",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_start",
+              "message": {
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "claude-sonnet-4-5-20250929",
+                "stop_reason": null,
+                "usage": {
+                  "input_tokens": 10,
+                  "output_tokens": 0
+                }
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "c14e6312-d0c6-4199-866b-06d2e64325f5",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_start",
+              "index": 0,
+              "content_block": {
+                "type": "text",
+                "text": ""
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "27c5bc8c-29a0-474b-8118-290ab568b16f",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_delta",
+              "index": 0,
+              "delta": {
+                "type": "text_delta",
+                "text": "ok"
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "61adcc62-4cb7-43cd-889f-5e5ec0491703",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_stop",
+              "index": 0
+            },
+            "parent_tool_use_id": null,
+            "uuid": "fdefd8fe-720b-4984-877b-f632109313eb",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_delta",
+              "delta": {
+                "stop_reason": "end_turn"
+              },
+              "usage": {
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "3e0accce-8fd8-42fd-8367-0c98c0d1f951",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_stop"
+            },
+            "parent_tool_use_id": null,
+            "uuid": "1e696308-86ee-4c68-8a33-0d8e2d944967",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_023dcc88-8aa9-4dd0-8733-802a12ac7630",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "100834c4-af49-4dfa-8221-dde134876b93",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "ok",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "2743c13b-c3ee-4fac-8168-e0bf2d91a068",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {}
+  ]
+}

@@ -1,0 +1,127 @@
+{
+  "name": "admin-routes-ported",
+  "task": "P3",
+  "description": "The routes docs/routes.md lists as ported, with no traffic: probes, /health (GET and HEAD), /inflight, the JSON landing, CORS preflight, session cancel and cache-beat for an unknown key, the disabled Antigravity provider, strict trailing slashes and the catch-all, and a restart drain started, refused a malformed body, and ended.",
+  "sources": [
+    "drain.test.ts :: POST /drain",
+    "inflight.test.ts :: InflightRegistry › is empty, with every reported upstream at zero, once everything ends",
+    "proxy-health-degraded.test.ts",
+    "E2E.md :: E12: Health Check",
+    "E2E.md :: E16: Error Handling",
+    "src/proxy/server.ts"
+  ],
+  "requests": [
+    {
+      "method": "GET",
+      "path": "/livez",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/readyz",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/health",
+      "headers": {}
+    },
+    {
+      "method": "HEAD",
+      "path": "/health"
+    },
+    {
+      "method": "GET",
+      "path": "/inflight",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/",
+      "headers": {
+        "accept": "application/json"
+      }
+    },
+    {
+      "method": "OPTIONS",
+      "path": "/v1/messages",
+      "headers": {
+        "origin": "http://example.test",
+        "access-control-request-method": "POST",
+        "access-control-request-headers": "content-type, x-api-key"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/sessions/harness-unknown-key/cancel"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/sessions/harness-unknown-key/cache-beat"
+    },
+    {
+      "method": "GET",
+      "path": "/antigravity/v1/models",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/health/",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/no/such/route",
+      "headers": {}
+    },
+    {
+      "method": "POST",
+      "path": "/drain",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {}
+    },
+    {
+      "method": "GET",
+      "path": "/inflight",
+      "headers": {}
+    },
+    {
+      "method": "POST",
+      "path": "/drain",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "rawBody": "{ not json"
+    },
+    {
+      "method": "DELETE",
+      "path": "/drain"
+    },
+    {
+      "method": "GET",
+      "path": "/inflight",
+      "headers": {}
+    }
+  ],
+  "cli": [
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {}
+  ]
+}

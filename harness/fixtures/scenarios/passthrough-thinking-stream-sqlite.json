@@ -1,0 +1,229 @@
+{
+  "name": "passthrough-thinking-stream-sqlite",
+  "description": "Passthrough mode, streamed: a thinking block then a client tool_use (mcp__oc__ prefix stripped, indices kept). With MERIDIAN_BOOKKEEPING=sqlite.",
+  "sources": [
+    "proxy-passthrough-thinking.test.ts :: passthrough streaming — thinking block filtering › forwards thinking and tool_use blocks with correct indices",
+    "E2E.md :: Asynchronous JSON store and SQLite transaction parity (#1220)",
+    "docs/configuration.md :: SQLite session bookkeeping"
+  ],
+  "serverEnv": {
+    "MERIDIAN_PASSTHROUGH": "1",
+    "MERIDIAN_BOOKKEEPING": "sqlite"
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-pt-stream"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5-20250929",
+        "max_tokens": 1024,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Edit /tmp/hello.ts"
+          }
+        ],
+        "stream": true,
+        "tools": [
+          {
+            "name": "edit",
+            "description": "Edit a file by replacing oldString with newString",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "filePath": {
+                  "type": "string"
+                },
+                "oldString": {
+                  "type": "string"
+                },
+                "newString": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "filePath",
+                "oldString",
+                "newString"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "ea811b6a-1a47-4754-8ccd-196a6f1c0ecb",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_start",
+              "message": {
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "claude-sonnet-4-5-20250929",
+                "stop_reason": null,
+                "usage": {
+                  "input_tokens": 10,
+                  "output_tokens": 0
+                }
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "a4f791f9-1572-4668-8b8f-9bcd5d7150e6",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_start",
+              "index": 0,
+              "content_block": {
+                "type": "thinking",
+                "thinking": ""
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "79044dd4-f910-45df-8efc-445a2b445bbf",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_delta",
+              "index": 0,
+              "delta": {
+                "type": "thinking_delta",
+                "thinking": "Plan the edit"
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "15e54508-a875-4ad7-85a2-2bfd5a743a5e",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_stop",
+              "index": 0
+            },
+            "parent_tool_use_id": null,
+            "uuid": "e0499693-f121-47c9-86ba-ccb3f074d910",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_start",
+              "index": 1,
+              "content_block": {
+                "type": "tool_use",
+                "id": "tu_stream_002",
+                "name": "mcp__oc__edit",
+                "input": {}
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "fd642319-5425-4378-847a-796b712b0724",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_delta",
+              "index": 1,
+              "delta": {
+                "type": "input_json_delta",
+                "partial_json": "{\"filePath\":\"/tmp/hello.ts\",\"oldString\":\"foo\",\"newString\":\"bar\"}"
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "6560d152-afe4-4069-89e7-d23dc723e1e3",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_stop",
+              "index": 1
+            },
+            "parent_tool_use_id": null,
+            "uuid": "0a450080-6197-43d4-8262-97a0f13d0163",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_delta",
+              "delta": {
+                "stop_reason": "tool_use"
+              },
+              "usage": {
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "5dbf6bf9-b90e-465c-868f-a9f9d673f948",
+            "session_id": "test-session"
+          },
+          {
+            "type": "stream_event",
+            "event": {
+              "type": "message_stop"
+            },
+            "parent_tool_use_id": null,
+            "uuid": "6c6a933d-d1f4-4ddf-8cc9-fe77758c96c3",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "cdad2222-421f-44e4-86b4-d2b97d854bc7",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ],
+  "task": "P1b"
+}

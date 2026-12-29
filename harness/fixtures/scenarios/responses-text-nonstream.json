@@ -1,0 +1,91 @@
+{
+  "name": "responses-text-nonstream",
+  "task": "P5",
+  "description": "POST /v1/responses, non-streamed: a completed response object with usage.",
+  "sources": [
+    "proxy-responses-endpoint.test.ts :: /v1/responses (#475) › non-stream: returns a completed response object"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-responses-text-nonstream"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": "hi",
+        "stream": false
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "4a44b3a9-2e53-4ac1-8487-82dfd27eb296",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "uuid": "fc09646e-ebdf-4dca-8be8-c64ebfe57758",
+            "message": {
+              "id": "msg-1",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Hello from Codex"
+                }
+              ],
+              "model": "claude-sonnet-5",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 11,
+                "output_tokens": 4
+              }
+            },
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "Hello from Codex",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "8acfeec1-4ea8-4f9b-8a7b-28c8ef965908",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ]
+}

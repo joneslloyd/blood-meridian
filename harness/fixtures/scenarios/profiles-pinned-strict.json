@@ -1,0 +1,160 @@
+{
+  "name": "profiles-pinned-strict",
+  "task": "P6",
+  "description": "Priority routing (work, personal): a pin naming no profile is a 400 unknown_profile with no spawn (messages, /auth/refresh, /v1/design); a pin on a real profile is served there.",
+  "sources": [
+    "pinned-profile-strict.test.ts :: a pinned request never reaches another account › refuses a pin naming no profile instead of serving it from the first one",
+    "pinned-profile-strict.test.ts :: a pinned request never reaches another account › serves a pin on the profile it names",
+    "pinned-profile-strict.test.ts :: a pinned request never reaches another account › refuses a token refresh pinned to a profile that does not exist",
+    "pinned-profile-strict.test.ts :: a pinned request never reaches another account › refuses a design request pinned to a profile that does not exist"
+  ],
+  "serverEnv": {
+    "MERIDIAN_ROUTING": "priority",
+    "MERIDIAN_PROFILE_ORDER": "work,personal",
+    "MERIDIAN_DEFAULT_PROFILE": "work"
+  },
+  "files": [
+    {
+      "path": "home/.config/meridian/profiles.json",
+      "content": [
+        {
+          "id": "personal",
+          "oauthToken": "sk-ant-oat01-harness-fake-token-personal"
+        },
+        {
+          "id": "work",
+          "oauthToken": "sk-ant-oat01-harness-fake-token-work"
+        }
+      ],
+      "mode": 384
+    }
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-meridian-profile": "no-such-profile"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 128,
+        "stream": false,
+        "messages": [
+          {
+            "role": "user",
+            "content": "hello"
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-meridian-profile": "personal"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 128,
+        "stream": false,
+        "messages": [
+          {
+            "role": "user",
+            "content": "hello"
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/auth/refresh",
+      "headers": {
+        "x-meridian-profile": "no-such-profile"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/design/mcp",
+      "headers": {
+        "content-type": "application/json",
+        "x-meridian-profile": "no-such-profile"
+      },
+      "rawBody": "{}"
+    }
+  ],
+  "cli": [
+    {},
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "5edcd6be-bc42-4ee1-8d22-0bc09acca956",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_189a2667-284b-4408-88fc-d8c576932d42",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok from personal"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "68e6bf63-e1ed-4bbb-81a4-db9ee5e7ccc0",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "ok from personal",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "aaa898f6-1b84-431d-837f-b07d381c1bea",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {},
+    {}
+  ]
+}

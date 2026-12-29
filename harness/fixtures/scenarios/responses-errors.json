@@ -1,0 +1,83 @@
+{
+  "name": "responses-errors",
+  "task": "P5",
+  "description": "Responses requests rejected with an OpenAI-shaped 400 before any CLI spawn: malformed JSON, null and array bodies, object input, object tools, missing input.",
+  "sources": [
+    "proxy-responses-endpoint.test.ts :: /v1/responses (#475) › returns an OpenAI-shaped 400 for malformed JSON with ChatGPT mode %s",
+    "proxy-responses-endpoint.test.ts :: /v1/responses (#475) › rejects $label before calling the SDK",
+    "proxy-responses-endpoint.test.ts :: /v1/responses (#475) › 400s when input is missing"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-err-truncated"
+      },
+      "rawBody": "{\"model\":\"gpt-5.5\",\"input\":"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-err-null"
+      },
+      "rawBody": "null"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-err-array"
+      },
+      "rawBody": "[]"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-err-object-input"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": {}
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-err-object-tools"
+      },
+      "body": {
+        "model": "claude-sonnet-5",
+        "input": "Hello",
+        "tools": {}
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-resp-err-missing-input"
+      },
+      "body": {
+        "model": "claude-sonnet-5"
+      }
+    }
+  ],
+  "cli": [
+    {},
+    {},
+    {},
+    {},
+    {},
+    {}
+  ]
+}

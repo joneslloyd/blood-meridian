@@ -15,81 +15,15 @@
  * `fixtures/extract.ts` imports this module with `crypto.randomUUID` seeded,
  * so regenerated fixtures are byte-stable.
  */
-import { readFileSync } from "node:fs"
-import { join } from "node:path"
 import type { Scenario } from "../lib/scenario"
-import type { CliScript } from "../stub-cli/stub"
+import { capturedHeaders, frame, once, upstreamJson, type Helpers, type Msg } from "./common"
+import { buildOpenAiScenarios } from "./scenarios-openai"
+import { buildProfileScenarios } from "./scenarios-profiles"
+import { buildTelemetryScenarios } from "./scenarios-telemetry"
+import { buildPluginScenarios } from "./scenarios-plugins"
+import { buildAdminScenarios } from "./scenarios-admin"
 
-export const UPSTREAM_TESTS = join(import.meta.dir, "..", "..", "upstream", "src", "__tests__")
-
-type Helpers = typeof import("../../upstream/src/__tests__/helpers")
-type Msg = Record<string, any>
-
-function upstreamJson(rel: string): any {
-  return JSON.parse(readFileSync(join(UPSTREAM_TESTS, rel), "utf8"))
-}
-
-/** Headers captured from a real client in upstream's client-headers.json, placeholders kept. */
-function capturedHeaders(client: string, index = 0): Record<string, string> {
-  const captures = upstreamJson("fixtures/client-headers.json").captures as Array<{ client: string; headers: Record<string, string> }>
-  const match = captures.filter((c) => c.client === client)[index]
-  if (!match) throw new Error(`client-headers.json has no capture for ${client}[${index}]`)
-  const headers = { ...match.headers }
-  // Placeholders like "<session>" are not valid session ids; give them a fixed value.
-  for (const [k, v] of Object.entries(headers)) if (v === "<session>") headers[k] = "harness-session-0001"
-  return headers
-}
-
-const MODEL = "claude-sonnet-4-5-20250929"
-
-function initMessage(model = MODEL): Msg {
-  return {
-    type: "system",
-    subtype: "init",
-    apiKeySource: "none",
-    claude_code_version: "2.1.354",
-    cwd: "/harness/work",
-    tools: [],
-    mcp_servers: [],
-    model,
-    permissionMode: "bypassPermissions",
-    slash_commands: [],
-    output_style: "default",
-    skills: [],
-    plugins: [],
-    uuid: crypto.randomUUID(),
-    session_id: "test-session",
-  }
-}
-
-function resultMessage(text: string, opts: { isError?: boolean; usage?: Msg } = {}): Msg {
-  const usage = opts.usage ?? { input_tokens: 10, output_tokens: 50, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
-  return {
-    type: "result",
-    subtype: "success",
-    is_error: opts.isError ?? false,
-    duration_ms: 100,
-    duration_api_ms: 90,
-    num_turns: 1,
-    result: text,
-    stop_reason: opts.isError ? null : "end_turn",
-    total_cost_usd: 0,
-    usage,
-    modelUsage: {},
-    permission_denials: [],
-    uuid: crypto.randomUUID(),
-    session_id: "test-session",
-  }
-}
-
-/** Wrap an upstream mock message list the way the real CLI frames it. */
-function frame(messages: Msg[], resultText = "", opts: { isError?: boolean } = {}): Msg[] {
-  return [initMessage(), ...messages, resultMessage(resultText, opts)]
-}
-
-function once(messages: Msg[], extra: Partial<CliScript["default"]> = {}): CliScript {
-  return { default: { messages, ...extra } }
-}
+export { UPSTREAM_TESTS } from "./common"
 
 export function buildScenarios(h: Helpers, reseed: (name: string) => void = () => {}): Scenario[] {
   const scenarios: Scenario[] = []
@@ -356,6 +290,32 @@ export function buildScenarios(h: Helpers, reseed: (name: string) => void = () =
     requests: [{ method: "POST", path: "/v1/messages", headers: { "content-type": "application/json", "x-request-id": "harness-req-malformed" }, rawBody: "{ not json" }],
     cli: [{}],
   })
+
+  // The phase-1 scenarios, by the plan task (docs/plan.md) each one gates.
+  const H1_TASKS: Record<string, string> = { "models-list": "P3", "openai-chat-nonstream": "P5", "openai-chat-stream": "P5" }
+  for (const s of scenarios) s.task ??= H1_TASKS[s.name] ?? "P4"
+
+  // P1b: the message scenarios again with the SQLite bookkeeping backend.
+  // Same requests and CLI scripts; the bookkeeping database is compared by
+  // content (lib/sqlite.ts), the JSON store's files by their absence.
+  const P1B = ["messages-text-stream", "messages-text-nonstream", "messages-tool-loop", "messages-session-resume", "passthrough-thinking-stream", "passthrough-thinking-nonstream", "rate-limit-nonstream", "claude-code-request"]
+  for (const name of P1B) {
+    const base = scenarios.find((s) => s.name === name)!
+    scenarios.push({
+      ...structuredClone(base),
+      name: `${name}-sqlite`,
+      task: "P1b",
+      description: `${base.description} With MERIDIAN_BOOKKEEPING=sqlite.`,
+      sources: [...base.sources, "E2E.md :: Asynchronous JSON store and SQLite transaction parity (#1220)", "docs/configuration.md :: SQLite session bookkeeping"],
+      serverEnv: { ...base.serverEnv, MERIDIAN_BOOKKEEPING: "sqlite" },
+    })
+  }
+
+  scenarios.push(...buildOpenAiScenarios(h, reseed))
+  scenarios.push(...buildProfileScenarios(h, reseed))
+  scenarios.push(...buildTelemetryScenarios(h, reseed))
+  scenarios.push(...buildPluginScenarios(h, reseed))
+  scenarios.push(...buildAdminScenarios(h, reseed))
 
   return scenarios
 }

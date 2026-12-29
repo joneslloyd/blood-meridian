@@ -1,0 +1,307 @@
+{
+  "name": "profiles-header-selection",
+  "task": "P6",
+  "description": "x-meridian-profile overrides the active profile per request without changing it; the same messages on the other profile start a fresh session.",
+  "sources": [
+    "profile-switch-integration.test.ts :: Profile-scoped request routing › x-meridian-profile header overrides active profile",
+    "E2E.md :: P4: Profile Request Routing",
+    "E2E.md :: P5: Profile Per-Request Header Override",
+    "E2E.md :: P6: Profile Session Isolation"
+  ],
+  "files": [
+    {
+      "path": "home/.config/meridian/profiles.json",
+      "content": [
+        {
+          "id": "personal",
+          "oauthToken": "sk-ant-oat01-harness-fake-token-personal"
+        },
+        {
+          "id": "work",
+          "oauthToken": "sk-ant-oat01-harness-fake-token-work"
+        }
+      ],
+      "mode": 384
+    }
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-profile-default"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 64,
+        "stream": false,
+        "messages": [
+          {
+            "role": "user",
+            "content": "session isolation test e2e-p6"
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-meridian-profile": "work",
+        "x-request-id": "harness-req-profile-work"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 64,
+        "stream": false,
+        "messages": [
+          {
+            "role": "user",
+            "content": "session isolation test e2e-p6"
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/profiles/list",
+      "headers": {}
+    },
+    {
+      "method": "POST",
+      "path": "/profiles/active",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "profile": "work"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-profile-active-work"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 64,
+        "stream": false,
+        "messages": [
+          {
+            "role": "user",
+            "content": "session isolation test e2e-p6"
+          }
+        ]
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "a62c2748-9d38-49d0-8ff3-5fd20fb1b9dc",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_accd66ee-9c96-46dd-801b-ebd89bf061c8",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok from personal"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "f412a032-0767-4585-8188-e7b35c157a59",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "ok from personal",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "46b31a01-67ca-406f-8834-8b0260401b83",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "7af10d13-19fa-44e6-8805-9f35894ab233",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_4715eee6-9179-44e0-8d8d-3a41eb3bb721",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok from work"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "80bb9a27-8a44-4e93-88cd-496423a3b29b",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "ok from work",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "6b4ed1f8-644f-4ee7-8176-d6f3cf45d499",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {},
+    {},
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "fda0188a-e289-43a4-8ff0-9d71b718b0de",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_767ae4b2-0d14-4890-8383-cb4f05610ff9",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok from work again"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "40244418-a2ba-4aef-8ad9-250e8e675017",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "ok from work again",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "fb544eca-d0e5-4a6b-8d78-2aa9889dcec9",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ]
+}

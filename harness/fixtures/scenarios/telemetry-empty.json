@@ -1,0 +1,86 @@
+{
+  "name": "telemetry-empty",
+  "task": "P7",
+  "description": "Telemetry routes and /metrics on an empty store.",
+  "sources": [
+    "telemetry-routes.test.ts :: Telemetry routes › GET /metrics returns 200 with valid output when store is empty",
+    "telemetry-routes.test.ts :: Telemetry routes › GET /telemetry/retention reports an empty store as bounding nothing",
+    "telemetry-prometheus.test.ts :: renderPrometheusMetrics › returns valid output for empty store"
+  ],
+  "requests": [
+    {
+      "method": "GET",
+      "path": "/telemetry/requests",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/requests?limit=1",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/requests?model=claude-sonnet-4-5",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/requests?hops=1",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/routes",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/retention",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/summary",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/summary?window=3600000",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/timeseries",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/logs",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/logs?category=token",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "headers": {}
+    }
+  ],
+  "cli": [
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {}
+  ]
+}

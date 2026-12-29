@@ -1,0 +1,108 @@
+{
+  "name": "dashboard-pages",
+  "task": "P7",
+  "description": "The server-rendered pages (landing, telemetry, profiles, providers, settings, plugins) and the telemetry icon, with two profiles configured; also the providers JSON the pages poll.",
+  "sources": [
+    "telemetry-routes.test.ts :: Telemetry routes › GET /telemetry returns HTML dashboard",
+    "telemetry-icon.test.ts",
+    "landing-selection-click.test.ts",
+    "settings-page-env-lines.test.ts",
+    "E2E.md :: Responsive contained/wide pages"
+  ],
+  "files": [
+    {
+      "path": "home/.config/meridian/profiles.json",
+      "content": [
+        {
+          "id": "personal",
+          "oauthToken": "sk-ant-oat01-harness-fake-token-personal"
+        },
+        {
+          "id": "work",
+          "oauthToken": "sk-ant-oat01-harness-fake-token-work"
+        }
+      ],
+      "mode": 384
+    }
+  ],
+  "requests": [
+    {
+      "method": "GET",
+      "path": "/",
+      "headers": {
+        "accept": "text/html,application/xhtml+xml"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry",
+      "headers": {
+        "accept": "text/html,application/xhtml+xml"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/profiles",
+      "headers": {
+        "accept": "text/html,application/xhtml+xml"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/providers",
+      "headers": {
+        "accept": "text/html,application/xhtml+xml"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/settings",
+      "headers": {
+        "accept": "text/html,application/xhtml+xml"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/plugins",
+      "headers": {
+        "accept": "text/html,application/xhtml+xml"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/telemetry/icon.svg",
+      "headers": {
+        "accept": "text/html,application/xhtml+xml"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/providers/status",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/providers/view",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/",
+      "headers": {
+        "accept": "application/json"
+      }
+    }
+  ],
+  "cli": [
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {}
+  ]
+}

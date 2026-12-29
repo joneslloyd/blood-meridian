@@ -1,0 +1,146 @@
+{
+  "name": "profiles-admin-routes",
+  "task": "P6",
+  "description": "Profile JSON routes with two profiles: list, health, switch active (and back), unknown profile 400, rename validation and the read-only refusal, routing settings, and /health naming the active profile.",
+  "sources": [
+    "profile-switch-integration.test.ts :: Profile switch API › GET /profiles/list returns all profiles with active status",
+    "profile-switch-integration.test.ts :: Profile switch API › POST /profiles/active switches profile",
+    "profile-switch-integration.test.ts :: Profile switch API › GET /profiles/list reflects switched profile",
+    "profile-switch-integration.test.ts :: Profile switch API › POST /profiles/active rejects unknown profile",
+    "profile-switch-integration.test.ts :: Profile rename API › POST /profiles/rename requires both names",
+    "profile-switch-integration.test.ts :: Profile rename API › POST /profiles/rename rejects a malformed body",
+    "profile-switch-integration.test.ts :: Profile rename API › POST /profiles/rename refuses when credentials are read-only",
+    "routing-settings-routes.test.ts :: routing settings route › with no env var set, reports the saved values and no env source",
+    "E2E.md :: P1: Profile List & Auth Status",
+    "E2E.md :: P2: Profile Switch via API",
+    "E2E.md :: P7: Profile Invalid Profile Rejection",
+    "E2E.md :: P9: Profile Health Reflects Active"
+  ],
+  "files": [
+    {
+      "path": "home/.config/meridian/profiles.json",
+      "content": [
+        {
+          "id": "personal",
+          "oauthToken": "sk-ant-oat01-harness-fake-token-personal"
+        },
+        {
+          "id": "work",
+          "oauthToken": "sk-ant-oat01-harness-fake-token-work"
+        }
+      ],
+      "mode": 384
+    }
+  ],
+  "requests": [
+    {
+      "method": "GET",
+      "path": "/profiles/list",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/profiles/health",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/health",
+      "headers": {}
+    },
+    {
+      "method": "POST",
+      "path": "/profiles/active",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "profile": "work"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/profiles/list",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/health",
+      "headers": {}
+    },
+    {
+      "method": "POST",
+      "path": "/profiles/active",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "profile": "nonexistent"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/profiles/rename",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "from": "personal"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/profiles/rename",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "rawBody": "{ not json"
+    },
+    {
+      "method": "POST",
+      "path": "/profiles/rename",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "from": "personal",
+        "to": "renamed"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/settings/api/routing",
+      "headers": {}
+    },
+    {
+      "method": "POST",
+      "path": "/profiles/active",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "profile": "personal"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/profiles/list",
+      "headers": {}
+    }
+  ],
+  "cli": [
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {}
+  ]
+}

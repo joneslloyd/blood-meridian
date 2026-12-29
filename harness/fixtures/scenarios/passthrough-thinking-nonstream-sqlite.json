@@ -1,0 +1,163 @@
+{
+  "name": "passthrough-thinking-nonstream-sqlite",
+  "description": "Passthrough mode, non-streamed: Turn 1 tool_use is returned and Turn 2's thinking and prose are suppressed. With MERIDIAN_BOOKKEEPING=sqlite.",
+  "sources": [
+    "proxy-passthrough-thinking.test.ts :: passthrough non-streaming — Turn 2 suppression › returns only Turn 1 tool_use blocks when Turn 2 adds prose",
+    "E2E.md :: Asynchronous JSON store and SQLite transaction parity (#1220)",
+    "docs/configuration.md :: SQLite session bookkeeping"
+  ],
+  "serverEnv": {
+    "MERIDIAN_PASSTHROUGH": "1",
+    "MERIDIAN_BOOKKEEPING": "sqlite"
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-pt-nonstream"
+      },
+      "body": {
+        "model": "claude-sonnet-4-5-20250929",
+        "max_tokens": 1024,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Edit /tmp/hello.ts"
+          }
+        ],
+        "stream": false,
+        "tools": [
+          {
+            "name": "edit",
+            "description": "Edit a file by replacing oldString with newString",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "filePath": {
+                  "type": "string"
+                },
+                "oldString": {
+                  "type": "string"
+                },
+                "newString": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "filePath",
+                "oldString",
+                "newString"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "6443d7f8-678f-4465-8aad-107a918f5aa5",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_a45e08eb-d1ca-4e6b-825e-1c10268cde66",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "tool_use",
+                  "id": "tu_001",
+                  "name": "mcp__oc__edit",
+                  "input": {
+                    "filePath": "/tmp/hello.ts",
+                    "oldString": "foo",
+                    "newString": "bar"
+                  }
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "fbeb9230-cade-4fd2-8fd3-2a38379b5eea",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_8c906db9-94d8-4100-8ee6-bc129588c388",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "thinking",
+                  "thinking": "I edited the file",
+                  "signature": "enc_sig_xyz"
+                },
+                {
+                  "type": "text",
+                  "text": "The edit has been forwarded to your local environment. The change was: foo → bar"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "b0ca3d36-1b90-4a61-875b-7713896aec60",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "d5834229-1a17-4e60-8ece-166b00e3b9b1",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ],
+  "task": "P1b"
+}

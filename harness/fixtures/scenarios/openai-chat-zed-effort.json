@@ -1,0 +1,477 @@
+{
+  "name": "openai-chat-zed-effort",
+  "task": "P5",
+  "description": "Zed effort handling: the high default, thinking disabled by reasoning_effort none, and an explicit low; the explicit x-meridian-agent header selects Zed too.",
+  "sources": [
+    "proxy-openai-compat.test.ts :: POST /v1/chat/completions — Zed session continuity › applies the high default effort when the request carries none",
+    "proxy-openai-compat.test.ts :: POST /v1/chat/completions — Zed session continuity › disables SDK thinking when Zed sends the thinking-off effort",
+    "proxy-openai-compat.test.ts :: POST /v1/chat/completions — Zed session continuity › keeps an effort the request does carry",
+    "proxy-openai-compat.test.ts :: POST /v1/chat/completions — Zed session continuity › resumes Zed turns selected by the explicit adapter header"
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-zed-effort-default",
+        "user-agent": "Zed/1.25.3 (windows; x86_64)"
+      },
+      "body": {
+        "stream": false,
+        "prompt_cache_key": "thread-a",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are the Zed agent.\n\nThe current project contains the following root directories:\n\n- `/tmp/proj`"
+          },
+          {
+            "role": "user",
+            "content": "Turn 1"
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-zed-effort-none",
+        "user-agent": "Zed/1.25.3 (windows; x86_64)"
+      },
+      "body": {
+        "stream": false,
+        "prompt_cache_key": "thread-b",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are the Zed agent.\n\nThe current project contains the following root directories:\n\n- `/tmp/proj`"
+          },
+          {
+            "role": "user",
+            "content": "Turn 1"
+          }
+        ],
+        "reasoning_effort": "none"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-zed-effort-low",
+        "user-agent": "Zed/1.25.3 (windows; x86_64)"
+      },
+      "body": {
+        "stream": false,
+        "prompt_cache_key": "thread-c",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are the Zed agent.\n\nThe current project contains the following root directories:\n\n- `/tmp/proj`"
+          },
+          {
+            "role": "user",
+            "content": "Turn 1"
+          }
+        ],
+        "reasoning_effort": "low"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-zed-header-1",
+        "x-meridian-agent": "zed",
+        "user-agent": "compatible-client/1.0"
+      },
+      "body": {
+        "stream": false,
+        "prompt_cache_key": "thread-d",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are the Zed agent.\n\nThe current project contains the following root directories:\n\n- `/tmp/proj`"
+          },
+          {
+            "role": "user",
+            "content": "Turn 1"
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "headers": {
+        "content-type": "application/json",
+        "x-request-id": "harness-req-zed-header-2",
+        "x-meridian-agent": "zed",
+        "user-agent": "compatible-client/1.0"
+      },
+      "body": {
+        "stream": false,
+        "prompt_cache_key": "thread-d",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are the Zed agent.\n\nThe current project contains the following root directories:\n\n- `/tmp/proj`"
+          },
+          {
+            "role": "user",
+            "content": "Turn 1"
+          },
+          {
+            "role": "assistant",
+            "content": "Answer 1"
+          },
+          {
+            "role": "user",
+            "content": "Turn 2"
+          }
+        ]
+      }
+    }
+  ],
+  "cli": [
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "e47a7c66-af6a-4157-8c8f-df8c9e41736f",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_7b9196f4-1c63-4949-8607-f37c4c9eaeac",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "8eabad3c-ef1b-4af2-8fe7-6aabc23911cb",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "ok",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "bb76fb84-cc74-411e-86fd-842a51629128",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "d4138911-bab0-441c-8ed2-ff0ab881eac0",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_0c3aff86-aa3c-49e5-8cd9-600cc7d16dfd",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "47ec566c-55b5-4eed-8cc5-4ae9236d1802",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "ok",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "0ecf6e59-c1d6-4e6a-895e-f45797db5036",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "113483c7-203f-45b4-8b5d-9aef9187bd32",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_f9dfbfb1-3a62-4533-8314-54a570826fd9",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "364aa713-6185-4c49-8e62-9bc0b8d5f487",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "ok",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "b647a874-55ef-4d5a-8228-5916ced29f4f",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "22796af4-9ac0-4bde-87d5-abfd1d7d0b53",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_df7061a7-1aee-4ecc-8aea-7add5912c1ed",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "0815d38b-150a-4e8e-8609-78accc6ac78e",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "ok",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "fa0a606b-bc83-4fb7-8125-5aaf8a990600",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    },
+    {
+      "default": {
+        "messages": [
+          {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "claude_code_version": "2.1.354",
+            "cwd": "/harness/work",
+            "tools": [],
+            "mcp_servers": [],
+            "model": "claude-sonnet-4-5-20250929",
+            "permissionMode": "bypassPermissions",
+            "slash_commands": [],
+            "output_style": "default",
+            "skills": [],
+            "plugins": [],
+            "uuid": "0e82180d-d13b-4c50-82d6-5c86c79b9ffa",
+            "session_id": "test-session"
+          },
+          {
+            "type": "assistant",
+            "message": {
+              "id": "msg_485d98e0-c2fb-489d-8194-aaee25780186",
+              "type": "message",
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok"
+                }
+              ],
+              "model": "claude-sonnet-4-5-20250929",
+              "stop_reason": "end_turn",
+              "usage": {
+                "input_tokens": 10,
+                "output_tokens": 50
+              }
+            },
+            "parent_tool_use_id": null,
+            "uuid": "96720a28-a49b-442f-8749-8a381440a248",
+            "session_id": "test-session"
+          },
+          {
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "duration_ms": 100,
+            "duration_api_ms": 90,
+            "num_turns": 1,
+            "result": "ok",
+            "stop_reason": "end_turn",
+            "total_cost_usd": 0,
+            "usage": {
+              "input_tokens": 10,
+              "output_tokens": 50,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0
+            },
+            "modelUsage": {},
+            "permission_denials": [],
+            "uuid": "c93c334d-6a30-43f8-8d19-2a18f188130b",
+            "session_id": "test-session"
+          }
+        ]
+      }
+    }
+  ]
+}

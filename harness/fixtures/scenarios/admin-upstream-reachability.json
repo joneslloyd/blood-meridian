@@ -1,0 +1,106 @@
+{
+  "name": "admin-upstream-reachability",
+  "task": "P4",
+  "description": "PUT /upstream-reachability forcing claude unreachable, clearing it, and its validation errors, with /readyz and /health reflecting the override.",
+  "sources": [
+    "upstream-reachability-routes.test.ts",
+    "upstream-reachability.test.ts"
+  ],
+  "requests": [
+    {
+      "method": "PUT",
+      "path": "/upstream-reachability",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "upstream": "claude",
+        "state": "unreachable"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/readyz",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/health",
+      "headers": {}
+    },
+    {
+      "method": "PUT",
+      "path": "/upstream-reachability",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "upstream": "claude",
+        "state": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/readyz",
+      "headers": {}
+    },
+    {
+      "method": "PUT",
+      "path": "/upstream-reachability",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "upstream": "chatgpt",
+        "state": "ok"
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/upstream-reachability",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "upstream": "claude",
+        "state": "sideways"
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/upstream-reachability",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "rawBody": "{ not json"
+    },
+    {
+      "method": "PUT",
+      "path": "/upstream-reachability",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "upstream": "claude",
+        "state": "ok"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/health",
+      "headers": {}
+    }
+  ],
+  "cli": [
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {},
+    {}
+  ]
+}
