@@ -46,8 +46,9 @@ Each item is done when the harness shows no differences for it:
 | PL1 | Plugin loading (`plugins.json`) and a native Blood rewrite of `@rynfar/meridian-plugin-opencode-scrub`, byte for byte against the original. | T1. | done |
 | SEC1 | Security housekeeping from an outside scan. Done: `SECURITY.md` (private reporting enabled, unaudited crypto, FFI/libc, process probes). Remaining: (2) pin the Blood toolchain in `package.blood`; (3) run the `which claude` lookup in `transport_claude_cli.blood` as an argument list, not `/bin/sh -c`. | P4, P1b. | todo |
 | H2 | Harness scenarios for P5, P6, P7, P1b and plugins, extracted from upstream's tests and E2E procedures. | H1. | running |
-| BM1 | Memory and startup benchmark: both implementations, same sandbox and workload, footprint idle, under load, and after. | H1. | running |
-| R1 | Put the benchmark results front and centre in the README, directly under the banner: Meridian against Blood Meridian on idle and peak memory, startup time and size on disk, measured with `tools/bench/` on the same workload, with the method linked. Only full, like-for-like numbers, never the partial pre-P4 ones. | BM1, P4. | todo |
+| BM1 | Memory and startup benchmark: both implementations, same sandbox and workload, footprint idle, under load, and after. | H1. | done |
+| BM2 | Soak benchmark: run both implementations for hours under a replayed realistic workload (several profiles, telemetry on, many sessions) and chart footprint over time, so the long-run growth seen in the live Meridian (75 MiB fresh, 543 MB after ten days) is compared like with like. | BM1, P4. | todo |
+| R1 | Put the benchmark results front and centre in the README, directly under the banner: Meridian against Blood Meridian on idle and peak memory, startup time and size on disk, measured with `tools/bench/` on the same workload, with the method linked. Only full, like-for-like numbers, never the partial pre-P4 ones; quote fresh and soak figures separately. | BM1, P4. | todo |
 | CI1 | GitHub Actions CI: Blood check, lint, test and build; the harness self-check; the tracker's tests. | H1. | running |
 | P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7, PL1. | todo |
 

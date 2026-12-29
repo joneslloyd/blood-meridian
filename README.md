@@ -25,11 +25,14 @@ belong here, not upstream.
 
 ## Why port it
 
-Meridian runs on Node and holds about 500 MB while idle on a typical machine.
-The work it does (a loopback HTTP server, JSON and SQLite bookkeeping, a
-dashboard, and a driver for the `claude` CLI) needs a fraction of that in a
-native binary. The `claude` CLI that Meridian starts for each request is
-unchanged, so its memory use is the same either way.
+Meridian runs on Node. A freshly started Meridian has a physical footprint of
+about 75 MiB, and a long-running one grows well past that: one instance in
+daily use measured 543 MB idle and 853 MB at peak after ten days. The work it
+does (a loopback HTTP server, JSON and SQLite bookkeeping, a dashboard, and a
+driver for the `claude` CLI) needs a fraction of that in a native binary. The
+`claude` CLI that Meridian starts for each request is unchanged, so its memory
+use is the same either way. [`tools/bench/`](tools/bench/) measures both
+implementations under the same workload.
 
 ## How it tracks upstream
 
