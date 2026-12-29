@@ -29,6 +29,10 @@ source is checked out in the `upstream/` submodule. Meridian's own documents are
 the specification: `goal-and-requirements.md`, `ARCHITECTURE.md`, the `SPEC.md`
 in each module, and `.agents/references/api-contract.md`.
 
+A daily workflow checks for new Meridian releases and opens an issue listing
+the port work each one needs. [`tools/track-upstream/`](tools/track-upstream/)
+writes that report and moves the pin.
+
 Correctness is checked by comparison, not by a second test suite. The harness in
 [`harness/`](harness/) runs Meridian and Blood Meridian side by side against a
 stub `claude` CLI, sends both the same requests, and compares their responses

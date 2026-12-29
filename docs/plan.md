@@ -34,8 +34,11 @@ Each item is done when the harness shows no differences for it:
 | T3 | Model catalogue and mapping (`models.ts`), as pure logic. | None. | done |
 | P4 | `/v1/messages` (Anthropic), streaming and non-streaming. | P1, P2, P3, H1. | todo |
 | P5 | OpenAI-compatible endpoints (`/v1/chat/completions`, Responses). | P4. | todo |
-| P6 | Profiles, auth, and routing. | P4. | todo |
-| P7 | Telemetry store and dashboard. | S2, P4. | todo |
+| P6a | Profiles, routing, and rate-limit state as pure logic and file formats; login, token refresh, and usage calls excluded. | C1. | running |
+| P6 | Profiles, auth, and routing: login, token refresh, usage polling, and wiring into requests. | P4, P6a. | todo |
+| T4a | Telemetry data, pricing, and the telemetry JSON and `/metrics` APIs, as pure logic. | C1. | running |
+| T4b | Server-rendered dashboard pages, as pure rendering. | C1. | running |
+| P7 | Telemetry and dashboard wiring into the server. | P4, P7a, T4a, T4b. | todo |
 | P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7. | todo |
 
 ## Phase 3: later
@@ -47,4 +50,4 @@ These items wait for phase 2:
 | L1 | Antigravity backend. | P8. | todo |
 | L2 | ChatGPT backend. | P8. | todo |
 | L3 | Plugins. | P8. | todo |
-| L4 | Scheduled upstream tracking: diff new Meridian releases, re-extract fixtures, list port work. | H1. | todo |
+| L4 | Scheduled upstream tracking: diff new Meridian releases, re-extract fixtures, list port work. | H1. | done |

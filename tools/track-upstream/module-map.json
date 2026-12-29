@@ -1,0 +1,121 @@
+{
+  "$comment": "Maps upstream paths to the modules in upstream ARCHITECTURE.md's 'Module specs' table, and each module to the plan tasks (docs/plan.md) and root Blood files that port it. Rules match in order; the first match wins, so specific rules come before broad ones. 'blood' lists globs over the repository root; a glob that matches nothing yet names the prefix planned for that module. 'files' overrides the module's Blood globs for one upstream file. Modules whose 'id' is not in ARCHITECTURE.md are this project's own groupings.",
+  "modules": [
+    {
+      "id": "tests",
+      "title": "Upstream tests and captured fixtures",
+      "upstream": ["src/__tests__/**", "**/*.test.ts"],
+      "plan": ["H1"],
+      "blood": [],
+      "note": "Not ported: the harness builds its scenarios from these (harness/fixtures/scenarios.ts), and Blood tests cite them; see the fixtures section."
+    },
+    {
+      "id": "antigravity-backend",
+      "spec": "src/proxy/backends/SPEC.md",
+      "upstream": ["src/proxy/backends/antigravity*", "src/proxy/backends/SPEC.md", "src/proxy/antigravitySetup.ts"],
+      "plan": ["L1"],
+      "blood": ["antigravity_*.blood"]
+    },
+    {
+      "id": "chatgpt-backend",
+      "spec": "src/proxy/chatgpt/SPEC.md",
+      "upstream": ["src/proxy/chatgpt/**", "src/proxy/codex/**", "src/proxy/upstream/**", "src/proxy/instanceImport/**", "src/proxy/backends/chatgpt*"],
+      "plan": ["L2"],
+      "blood": ["chatgpt_*.blood"],
+      "files": {
+        "src/proxy/chatgpt/catalog.ts": ["models_list.blood", "models_golden_tests.blood"]
+      }
+    },
+    {
+      "id": "plugins",
+      "spec": "src/proxy/plugins/SPEC.md",
+      "upstream": ["src/proxy/plugins/**"],
+      "plan": ["L3"],
+      "blood": ["plugin_*.blood"]
+    },
+    {
+      "id": "session",
+      "spec": "src/proxy/session/SPEC.md",
+      "upstream": ["src/proxy/session/**", "src/proxy/sessionStore.ts", "src/proxy/sessionLifecycle.ts", "src/proxy/executionHistory.ts"],
+      "plan": ["P1", "P1b"],
+      "blood": ["session_*.blood"],
+      "files": {
+        "src/proxy/session/fingerprint.ts": ["adapter_fingerprint.blood"]
+      }
+    },
+    {
+      "id": "profiles-routing",
+      "spec": "src/proxy/profiles-routing.spec.md",
+      "upstream": ["src/proxy/profile*.ts", "src/proxy/profiles-routing.spec.md", "src/proxy/routing.ts", "src/proxy/rateLimitStore.ts", "src/proxy/auth*.ts"],
+      "plan": ["P6"],
+      "blood": ["profile_*.blood", "routing_*.blood", "config_routing.blood"]
+    },
+    {
+      "id": "adapters",
+      "spec": "src/proxy/adapters/SPEC.md",
+      "upstream": ["src/proxy/adapters/**", "src/proxy/transforms/**", "src/proxy/adapter.ts", "src/proxy/transform.ts"],
+      "plan": ["T1"],
+      "blood": ["adapter_*.blood", "messages_*.blood"]
+    },
+    {
+      "id": "telemetry-ui",
+      "spec": "src/telemetry/SPEC.md",
+      "upstream": ["src/telemetry/**"],
+      "plan": ["P7a", "P7"],
+      "blood": ["telemetry_*.blood", "config_telemetry.blood"]
+    },
+    {
+      "id": "proxy-core",
+      "spec": "src/proxy/SPEC.md",
+      "upstream": ["src/proxy/*"],
+      "plan": ["P3", "P4", "P5"],
+      "blood": ["main.blood", "server_*.blood", "http_*.blood"],
+      "files": {
+        "src/proxy/models.ts": ["models_*.blood", "config_models.blood"],
+        "src/proxy/openai.ts": ["openai_*.blood", "models_list.blood"],
+        "src/proxy/openaiResponses.ts": ["openai_*.blood"],
+        "src/proxy/query.ts": ["transport_*.blood", "config_models.blood"],
+        "src/proxy/messages.ts": ["messages_*.blood"],
+        "src/proxy/tools.ts": ["adapter_tools.blood"],
+        "src/proxy/fileChanges.ts": ["adapter_tools.blood", "adapter_types.blood"],
+        "src/proxy/agentDefs.ts": ["adapter_agents.blood"],
+        "src/proxy/agentMatch.ts": ["adapter_agents.blood"],
+        "src/proxy/adapterInstances.ts": ["adapter_instances.blood", "config_models.blood"],
+        "src/proxy/types.ts": ["config_server.blood"],
+        "src/proxy/concurrency.ts": ["config_server.blood"],
+        "src/proxy/socketActivation.ts": ["config_server.blood"],
+        "src/proxy/sessionGcLimits.ts": ["config_server.blood", "session_*.blood"]
+      }
+    },
+    {
+      "id": "desktop-app",
+      "spec": "apps/desktop/SPEC.md",
+      "upstream": ["apps/desktop/**"],
+      "plan": [],
+      "blood": [],
+      "note": "Not ported: the desktop app reaches the server only over HTTP."
+    },
+    {
+      "id": "client-integrations",
+      "spec": "plugin/SPEC.md",
+      "upstream": ["plugin/**"],
+      "plan": [],
+      "blood": [],
+      "note": "Not ported: client plugins reach the server only over HTTP."
+    },
+    {
+      "id": "config",
+      "title": "Configuration, environment and CLI (not in ARCHITECTURE.md's table)",
+      "upstream": ["src/env.ts", "src/configDir.ts", "src/settings.ts", "src/headerSettings.ts", "bin/cli.ts"],
+      "plan": ["C1"],
+      "blood": ["config*.blood"]
+    },
+    {
+      "id": "shared",
+      "title": "Shared server code outside src/proxy (not in ARCHITECTURE.md's table)",
+      "upstream": ["src/*", "src/utils/**", "src/errorReporting/**", "bin/**"],
+      "plan": [],
+      "blood": []
+    }
+  ]
+}
