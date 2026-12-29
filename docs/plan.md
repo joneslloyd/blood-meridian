@@ -51,7 +51,8 @@ These items wait for phase 2:
 
 | ID | Task | Depends on | Status |
 | --- | --- | --- | --- |
-| L1 | Antigravity backend. | P8. | todo |
+| L1a | Antigravity backend, pure logic: protocol, translation, history, replay, trimming, tokens. | C1, T2. | running |
+| L1 | Antigravity backend: the `agy` CLI process, probes, and wiring. | P8, L1a. | todo |
 | L2 | ChatGPT backend. | P8. | todo |
 | L3 | A sidecar process (Bun or Node) that hosts arbitrary JavaScript plugins with no native rewrite, started only when `plugins.json` lists one. | P8, PL1. | todo |
 | L4 | Scheduled upstream tracking: diff new Meridian releases, re-extract fixtures, list port work. | H1. | done |
