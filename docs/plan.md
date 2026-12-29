@@ -40,7 +40,8 @@ Each item is done when the harness shows no differences for it:
 | P6 | Profiles, auth, and routing: login, token refresh, usage polling, and wiring into requests. | P4, P6a. | todo |
 | T4a | Telemetry data, pricing, and the telemetry JSON and `/metrics` APIs, as pure logic. | C1. | done |
 | T4b | Server-rendered dashboard pages, as pure rendering. | C1. | done |
-| P7 | Telemetry and dashboard wiring into the server. | P4, P7a, T4a, T4b. | todo |
+| Z1 | Local time zones from the system's zoneinfo (Blood has no time-zone database), for the dashboard's reset times. | T4b. | running |
+| P7 | Telemetry and dashboard wiring into the server. | P4, P7a, T4a, T4b, Z1. | todo |
 | PL1 | Plugin loading (`plugins.json`) and a native Blood rewrite of `@rynfar/meridian-plugin-opencode-scrub`, byte for byte against the original. | T1. | running |
 | P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7, PL1. | todo |
 
