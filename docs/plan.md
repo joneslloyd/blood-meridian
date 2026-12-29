@@ -45,6 +45,8 @@ Each item is done when the harness shows no differences for it:
 | P7 | Telemetry and dashboard wiring into the server. Also store `LocalClock` offsets in seconds, not minutes (Z1 found pre-1900 local-mean-time offsets render 20 s off). | P4, P7a, T4a, T4b, Z1. | todo |
 | PL1 | Plugin loading (`plugins.json`) and a native Blood rewrite of `@rynfar/meridian-plugin-opencode-scrub`, byte for byte against the original. | T1. | done |
 | SEC1 | Security housekeeping from an outside scan. Done: `SECURITY.md` (private reporting enabled, unaudited crypto, FFI/libc, process probes). Remaining: (2) pin the Blood toolchain in `package.blood`; (3) run the `which claude` lookup in `transport_claude_cli.blood` as an argument list, not `/bin/sh -c`. | P4, P1b. | todo |
+| H2 | Harness scenarios for P5, P6, P7, P1b and plugins, extracted from upstream's tests and E2E procedures. | H1. | running |
+| BM1 | Memory and startup benchmark: both implementations, same sandbox and workload, footprint idle, under load, and after. | H1. | running |
 | P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7, PL1. | todo |
 
 ## Phase 3: later
