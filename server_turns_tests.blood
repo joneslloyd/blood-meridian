@@ -1,0 +1,40 @@
+namespace blood_meridian.server
+
+// ARCHITECTURE.md Cancellation Contract; proxy-client-abort-resume.test.ts
+// ("client disconnect aborts the SDK query with client_abort") and
+// session-tree-cancel.test.ts ("a parent's abort cascades to live children").
+test "a client disconnect aborts its turn and the sessions below it" {
+    let turns = Turns.new()
+    let inflight = InflightRegistry.new()
+    let tree = SessionTree.new()
+    let parent = turns.begin(mut inflight, mut tree, 7, "r1", .Some("P"), .None, .Claude, 0)
+    let child = turns.begin(mut inflight, mut tree, 8, "r2", .Some("C"), .Some("P"), .Claude, 0)
+    let other = turns.begin(mut inflight, mut tree, 9, "r3", .Some("O"), .None, .Claude, 0)
+    assert inflight.size() == 3
+    let aborted = turns.client_gone(mut tree, 7, .ClientAbort)
+    assert aborted == [parent, child]
+    assert turns.is_aborted(parent)
+    assert turns.is_aborted(child)
+    assert !turns.is_aborted(other)
+    assert turns.snapshot(parent, 5) == .Some(blood_meridian.errors.AbortSnapshot { cause: .ClientAbort, aborted: true, elapsed_ms: .Some(5) })
+    assert (turns.snapshot(child, 5) ?? return).cause == .SubtreeCancel
+    turns.finish(mut inflight, mut tree, parent)
+    turns.finish(mut inflight, mut tree, parent)
+    assert inflight.size() == 2
+    assert tree.stats().tracked == 2
+    assert turns.is_aborted(parent)
+}
+
+test "an explicit cancel and shutdown label their own causes" {
+    let turns = Turns.new()
+    let inflight = InflightRegistry.new()
+    let tree = SessionTree.new()
+    let a = turns.begin(mut inflight, mut tree, 1, "r1", .Some("S"), .None, .Claude, 0)
+    let b = turns.begin(mut inflight, mut tree, 2, "r2", .None, .None, .Claude, 0)
+    let c = tree.cancel_subtree("S")
+    assert turns.cancel_tokens(c.tokens) == [a]
+    assert (turns.snapshot(a, 0) ?? return).cause == .SubtreeCancel
+    assert turns.abort_all(.ProcessShutdown) == [a, b]
+    assert (turns.snapshot(a, 0) ?? return).cause == .SubtreeCancel
+    assert (turns.snapshot(b, 0) ?? return).cause == .ProcessShutdown
+}

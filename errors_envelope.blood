@@ -1,0 +1,63 @@
+namespace blood_meridian.errors
+
+// The error bodies Meridian answers with: the Anthropic and OpenAI envelopes
+// (`errorEnvelope` in upstream/src/proxy/server.ts:1367), and the fixed
+// bodies of the drain, cancellation, catch-all and auth refusals.
+
+/// `ErrorShape`: which envelope a public route speaks.
+@derive(Copy, Eq, Show)
+pub enum ErrorShape {
+    Anthropic
+    OpenAi
+}
+
+/// `{"type":"error","error":{"type":t,"message":m<extra>}}`. `extra` is
+/// appended inside the error object, such as `retry_after_body_fields`.
+pub fn anthropic_error_body(t: str, message: str, extra: str) -> str {
+    "{\"type\":\"error\",\"error\":{\"type\":${js_json_string(t)},\"message\":${js_json_string(message)}$extra}}"
+}
+
+/// `{"error":{"type":t,"message":m,"code":null}}`.
+pub fn openai_error_body(t: str, message: str) -> str {
+    "{\"error\":{\"type\":${js_json_string(t)},\"message\":${js_json_string(message)},\"code\":null}}"
+}
+
+/// `errorEnvelope(shape, type, message)`.
+pub fn error_envelope(shape: ErrorShape, t: str, message: str) -> str {
+    match shape {
+        .Anthropic => anthropic_error_body(t, message, ""),
+        .OpenAi => openai_error_body(t, message),
+    }
+}
+
+/// `{"error":{"type":t,"message":m}}`: the bare envelope the operator
+/// routes (`/inflight`, `/drain`, the catch-all) use.
+pub fn bare_error_body(t: str, message: str) -> str {
+    "{\"error\":{\"type\":${js_json_string(t)},\"message\":${js_json_string(message)}}}"
+}
+
+/// `DRAIN_MESSAGE`.
+pub const DRAIN_MESSAGE: str = "Meridian is shutting down and is not accepting new requests. Retry against another instance."
+
+/// The catch-all's body: `Endpoint not supported: METHOD /path`.
+pub fn not_found_body(method: str, pathname: str) -> str {
+    bare_error_body("not_found", "Endpoint not supported: $method $pathname")
+}
+
+/// `unauthorizedJson` (upstream/src/proxy/auth.ts).
+pub fn unauthorized_body() -> str {
+    anthropic_error_body("authentication_error", "Invalid or missing API key", "")
+}
+
+/// A classified SDK error as a non-streaming response body, with its
+/// `retry_after` mirrored in (server.ts:10884).
+pub fn classified_error_body(c: ClassifiedError, retry_after: Option<u64>) -> str {
+    anthropic_error_body(c.r#type, c.message, retry_after_body_fields(retry_after))
+}
+
+/// The SSE `event: error` frame for a classified error mid-stream
+/// (server.ts:10701): the wait rides in the body because the headers left
+/// with `message_start`.
+pub fn classified_error_sse_frame(c: ClassifiedError, retry_after: Option<u64>) -> str {
+    "event: error\ndata: ${classified_error_body(c, retry_after)}\n\n"
+}

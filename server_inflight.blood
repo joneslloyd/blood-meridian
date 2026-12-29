@@ -1,0 +1,200 @@
+namespace blood_meridian.server
+
+// Port of upstream/src/proxy/inflight.ts: admitted client HTTP requests per
+// upstream, for `GET /inflight`, and the loopback-peer rule it answers by.
+
+/// `InflightUpstream`.
+@derive(Copy, Eq, Show)
+pub enum InflightUpstream {
+    Claude
+    Antigravity
+    Chatgpt
+}
+
+pub fn InflightUpstream.name(u: InflightUpstream) -> str {
+    match u {
+        .Claude => "claude",
+        .Antigravity => "antigravity",
+        .Chatgpt => "chatgpt",
+    }
+}
+
+/// One admitted request.
+@derive(Copy, Eq, Show)
+pub struct InflightEntry {
+    pub id: u64
+    pub upstream: InflightUpstream
+    pub started_at_ms: i64
+    pub stream: bool
+    pub waits: u64
+}
+
+/// `InflightRegistry`, with handles as ids.
+@derive(Eq, Show)
+pub struct InflightRegistry {
+    pub next_id: u64 = 1
+    /// In admission order, as JavaScript's `Set` iterates.
+    pub entries: Vec<InflightEntry> = []
+}
+
+pub fn InflightRegistry.new() -> InflightRegistry {
+    InflightRegistry {}
+}
+
+pub fn InflightRegistry.size(r: InflightRegistry) -> u64 {
+    r.entries.len()
+}
+
+/// `begin(upstream, startedAt)`: the handle's id.
+pub fn InflightRegistry.begin(mut r: InflightRegistry, upstream: InflightUpstream, started_at_ms: i64) -> u64 {
+    let id = r.next_id
+    r.next_id += 1
+    r.entries.push(InflightEntry { id, upstream, started_at_ms, stream: false, waits: 0 })
+    id
+}
+
+/// `handle.setStream(stream)`.
+pub fn InflightRegistry.set_stream(mut r: InflightRegistry, id: u64, stream: bool) {
+    for e in mut r.entries {
+        if e.id == id {
+            e.stream = stream
+        }
+    }
+}
+
+/// `handle.enterQueue()`; call `leave_queue` once, when it stops waiting.
+pub fn InflightRegistry.enter_queue(mut r: InflightRegistry, id: u64) {
+    for e in mut r.entries {
+        if e.id == id {
+            e.waits += 1
+        }
+    }
+}
+
+pub fn InflightRegistry.leave_queue(mut r: InflightRegistry, id: u64) {
+    for e in mut r.entries {
+        if e.id == id && e.waits > 0 {
+            e.waits -= 1
+        }
+    }
+}
+
+/// `handle.end()`: idempotent.
+pub fn InflightRegistry.end(mut r: InflightRegistry, id: u64) {
+    r.entries.retain { e => e.id != id }
+}
+
+/// `InflightCounts`.
+@derive(Copy, Eq, Show)
+pub struct InflightCounts {
+    pub streams: u64 = 0
+    pub requests: u64 = 0
+    pub queued: u64 = 0
+}
+
+/// `InflightSnapshot`.
+@derive(Eq, Show)
+pub struct InflightSnapshot {
+    pub at_ms: i64
+    pub total: u64
+    pub oldest_started_at_ms: Option<i64>
+    pub upstreams: Vec<(InflightUpstream, InflightCounts)>
+}
+
+/// `snapshot(reported, now)`: every upstream in `reported` appears, with zeros when idle.
+pub fn InflightRegistry.snapshot(r: InflightRegistry, reported: [InflightUpstream], now_ms: i64) -> InflightSnapshot {
+    let counts: Vec<(InflightUpstream, InflightCounts)> = []
+    for u in reported {
+        counts.push((u, InflightCounts {}))
+    }
+    let oldest: Option<i64> = .None
+    for e in r.entries {
+        let found = false
+        for c in mut counts {
+            if c.0 == e.upstream {
+                found = true
+            }
+        }
+        if !found {
+            counts.push((e.upstream, InflightCounts {}))
+        }
+        for c in mut counts {
+            if c.0 == e.upstream {
+                if e.waits > 0 {
+                    c.1.queued += 1
+                } else if e.stream {
+                    c.1.streams += 1
+                } else {
+                    c.1.requests += 1
+                }
+            }
+        }
+        let older = match oldest {
+            .Some(o) => e.started_at_ms < o,
+            .None => true,
+        }
+        if older {
+            oldest = .Some(e.started_at_ms)
+        }
+    }
+    InflightSnapshot { at_ms: now_ms, total: r.entries.len(), oldest_started_at_ms: oldest, upstreams: counts }
+}
+
+/// The snapshot's JSON members without the closing brace, so the route can
+/// append `draining` and `drain` as server.ts spreads them in.
+pub fn InflightSnapshot.json_members(s: InflightSnapshot) -> str {
+    let out = "{\"scope\":\"client-http\",\"at\":\"${blood_meridian.errors.iso_string(s.at_ms)}\",\"total\":${s.total},\"oldestStartedAt\":"
+    match s.oldest_started_at_ms {
+        .Some(ms) => out.push("\"${blood_meridian.errors.iso_string(ms)}\""),
+        .None => out.push("null"),
+    }
+    out.push(",\"upstreams\":{")
+    let first = true
+    for (u, c) in s.upstreams {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("\"${u.name()}\":{\"streams\":${c.streams},\"requests\":${c.requests},\"queued\":${c.queued}}")
+    }
+    out.push("}")
+    out
+}
+
+/// `isLoopbackPeer(remoteAddress, headers)`. `forwarded` is whether the
+/// request carries `Forwarded`, `X-Forwarded-For` or `X-Real-IP`.
+pub fn is_loopback_peer(remote_address: Option<str>, forwarded: bool) -> bool {
+    if forwarded {
+        return false
+    }
+    let .Some(raw) = remote_address else { return false }
+    if raw.is_empty() {
+        return false
+    }
+    let address = if raw.starts_with("::ffff:") { raw[7..].clone() } else { raw.clone() }
+    if address == "::1" {
+        return true
+    }
+    is_loopback_v4(address)
+}
+
+/// `/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/`.
+priv fn is_loopback_v4(a: str) -> bool {
+    let parts = a.split(".")
+    if parts.len() != 4 || parts[0] != "127" {
+        return false
+    }
+    for i in 1..4 {
+        let p = parts[i].clone()
+        if p.is_empty() || p.len() > 3 {
+            return false
+        }
+        for j in 0..p.len() {
+            let b = p.byte(j)
+            if b < '0' || b > '9' {
+                return false
+            }
+        }
+    }
+    true
+}

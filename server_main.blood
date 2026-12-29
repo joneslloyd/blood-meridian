@@ -1,0 +1,189 @@
+namespace blood_meridian.server
+
+// `startProxyServer` and the CLI's serve path (bin/cli.ts `runCli`,
+// server.ts:14721-15140): resolve what start-up needs, bind, print the
+// startup lines, serve until a signal or the idle exit, and answer the exit
+// code.
+
+/// The version Blood Meridian reports: the Meridian release it ports.
+pub const MERIDIAN_VERSION: str = "1.101.0"
+
+/// `currentBuild()` for a process nothing stamped: the version and the
+/// `MERIDIAN_BUILD_*` stamps a launcher sets. Git-derived provenance
+/// (`buildInfo.ts`) is not ported yet (TODO: plan task P7).
+pub fn build_json(env: blood_meridian.config.Env) -> str {
+    let out = "{"
+    if env.non_empty("MERIDIAN_BUILD_SHA") is .Some(sha) {
+        out.push("\"sha\":${blood_meridian.errors.js_json_string(sha)},")
+    }
+    if env.non_empty("MERIDIAN_BUILD_BRANCH") is .Some(b) {
+        out.push("\"branch\":${blood_meridian.errors.js_json_string(b)},")
+    }
+    if env.raw("MERIDIAN_BUILD_DIRTY") is .Some(d) {
+        out.push("\"dirty\":${d == "1" || d == "true"},")
+    }
+    let source = env.non_empty("MERIDIAN_BUILD_SOURCE") ?? "local"
+    out.push("\"source\":${blood_meridian.errors.js_json_string(source)},\"version\":\"$MERIDIAN_VERSION\"}")
+    out
+}
+
+/// The executable as `/health` and the startup line name it.
+pub fn resolve_executable(cfg: blood_meridian.config.Config) -> (Option<ExecutableInfo>, Vec<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let platform = if std.os.target() is .Linux { "linux" } else { "darwin" }
+    let inputs = blood_meridian.transport.ResolverInputs { claude_path: cfg.models.claude_path.clone(), platform }
+    let r = blood_meridian.transport.resolve_claude_executable(inputs)
+    let info: Option<ExecutableInfo> = match r.info {
+        .Some(i) => .Some(ExecutableInfo { path: i.path.clone(), source: i.source.as_str() }),
+        .None => .None,
+    }
+    (info, r.warnings)
+}
+
+/// `MERIDIAN_PROFILES` entries, when set and an array. Profiles discovered
+/// on disk come with profiles and routing (TODO: plan task P6).
+pub fn profile_count(cfg: blood_meridian.config.Config) -> u64 {
+    let .Some(raw) = cfg.auth.profiles_json else { return 0 }
+    let parsed = try {
+        Option.Some(std.json.Doc.parse(raw)?.to_value())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = parsed else { return 0 }
+    if v.is_array() { v.len() } else { 0 }
+}
+
+priv fn out(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? ()
+}
+
+priv fn err(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+/// Binds the listener.
+pub fn bind_server(addr: u32, port: u16, idle_timeout_seconds: i64) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    http.BoundServer.bind(http.ServerConfig {
+        addr,
+        port,
+        config: ingress_config(idle_timeout_seconds),
+        tick_ms: .Some(100),
+        drain_ms: 0,
+    })?
+}
+
+/// Serves until shutdown and answers the process exit code.
+pub fn serve(cfg: blood_meridian.config.Config) -> u8 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks
+} {
+    for w in cfg.warnings {
+        err(w)
+    }
+    let server_cfg = cfg.server.clone()
+    let backend = match server_cfg.backend {
+        .Ok(b) => b,
+        .Err(e) => {
+            err(e.message)
+            return 1
+        },
+    }
+    if backend != .Claude {
+        err("[meridian] MERIDIAN_BACKEND=${if backend == .Antigravity { "antigravity" } else { "combined" }} is not ported to Blood Meridian yet (TODO: plan task L1)")
+        return 1
+    }
+    if cfg.socket_fd.is_some() {
+        err("[meridian] systemd socket activation is not ported to Blood Meridian yet (TODO: plan task P8)")
+        return 1
+    }
+    let boot = blood_meridian.session.local_boot_identity(server_cfg.host_id_pin)
+    if boot.is_none() && !server_cfg.allow_missing_boot_identity {
+        err("[PROXY] Refusing to start: cannot capture a process incarnation on this host, so no request that touches a session could be served.\n  Set MERIDIAN_ALLOW_MISSING_BOOT_IDENTITY=1 to start anyway (requests will still fail).")
+        return 1
+    }
+    let host = server_cfg.host.clone()
+    let port_raw = server_cfg.port ?? -1
+    if port_raw < 0 || port_raw > 65535 {
+        err("[meridian] Invalid port: ${server_cfg.port_text}")
+        return 1
+    }
+    let port = port_raw.to_u16()
+    let .Some(addr) = bind_address(host) else {
+        err("[meridian] Cannot listen on $host: only IPv4 addresses and localhost are supported")
+        return 1
+    }
+    let (executable, exe_warnings) = resolve_executable(cfg)
+    for w in exe_warnings {
+        err(w)
+    }
+    let silent = server_cfg.silent
+    let idle_s = server_cfg.idle_timeout_seconds ?? 120
+    let (server, handle) = try {
+        bind_server(addr, port, idle_s)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == (std.sys.IoKind.Other { code: std.os.EADDRINUSE }) {
+                if !silent {
+                    for l in port_in_use_lines(port) {
+                        err(l)
+                    }
+                }
+            } else {
+                err("[meridian] Could not listen on $host:$port: $path: $kind")
+            }
+            return 1
+        },
+    }
+    let now = wall_ms()
+    let ctx = Context {
+        host: host.clone(),
+        port: handle.port(),
+        version: MERIDIAN_VERSION,
+        backend: "claude",
+        api_key: cfg.auth.api_key.clone(),
+        passthrough: cfg.request.passthrough,
+        silent: server_cfg.silent,
+        cache_keepalive_client: cfg.cache_keepalive == blood_meridian.config.CacheKeepaliveMode.Client,
+        disable_1m_context: cfg.request.disable_1m_context,
+        loopback_bound: is_loopback_addr(addr),
+        claude_executable: executable.clone(),
+        profile_count: profile_count(cfg),
+        build_json: build_json(blood_meridian.config.io_env()),
+        started_ms: now,
+        keep_alive_seconds: idle_s,
+        boot_identity_problem: if boot.is_none() { Option.Some("{\"available\":false,\"platform\":\"${if std.os.target() is .Linux { "linux" } else { "darwin" }}\"}") } else { .None },
+    }
+    let state = std.sync.Shared.new_mutex<State>(State {
+        sdk: Semaphore.new(server_cfg.max_concurrent.to_u64()),
+        shutdown: Shutdown.new(server_cfg.shutdown_grace_ms, server_cfg.silent),
+        idle: IdleExit.new(server_cfg.idle_exit_seconds, now, server_cfg.silent),
+    })
+    if !server_cfg.silent {
+        for l in startup_lines(host, handle.port(), cfg.models.pins, executable) {
+            out(l)
+        }
+    }
+    let failure: Option<str> = scope {
+        let watcher = fork {
+            watch_signals(state, handle)
+        }
+        let served: Option<str> = try {
+            provide { http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, Meridian(state, ctx), Lifecycle(state, server_cfg.silent) } {
+                server.run()?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind, path } => .Some("$path: $kind"),
+            e => .Some("route conflict: $e"),
+        }
+        std.sync.Shared.with_mutex(state) { mut s => s.stopped = true }
+        watcher.join_ok()
+        served
+    }
+    let code = std.sync.Shared.with_mutex(state) { s => s.exit_code ?? 0 }
+    handle.release()
+    std.sync.Shared.release_mutex(move state)
+    if failure is .Some(why) {
+        err("[meridian] Server stopped: $why")
+        return 1
+    }
+    code
+}

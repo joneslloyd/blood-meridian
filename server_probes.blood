@@ -1,0 +1,111 @@
+namespace blood_meridian.server
+
+// Port of upstream/src/proxy/probes.ts: `/livez` and `/readyz`.
+
+/// `ProbeKind`.
+@derive(Copy, Eq, Show)
+pub enum ProbeKind {
+    Livez
+    Readyz
+}
+
+pub fn ProbeKind.name(k: ProbeKind) -> str {
+    match k {
+        .Livez => "livez",
+        .Readyz => "readyz",
+    }
+}
+
+/// `ProbeCheck`.
+@derive(Eq, Show)
+pub struct ProbeCheck {
+    pub name: str
+    pub ok: bool
+    /// Why it failed; `.None` when it passed.
+    pub detail: Option<str> = .None
+}
+
+/// `ProbeReport`.
+@derive(Eq, Show)
+pub struct ProbeReport {
+    pub ok: bool
+    pub checks: Vec<ProbeCheck>
+}
+
+/// `livenessReport()`: passes unconditionally, by design.
+pub fn liveness_report() -> ProbeReport {
+    ProbeReport { ok: true, checks: [] }
+}
+
+/// `ReadinessInput`.
+@derive(Eq, Show)
+pub struct ReadinessInput {
+    pub profile_count: u64
+    pub claude_executable_resolved: bool
+    /// ChatGPT seats when this instance serves ChatGPT; `.None` when it does not.
+    pub chatgpt_accounts: Option<u64> = .None
+    /// Why the Claude egress is declared unreachable; `.None` when it is not.
+    pub claude_unreachable: Option<str> = .None
+}
+
+/// `readinessReport(input)`.
+pub fn readiness_report(input: ReadinessInput) -> ProbeReport {
+    let serves_claude = input.chatgpt_accounts.is_none() || input.profile_count > 0
+    let accounts = input.profile_count + (input.chatgpt_accounts ?? 0)
+    let checks: Vec<ProbeCheck> = []
+    checks.push(ProbeCheck {
+        name: "profiles",
+        ok: accounts > 0,
+        detail: if accounts > 0 { .None } else { .Some("no profiles configured") },
+    })
+    if serves_claude {
+        checks.push(ProbeCheck {
+            name: "claude-executable",
+            ok: input.claude_executable_resolved,
+            detail: if input.claude_executable_resolved { .None } else { .Some("no Claude executable resolved (set MERIDIAN_CLAUDE_PATH or install @anthropic-ai/claude-code)") },
+        })
+        checks.push(ProbeCheck {
+            name: "upstream-claude",
+            ok: input.claude_unreachable.is_none(),
+            detail: input.claude_unreachable.clone(),
+        })
+    }
+    let ok = true
+    for c in checks {
+        if !c.ok {
+            ok = false
+        }
+    }
+    ProbeReport { ok, checks }
+}
+
+priv fn probe_line(c: ProbeCheck) -> str {
+    if c.ok {
+        return "[+]${c.name} ok"
+    }
+    let detail = c.detail.clone() ?? "unknown"
+    "[-]${c.name} failed: $detail"
+}
+
+/// `renderProbe(kind, report, verbose)`.
+pub fn render_probe(kind: ProbeKind, report: ProbeReport, verbose: bool) -> str {
+    if !verbose {
+        if report.ok {
+            return "ok\n"
+        }
+        let lines: Vec<str> = []
+        for c in report.checks {
+            if !c.ok {
+                lines.push(probe_line(c))
+            }
+        }
+        return "${std.text.join(lines, "\n")}\n${kind.name()} check failed\n"
+    }
+    let lines: Vec<str> = []
+    for c in report.checks {
+        lines.push(probe_line(c))
+    }
+    let verdict = if report.ok { "passed" } else { "failed" }
+    lines.push("${kind.name()} check $verdict")
+    "${std.text.join(lines, "\n")}\n"
+}

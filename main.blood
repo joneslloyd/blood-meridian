@@ -1,13 +1,44 @@
 namespace blood_meridian
 
-pub fn greet() -> str {
-    "hello from blood_meridian\n"
+// `meridian [command]` (upstream/bin/cli.ts): read the configuration, then
+// serve, or run one of the other commands.
+
+/// The plan task that ports a command other than serving.
+pub fn command_task(c: blood_meridian.config.Command) -> str {
+    match c {
+        .Help => "P8",
+        .Profile(_) => "P6",
+        .RefreshToken => "P6",
+        .Status => "P7",
+        .ChatgptMigrate { .. } => "L2",
+        .InstanceImport { .. } => "P8",
+        .TestErrorReport => "P8",
+        _ => "P8",
+    }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = blood_meridian.config.load()
+        match cfg.command {
+            .Serve => blood_meridian.server.serve(cfg),
+            .Version => {
+                std.sys.Stdio.write_out(std.bytes.of_str("${blood_meridian.server.MERIDIAN_VERSION}\n")) ?? ()
+                0
+            },
+            .SetupError { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            },
+            other => {
+                std.sys.Stdio.eprintln("[meridian] This command is not ported to Blood Meridian yet (TODO: plan task ${command_task(other)})")
+                1
+            },
+        }
+    }
 }
 
-test "greets" {
-    assert greet() == "hello from blood_meridian\n"
+test "commands other than serve name their plan task" {
+    assert command_task(.Status) == "P7"
+    assert command_task(.RefreshToken) == "P6"
 }

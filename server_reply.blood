@@ -1,0 +1,71 @@
+namespace blood_meridian.server
+
+// A response as pure data, so route logic is testable without a socket.
+// server_http.blood turns it into an `http.Response`. Header names are
+// lowercase, as Node writes the `Headers` Hono builds.
+
+/// `c.json`'s content type.
+pub const CT_JSON: str = "application/json"
+/// `c.text`'s content type.
+pub const CT_TEXT: str = "text/plain; charset=UTF-8"
+/// `c.html`'s content type.
+pub const CT_HTML: str = "text/html; charset=UTF-8"
+
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: u16
+    /// In the order they go out, lowercase names.
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+}
+
+/// `c.json(body, status)`.
+pub fn Reply.json(status: u16, move body: str) -> Reply {
+    Reply { status, headers: [("content-type", CT_JSON)], body }
+}
+
+/// `c.text(body, status)`.
+pub fn Reply.text(status: u16, move body: str) -> Reply {
+    Reply { status, headers: [("content-type", CT_TEXT)], body }
+}
+
+/// `c.html(body, status)`.
+pub fn Reply.html(status: u16, move body: str) -> Reply {
+    Reply { status, headers: [("content-type", CT_HTML)], body }
+}
+
+/// Sets `name` (lowercased), replacing any value it had, keeping its place.
+pub fn Reply.set(move r: Reply, name: str, value: str) -> Reply {
+    let lname = std.text.lower(name)
+    let found = false
+    for h in mut r.headers {
+        if h.0 == lname {
+            h.1 = value.clone()
+            found = true
+        }
+    }
+    if !found {
+        r.headers.push((lname, value.clone()))
+    }
+    r
+}
+
+/// Adds `name` in front of the rest, as `c.header()` before the handler's
+/// `c.json()` leaves it.
+pub fn Reply.set_first(move r: Reply, name: str, value: str) -> Reply {
+    let lname = std.text.lower(name)
+    r.headers.retain { h => h.0 != lname }
+    r.headers.insert(0, (lname, value.clone())) ?? ()
+    r
+}
+
+/// The value of header `name`, if set.
+pub fn Reply.header(r: Reply, name: str) -> Option<str> {
+    let lname = std.text.lower(name)
+    for h in r.headers {
+        if h.0 == lname {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}

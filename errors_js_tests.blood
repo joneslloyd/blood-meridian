@@ -1,0 +1,28 @@
+namespace blood_meridian.errors
+
+test "js trim and slice follow JavaScript" {
+    assert js_trim("  a b \n") == "a b"
+    assert js_trim(" \u{a0} ") == ""
+    assert js_trim_start("\t x ") == "x "
+    assert js_length("a\u{1f600}") == 3
+    assert js_slice_prefix("abc", 2) == "ab"
+    assert js_slice_prefix("a\u{1f600}b", 2) == "a"
+    assert js_slice_prefix("a\u{1f600}b", 3) == "a\u{1f600}"
+}
+
+test "js lower and JSON strings" {
+    assert js_lower("ÉRROR Api") == "érror api"
+    assert js_json_string("a\"b\\c\nd\u{1}") == "\"a\\\"b\\\\c\\nd\\u0001\""
+    assert js_digits_number("0042") == 42
+}
+
+test "regex helpers match like JavaScript" {
+    let f = RxFlags {}
+    assert rx_test("(?:^|[^0-9a-f])401(?![0-9a-f]|:\\d)", f, "api error: 401 x")
+    assert !rx_test("(?:^|[^0-9a-f])401(?![0-9a-f]|:\\d)", f, "handler.js:401:3")
+    assert rx_group("exited with code (\\d+)", f, "process exited with code 143 now", 1) == .Some("143")
+    assert rx_test("^b", RxFlags { multiline: true }, "a\nb")
+    assert !rx_test("^b", f, "a\nb")
+    assert rx_test("HELLO", RxFlags { ignore_case: true }, "say hello")
+    assert rx_test("you(?:'|’)ve", f, "you’ve")
+}

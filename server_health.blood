@@ -1,0 +1,112 @@
+namespace blood_meridian.server
+
+// `GET /health` (upstream/src/proxy/server.ts:12369-12515), Claude backend
+// without ChatGPT. Every branch and field order is upstream's; the facts it
+// reports come from the subsystems that own them, gathered by the caller into
+// `HealthFacts`. Until a subsystem lands its fact is absent and the answer is
+// the one Meridian gives when that fact cannot be read.
+
+/// What `getInstanceAuthStatus` answered.
+@derive(Eq, Show)
+pub enum AuthProbe {
+    /// The probe threw: the catch-all `degraded`.
+    Threw
+    /// It answered nothing (`!auth`): `degraded`.
+    Unknown
+    /// `loggedIn: false`: `unhealthy`, 503.
+    LoggedOut
+    /// Logged in: the members of the `auth` object after `"loggedIn":true`,
+    /// already JSON, starting with a comma (`,"email":...`), or `""`.
+    LoggedIn { members: str }
+}
+
+/// `{ path, source }` of the resolved Claude executable.
+@derive(Eq, Show)
+pub struct ExecutableInfo {
+    pub path: str
+    pub source: str
+}
+
+@derive(Eq, Show)
+pub struct HealthFacts {
+    pub draining: bool
+    pub version: str
+    /// `finalConfig.backend ?? "claude"`.
+    pub backend: str
+    /// `healthHostname()`: the OS hostname when `showHostname` is on.
+    pub hostname: Option<str> = .None
+    /// `{"claude":<reachability snapshot>}`.
+    pub upstream_json: str
+    /// `.None` when a boot identity is available; otherwise the
+    /// `bootIdentity` object as JSON.
+    pub boot_identity_problem: Option<str> = .None
+    pub auth: AuthProbe
+    /// `currentBuild()` as JSON.
+    pub build_json: str
+    pub passthrough: bool
+    pub claude_executable: Option<ExecutableInfo> = .None
+    pub plugin_opencode_configured: bool = false
+    pub plugin_pi_configured: bool = false
+}
+
+priv fn s(v: str) -> str {
+    blood_meridian.errors.js_json_string(v)
+}
+
+priv fn head(f: HealthFacts, status: str) -> str {
+    let out = "{\"status\":${s(status)},\"version\":${s(f.version)},\"backend\":${s(f.backend)}"
+    if f.hostname is .Some(h) {
+        out.push(",\"hostname\":${s(h)}")
+    }
+    out.push(",\"upstream\":${f.upstream_json}")
+    out
+}
+
+priv fn mode(f: HealthFacts) -> str {
+    if f.passthrough { "passthrough" } else { "internal" }
+}
+
+/// The `/health` answer: status code and JSON body. The route adds
+/// `Cache-Control: no-store`.
+pub fn health_reply(f: HealthFacts) -> (u16, str) {
+    if f.draining {
+        let body = head(f, "draining")
+        body.push(",\"message\":\"Meridian is shutting down; route new requests to another instance.\"}")
+        return (503, body)
+    }
+    if f.boot_identity_problem is .Some(problem) {
+        let body = head(f, "unhealthy")
+        body.push(",\"error\":\"Cannot capture a process incarnation, so no request that touches a session can be served.\",\"bootIdentity\":$problem}")
+        return (503, body)
+    }
+    match f.auth {
+        .Threw | .Unknown => {
+            let body = head(f, "degraded")
+            body.push(",\"build\":${f.build_json},\"error\":\"Could not verify auth status\",\"mode\":${s(mode(f))}}")
+            (200, body)
+        },
+        .LoggedOut => {
+            let body = head(f, "unhealthy")
+            body.push(",\"build\":${f.build_json},\"error\":\"Not logged in. Run: claude login\",\"auth\":{\"loggedIn\":false}}")
+            (503, body)
+        },
+        .LoggedIn { members } => {
+            let body = head(f, "healthy")
+            body.push(",\"build\":${f.build_json},\"auth\":{\"loggedIn\":true$members},\"mode\":${s(mode(f))}")
+            if f.claude_executable is .Some(e) {
+                body.push(",\"claudeExecutable\":{\"path\":${s(e.path)},\"source\":${s(e.source)}}")
+            }
+            let oc = if f.plugin_opencode_configured { "configured" } else { "not-configured" }
+            let pi = if f.plugin_pi_configured { "configured" } else { "not-configured" }
+            body.push(",\"plugin\":{\"opencode\":\"$oc\",\"pi\":\"$pi\"}}")
+            (200, body)
+        },
+    }
+}
+
+/// The reachability snapshot of an instance that has observed nothing yet
+/// since `since_ms` (upstream/src/proxy/upstreamReachability.ts). Transport
+/// observations come with the /v1/messages turn (plan task P4).
+pub fn idle_reachability_json(since_ms: i64) -> str {
+    "{\"claude\":{\"state\":\"ok\",\"since\":\"${blood_meridian.errors.iso_string(since_ms)}\",\"failingSince\":null,\"consecutiveFailures\":0,\"lastReachedAt\":null,\"lastFailureAt\":null,\"lastErrorKind\":null,\"holdUntil\":null,\"override\":null}}"
+}

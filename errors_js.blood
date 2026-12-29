@@ -1,0 +1,198 @@
+namespace blood_meridian.errors
+
+// JavaScript string and regular-expression semantics that errors.ts and
+// retryAfter.ts rely on, so the ports below read like the TypeScript.
+
+/// How a JavaScript regular expression is flagged.
+@derive(Copy, Eq, Show)
+pub struct RxFlags {
+    /// `i`.
+    pub ignore_case: bool = false
+    /// `m`.
+    pub multiline: bool = false
+}
+
+/// Compiles `pattern` with the PCRE engine, which supports the lookaround
+/// JavaScript patterns use. `.None` only when the engine refuses the pattern;
+/// the tests compile every pattern this module uses, so that never happens at
+/// run time.
+pub fn rx_compile(pattern: str, flags: RxFlags) -> Option<regex.PcreMatcher> {
+    let opts = regex.PcreOptions { case_insensitive: flags.ignore_case, multi_line: flags.multiline, need_captures: true }
+    try {
+        .Some(regex.compile_pcre_with(pattern, opts)?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+}
+
+/// `rx.test(s)` for a non-global JavaScript regular expression.
+pub fn rx_test(pattern: str, flags: RxFlags, s: str) -> bool {
+    let .Some(m) = rx_compile(pattern, flags) else { return false }
+    m.is_match(std.bytes.of_str(s))
+}
+
+/// `s.match(rx)?.[group]` for a non-global regular expression.
+pub fn rx_group(pattern: str, flags: RxFlags, s: str, group: u64) -> Option<str> {
+    let .Some(m) = rx_compile(pattern, flags) else { return .None }
+    let hay = std.bytes.of_str(s)
+    let .Some(caps) = m.captures_at(hay, 0) else { return .None }
+    let .Some(slot) = caps.get_view(group) else { return .None }
+    let .Some(span) = slot else { return .None }
+    let from = span.lo
+    let to = span.hi
+    .Some(s[from..to].clone())
+}
+
+/// The span of the first match of `rx` in `s`, as byte offsets.
+pub fn rx_find(pattern: str, flags: RxFlags, s: str) -> Option<(u64, u64)> {
+    let .Some(m) = rx_compile(pattern, flags) else { return .None }
+    let .Some(span) = m.find(std.bytes.of_str(s)) else { return .None }
+    .Some((span.lo, span.hi))
+}
+
+/// `s.toLowerCase()`.
+pub fn js_lower(s: str) -> str {
+    std.text.lower(s)
+}
+
+/// Whether `c` is JavaScript `WhiteSpace` or `LineTerminator`, what
+/// `String.prototype.trim` removes.
+pub fn js_is_space(c: u32) -> bool {
+    if c == 0x09 || c == 0x0A || c == 0x0B || c == 0x0C || c == 0x0D || c == 0x20 {
+        return true
+    }
+    if c == 0xA0 || c == 0x1680 || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF {
+        return true
+    }
+    c >= 0x2000 && c <= 0x200A
+}
+
+/// The byte offset where the leading JavaScript whitespace of `s` ends.
+priv fn js_space_end(s: str) -> u64 {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !js_is_space(d.c) {
+            break
+        }
+        at += d.len
+    }
+    at
+}
+
+/// The byte offset where the trailing JavaScript whitespace of `s` begins.
+priv fn js_space_start_of_tail(s: str) -> u64 {
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let next = at + d.len
+        if !js_is_space(d.c) {
+            end = next
+        }
+        at = next
+    }
+    end
+}
+
+/// `s.trim()`.
+pub fn js_trim(s: str) -> str {
+    let from = js_space_end(s)
+    if from == s.len() {
+        return ""
+    }
+    let to = js_space_start_of_tail(s)
+    s[from..to].clone()
+}
+
+/// `s.trimStart()`.
+pub fn js_trim_start(s: str) -> str {
+    let from = js_space_end(s)
+    s[from..].clone()
+}
+
+/// UTF-16 code units in the scalar `c`.
+priv fn utf16_units(c: u32) -> u64 {
+    if c > 0xFFFF { 2 } else { 1 }
+}
+
+/// `s.length`, in UTF-16 code units.
+pub fn js_length(s: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        n += utf16_units(d.c)
+        at += d.len
+    }
+    n
+}
+
+/// `s.slice(0, units)`. A cut through a surrogate pair, where JavaScript
+/// would keep a lone high surrogate, drops the whole scalar instead: Blood
+/// strings cannot hold a lone surrogate.
+pub fn js_slice_prefix(s: str, units: u64) -> str {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let w = utf16_units(d.c)
+        if n + w > units {
+            break
+        }
+        n += w
+        at += d.len
+    }
+    s[0..at].clone()
+}
+
+/// `JSON.stringify(s)` for a string.
+pub fn js_json_string(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 0x08 {
+            out.push_str("\\b")
+        } else if b == 0x0C {
+            out.push_str("\\f")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            let hex: str = "0123456789abcdef"
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+/// `String(n)` for a non-negative integral number below 2^53, which is every
+/// count these modules print.
+pub fn js_uint_string(n: u64) -> str {
+    "$n"
+}
+
+/// `Number(digits)` for a run of ASCII digits, as JavaScript would hold it.
+/// Digit runs past 2^64 saturate, where JavaScript would round to a float.
+pub fn js_digits_number(digits: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let d = (digits.byte(i) - '0').to_u64()
+        let next = n.checked_mul(10) ?? std.u64.MAX
+        n = next.checked_add(d) ?? std.u64.MAX
+    }
+    n
+}

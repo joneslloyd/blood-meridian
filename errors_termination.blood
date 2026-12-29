@@ -1,0 +1,231 @@
+namespace blood_meridian.errors
+
+// Ports of `extractSdkTermination` / `formatSdkTermination`
+// (upstream/src/proxy/errors.ts:737-1212) and the pure part of
+// upstream/src/proxy/requestAbort.ts: the abort-cause vocabulary and its
+// first-cause-wins registry. The live link from a client disconnect to the
+// turn is in server_cancel.blood.
+
+/// `RequestAbortCause`, plus `none` for a request nothing aborted.
+@derive(Copy, Eq, Show)
+pub enum AbortCause {
+    None
+    ClientAbort
+    StreamCancel
+    SessionWatchdog
+    ProcessShutdown
+    SubtreeCancel
+    PassthroughSingleStep
+    UnknownAbort
+}
+
+/// The wire spelling, as diagnostics print it.
+pub fn AbortCause.wire(c: AbortCause) -> str {
+    match c {
+        .None => "none",
+        .ClientAbort => "client_abort",
+        .StreamCancel => "stream_cancel",
+        .SessionWatchdog => "session_watchdog",
+        .ProcessShutdown => "process_shutdown",
+        .SubtreeCancel => "subtree_cancel",
+        .PassthroughSingleStep => "passthrough_single_step",
+        .UnknownAbort => "unknown_abort",
+    }
+}
+
+/// Parses a wire spelling.
+pub fn AbortCause.parse(s: str) -> Option<AbortCause> {
+    let all = [AbortCause.None, .ClientAbort, .StreamCancel, .SessionWatchdog, .ProcessShutdown, .SubtreeCancel, .PassthroughSingleStep, .UnknownAbort]
+    for c in all {
+        if c.wire() == s {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// `isClientStop(cause)`.
+pub fn is_client_stop(cause: AbortCause) -> bool {
+    cause == .ClientAbort || cause == .StreamCancel
+}
+
+/// `AbortCauseSnapshot`.
+@derive(Copy, Eq, Show)
+pub struct AbortSnapshot {
+    pub cause: AbortCause
+    pub aborted: bool
+    /// Milliseconds from link creation to the read, when aborted.
+    pub elapsed_ms: Option<u64>
+}
+
+/// The registry half of `RequestAbortLink`: whether the request was aborted,
+/// and the first cause anyone labelled.
+@derive(Copy, Eq, Show)
+pub struct AbortRegistry {
+    pub linked_at_ms: i64
+    pub aborted: bool
+    pub label: Option<AbortCause>
+}
+
+/// A fresh registry created at `now_ms`.
+pub fn AbortRegistry.new(now_ms: i64) -> AbortRegistry {
+    AbortRegistry { linked_at_ms: now_ms, aborted: false, label: .None }
+}
+
+/// `setCause`: first call wins.
+pub fn AbortRegistry.set_cause(mut r: AbortRegistry, cause: AbortCause) {
+    if r.label.is_none() {
+        r.label = .Some(cause)
+    }
+}
+
+/// `abort()`: idempotent.
+pub fn AbortRegistry.abort(mut r: AbortRegistry) {
+    r.aborted = true
+}
+
+/// `abortSnapshot()`.
+pub fn AbortRegistry.snapshot(r: AbortRegistry, now_ms: i64) -> AbortSnapshot {
+    if !r.aborted {
+        return AbortSnapshot { cause: .None, aborted: false, elapsed_ms: .None }
+    }
+    let elapsed = if now_ms > r.linked_at_ms { (now_ms - r.linked_at_ms).to_u64() } else { 0 }
+    AbortSnapshot { cause: r.label ?? .UnknownAbort, aborted: true, elapsed_ms: .Some(elapsed) }
+}
+
+/// `SdkTermination["reason"]`.
+@derive(Copy, Eq, Show)
+pub enum TerminationReason {
+    MaxTurns
+    ProcessExit
+    Aborted
+    UpstreamIdle
+    ContextOverflow
+    Unknown
+}
+
+pub fn TerminationReason.wire(r: TerminationReason) -> str {
+    match r {
+        .MaxTurns => "max_turns",
+        .ProcessExit => "process_exit",
+        .Aborted => "aborted",
+        .UpstreamIdle => "upstream_idle",
+        .ContextOverflow => "context_overflow",
+        .Unknown => "unknown",
+    }
+}
+
+/// `SdkTermination`.
+@derive(Eq, Show)
+pub struct SdkTermination {
+    pub reason: TerminationReason
+    pub turns: Option<u64> = .None
+    pub exit_code: Option<u64> = .None
+    pub idle_ms: Option<u64> = .None
+    pub stderr_tail: Option<str> = .None
+    pub raw_tail: Option<str> = .None
+}
+
+priv const STDERR_TAIL_MAX: u64 = 500
+priv const RAW_TAIL_MAX: u64 = 300
+priv const STDERR_MARKER: str = "Subprocess stderr:"
+
+priv fn extract_stderr_tail(err_msg: str) -> Option<str> {
+    let at = err_msg.find(STDERR_MARKER) ?? err_msg.len()
+    if at == err_msg.len() {
+        return .None
+    }
+    let tail = js_trim(err_msg[at + STDERR_MARKER.len()..])
+    if tail.is_empty() {
+        return .None
+    }
+    .Some(js_slice_prefix(tail, STDERR_TAIL_MAX))
+}
+
+priv fn make_raw_tail(err_msg: str) -> Option<str> {
+    let at = err_msg.find(STDERR_MARKER) ?? err_msg.len()
+    let head = js_trim(err_msg[0..at])
+    if head.is_empty() {
+        return .None
+    }
+    .Some(js_slice_prefix(head, RAW_TAIL_MAX))
+}
+
+/// `extractSdkTermination(errMsg)`.
+pub fn extract_sdk_termination(err_msg: str) -> SdkTermination {
+    let stderr_tail = extract_stderr_tail(err_msg)
+    let haystack = err_msg.clone()
+    haystack.push("\n")
+    if stderr_tail is .Some(t) {
+        haystack.push(t)
+    }
+    let lower = js_lower(haystack)
+    let i = RxFlags { ignore_case: true }
+
+    if lower.contains("upstream idle for") {
+        let ms = rx_group(r"upstream idle for (\d+)ms", i, haystack, 1)
+        return SdkTermination { reason: .UpstreamIdle, idle_ms: ms.map { move d => js_digits_number(d) }, stderr_tail }
+    }
+    if lower.contains("reached maximum number of turns") {
+        let n = rx_group(r"Reached maximum number of turns \((\d+)\)", i, haystack, 1)
+        return SdkTermination { reason: .MaxTurns, turns: n.map { move d => js_digits_number(d) }, stderr_tail }
+    }
+    if is_context_overflow(lower) {
+        return SdkTermination { reason: .ContextOverflow, stderr_tail }
+    }
+    if lower.contains("exited with code") || lower.contains("process exited") {
+        let code = rx_group(r"exited with code (\d+)", i, haystack, 1)
+        return SdkTermination { reason: .ProcessExit, exit_code: code.map { move d => js_digits_number(d) }, stderr_tail }
+    }
+    if lower.contains("aborterror") || rx_test(r"\baborted\b", RxFlags {}, lower) {
+        return SdkTermination { reason: .Aborted, stderr_tail }
+    }
+    SdkTermination { reason: .Unknown, stderr_tail, raw_tail: make_raw_tail(err_msg) }
+}
+
+/// The request context `formatSdkTermination` prints.
+@derive(Eq, Show)
+pub struct TerminationContext {
+    pub model: Option<str> = .None
+    pub request_source: Option<str> = .None
+    pub is_resume: Option<bool> = .None
+    pub has_deferred_tools: Option<bool> = .None
+    pub sdk_session_id: Option<str> = .None
+    pub abort: Option<AbortSnapshot> = .None
+}
+
+/// `formatSdkTermination(t, ctx)`.
+pub fn format_sdk_termination(t: SdkTermination, ctx: TerminationContext) -> str {
+    let parts: Vec<str> = ["reason=${t.reason.wire()}"]
+    if t.turns is .Some(n) {
+        parts.push("turns=$n")
+    }
+    if t.exit_code is .Some(n) {
+        parts.push("exit=$n")
+    }
+    if ctx.model is .Some(m) && !m.is_empty() {
+        parts.push("model=$m")
+    }
+    if ctx.request_source is .Some(s) && !s.is_empty() {
+        parts.push("source=$s")
+    }
+    if ctx.is_resume is .Some(b) {
+        parts.push("resume=$b")
+    }
+    if ctx.has_deferred_tools is .Some(b) {
+        parts.push("deferred=$b")
+    }
+    if ctx.sdk_session_id is .Some(s) && !s.is_empty() {
+        parts.push("session=${js_slice_prefix(s, 8)}")
+    }
+    if ctx.abort is .Some(a) {
+        parts.push("abort=${a.cause.wire()}")
+    }
+    if t.raw_tail is .Some(r) {
+        parts.push("raw=${js_json_string(r)}")
+    }
+    if t.stderr_tail is .Some(s) {
+        parts.push("stderr=${js_json_string(s)}")
+    }
+    "sdk_termination ${std.text.join(parts, " ")}"
+}

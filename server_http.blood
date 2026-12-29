@@ -1,0 +1,543 @@
+namespace blood_meridian.server
+
+// The live server: binds Meridian's host and port, routes every request
+// through server_routes.blood, answers the ported routes, keeps the shared
+// admission state, and runs the shutdown and idle-exit lifecycle from a
+// ticker. Concurrency follows spikes/process-sse: one reactor thread owns
+// every socket (`http.BoundServer.run` with an `http.Exchange` layer);
+// workers that later run turns share `State` through a mutex and call
+// `ServerHandle.wake()` when they have output.
+
+/// What the server reads once at start.
+@derive(Eq, Show)
+pub struct Context {
+    pub host: str
+    pub port: u16
+    pub version: str
+    pub backend: str
+    pub api_key: Option<str>
+    pub passthrough: bool
+    pub silent: bool
+    pub cache_keepalive_client: bool
+    pub disable_1m_context: bool
+    /// Whether the listener is bound to a loopback address, so every peer is
+    /// on this host (`http` does not expose the peer address; see
+    /// `peer_is_loopback`).
+    pub loopback_bound: bool
+    pub claude_executable: Option<ExecutableInfo> = .None
+    pub profile_count: u64 = 0
+    pub build_json: str
+    pub started_ms: i64
+    /// `keepAliveTimeout` in seconds, as Node's `Keep-Alive` header says it.
+    pub keep_alive_seconds: i64 = 120
+    /// `describeLocalBootIdentity()` as JSON when no identity was captured
+    /// at start (the hint text comes with P1's diagnostics).
+    pub boot_identity_problem: Option<str> = .None
+}
+
+/// Everything requests and the ticker share.
+@derive(Eq, Show)
+pub struct State {
+    pub inflight: InflightRegistry = InflightRegistry {}
+    pub hold: AdmissionHold = AdmissionHold {}
+    pub sdk: Semaphore
+    pub tree: SessionTree = SessionTree {}
+    pub turns: Turns = Turns {}
+    pub draining: bool = false
+    pub shutdown: Shutdown
+    pub idle: Option<IdleExit> = .None
+    /// Signal names the watcher thread has seen and the ticker has not.
+    pub signals: Vec<str> = []
+    pub exit_code: Option<u8> = .None
+    /// Set once the reactor has stopped, so the watcher thread ends.
+    pub stopped: bool = false
+    /// Control operations in progress (`pendingControlOperations`).
+    pub pending_control: u64 = 0
+}
+
+/// `getInFlightCount()`.
+pub fn State.in_flight(s: State) -> u64 {
+    s.inflight.size() + s.turns.live.len() + s.pending_control
+}
+
+/// Wall-clock milliseconds since the epoch.
+pub fn wall_ms() -> i64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    t.ns / 1_000_000
+}
+
+priv fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}
+
+/// `new URL(url).pathname`: dot segments resolved, `\` read as `/`.
+pub fn url_pathname(raw: str) -> str {
+    let p = raw.replace("\\", "/")
+    let segs = p.split("/")
+    let out: Vec<str> = []
+    let n = segs.len()
+    for i in 1..n {
+        let seg = segs[i].clone()
+        let last = i + 1 == n
+        let lower = std.text.lower(seg)
+        if seg == "." || lower == "%2e" {
+            if last {
+                out.push("")
+            }
+        } else if seg == ".." || lower == ".%2e" || lower == "%2e." || lower == "%2e%2e" {
+            if !out.is_empty() {
+                out.pop() ?? ""
+            }
+            if last {
+                out.push("")
+            }
+        } else {
+            out.push(seg)
+        }
+    }
+    "/${std.text.join(out, "/")}"
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10)
+    }
+    .None
+}
+
+/// Hono's `getPath` decoding (`decodeURI`): escapes of the reserved set
+/// `;/?:@&=+$,#` stay encoded; an invalid sequence leaves the path as is.
+pub fn decode_path(p: str) -> str {
+    if !p.contains("%") {
+        return p.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(p.len())
+    let i: u64 = 0
+    while i < p.len() {
+        let b = p.byte(i)
+        if b == '%' && i + 2 < p.len() {
+            let hi = hex_val(p.byte(i + 1))
+            let lo = hex_val(p.byte(i + 2))
+            if hi is .Some(h) && lo is .Some(l) {
+                let v = h * 16 + l
+                let reserved = v == ';' || v == '/' || v == '?' || v == ':' || v == '@' || v == '&' || v == '=' || v == '+' || v == '$' || v == ',' || v == '#'
+                if reserved {
+                    out.push_byte(b)
+                    out.push_byte(p.byte(i + 1))
+                    out.push_byte(p.byte(i + 2))
+                } else {
+                    out.push_byte(v)
+                }
+                i += 3
+                continue
+            }
+            return p.clone()
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? p.clone()
+}
+
+/// `keyFromHeaders(x-api-key, authorization)`.
+pub fn key_from_headers(api_key: Option<str>, authorization: Option<str>) -> Option<str> {
+    if api_key is .Some(k) && !k.is_empty() {
+        return .Some(k.clone())
+    }
+    if authorization is .Some(a) && a.starts_with("Bearer ") {
+        return .Some(a[7..].clone())
+    }
+    .None
+}
+
+/// `safeCompare(a, b)`: HMAC-SHA256 under the key `meridian`, compared in
+/// constant time.
+pub fn safe_compare(a: str, b: str) -> bool {
+    let ha = std.crypto.hkdf_sha256_extract(std.bytes.of_str("meridian"), std.bytes.of_str(a))
+    let hb = std.crypto.hkdf_sha256_extract(std.bytes.of_str("meridian"), std.bytes.of_str(b))
+    std.crypto.ct_eq(ha[..], hb[..])
+}
+
+/// One request as the route logic sees it.
+@derive(Eq, Show)
+pub struct Incoming {
+    pub method: str
+    /// The raw request target's path, undecoded.
+    pub raw_path: str
+    pub query: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub fn Incoming.header(r: Incoming, name: str) -> Option<str> {
+    let lname = std.text.lower(name)
+    for h in r.headers {
+        if std.text.lower(h.0) == lname {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+/// Whether `name` is a query parameter (`c.req.query(name) !== undefined`).
+pub fn Incoming.has_query(r: Incoming, name: str) -> bool {
+    if r.query.is_empty() {
+        return false
+    }
+    for part in r.query.split("&") {
+        let at = part.find("=") ?? part.len()
+        let k = part[0..at].clone()
+        if decode_path(k.replace("+", " ")) == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The `/inflight`, `/drain` and `/upstream-reachability` loopback rule.
+/// `http` exposes no peer address, so the bound address stands in for it: a
+/// listener on a loopback address can only have loopback peers. A listener on
+/// any other address answers 403 even to a loopback peer.
+pub fn peer_is_loopback(ctx: Context, req: Incoming) -> bool {
+    let forwarded = req.header("forwarded").is_some() || req.header("x-forwarded-for").is_some() || req.header("x-real-ip").is_some()
+    let peer: Option<str> = if ctx.loopback_bound { .Some("127.0.0.1") } else { .None }
+    is_loopback_peer(peer, forwarded)
+}
+
+priv fn json_str(s: str) -> str {
+    blood_meridian.errors.js_json_string(s)
+}
+
+priv fn forbidden(route: str) -> Reply {
+    Reply.json(403, blood_meridian.errors.bare_error_body("forbidden", "$route is answered only to loopback clients"))
+}
+
+/// `drainingResponse(shape)`.
+pub fn draining_reply(shape: blood_meridian.errors.ErrorShape) -> Reply {
+    let r = Reply.json(503, blood_meridian.errors.error_envelope(shape, "overloaded_error", blood_meridian.errors.DRAIN_MESSAGE))
+    r.set("x-meridian-draining", "1").set("Retry-After", "${blood_meridian.errors.OVERLOADED_RETRY_AFTER_SECONDS}")
+}
+
+/// `cancelledResponse(shape)`.
+pub fn cancelled_reply(shape: blood_meridian.errors.ErrorShape) -> Reply {
+    Reply.json(499, blood_meridian.errors.error_envelope(shape, "request_cancelled", "The request was cancelled"))
+}
+
+/// The answer of a route not ported yet.
+pub fn todo_reply(method: str, pattern: str, task: str) -> Reply {
+    Reply.json(501, blood_meridian.errors.bare_error_body("not_implemented", "Blood Meridian has not ported $method $pattern yet (TODO: plan task $task)"))
+}
+
+/// Something a route asks the process to log.
+@derive(Eq, Show)
+pub struct Answer {
+    pub reply: Reply
+    pub logs: Vec<str> = []
+}
+
+priv fn answer(move r: Reply) -> Answer {
+    Answer { reply: r }
+}
+
+/// Routes one request: CORS preflight, authentication, then the route.
+/// Everything that touches shared state happens inside `with_state`.
+pub fn route_request(ctx: Context, mut state: State, req: Incoming, now_ms: i64) -> Answer {
+    if req.method == "OPTIONS" {
+        return answer(cors_preflight(req.header("access-control-request-headers")))
+    }
+    let pathname = url_pathname(req.raw_path)
+    let path = decode_path(pathname)
+    let gate = auth_gate(req.method, path)
+    if ctx.api_key is .Some(key) && !key.is_empty() && gate != .Open {
+        let provided = key_from_headers(req.header("x-api-key"), req.header("authorization"))
+        let ok = match provided {
+            .Some(p) => safe_compare(p, key),
+            .None => false,
+        }
+        // TODO(P6): admin session cookies and the `/login` redirect for
+        // browser navigations on AdminPage routes.
+        if !ok {
+            return answer(with_cors(Reply.json(401, blood_meridian.errors.unauthorized_body())))
+        }
+    }
+    let m = match_route(req.method, path)
+    let a = dispatch(ctx, mut state, req, path, pathname, m, now_ms)
+    let Answer { reply, logs } = move a
+    if middleware_no_store(path) && reply.header("cache-control").is_none() {
+        reply = reply.set_first("cache-control", "no-store")
+    }
+    Answer { reply: with_cors(move reply), logs }
+}
+
+priv fn shape_for(path: str) -> blood_meridian.errors.ErrorShape {
+    if path == "/v1/responses" { .OpenAi } else { .Anthropic }
+}
+
+priv fn dispatch(ctx: Context, mut state: State, req: Incoming, path: str, pathname: str, m: RouteMatch, now_ms: i64) -> Answer {
+    if is_generation_submission(req.method, path) && state.draining {
+        return answer(draining_reply(shape_for(path)))
+    }
+    if m.def.port is .Todo { task } {
+        return answer(todo_reply(req.method, m.def.pattern, task))
+    }
+    match m.def.route {
+        .Antigravity => {
+            if ctx.backend == "claude" {
+                answer(Reply.json(404, "{\"error\":{\"type\":\"not_found_error\",\"message\":\"Antigravity is not enabled\"}}"))
+            } else {
+                answer(todo_reply(req.method, "/antigravity/*", "L1"))
+            }
+        },
+        .Landing => {
+            let accept = req.header("accept") ?? ""
+            if accept.contains("application/json") && !accept.contains("text/html") {
+                answer(Reply.json(200, "{\"status\":\"ok\",\"service\":\"meridian\",\"format\":\"anthropic\",\"endpoints\":[\"/v1/messages\",\"/messages\",\"/v1/chat/completions\",\"/v1/responses\",\"/v1/models\",\"/v1/sessions/:key/cancel\",\"/v1/sessions/:key/cache-beat\",\"/v1/design/*\",\"/design-login\",\"/telemetry\",\"/metrics\",\"/health\"]}"))
+            } else {
+                answer(todo_reply(req.method, "/ (landing page HTML)", "P7"))
+            }
+        },
+        .SessionCancel => {
+            let key = m.params[0].clone()
+            let c = state.tree.cancel_subtree(key)
+            state.turns.cancel_tokens(c.tokens)
+            let ids: Vec<str> = []
+            for r in c.request_ids {
+                ids.push(json_str(r))
+            }
+            let logs: Vec<str> = []
+            if !c.request_ids.is_empty() {
+                // TODO(P7): `claudeLog("session.tree_cancel_requested")` and the diagnostic log.
+            }
+            Answer {
+                reply: Reply.json(200, "{\"session\":${json_str(key)},\"cancelled\":{\"sessions\":${c.keys.len()},\"requests\":${c.request_ids.len()}},\"requestIds\":[${std.text.join(ids, ",")}]}"),
+                logs,
+            }
+        },
+        .SessionCacheBeat => {
+            let key = m.params[0].clone()
+            // Client mode with nothing tracked: keepalive tracking arrives with
+            // the turn (P4), so no session is tracked yet.
+            let outcome = if ctx.cache_keepalive_client { "untracked" } else { "disabled" }
+            answer(Reply.json(200, "{\"session\":${json_str(key)},\"outcome\":\"$outcome\"}"))
+        },
+        .Inflight => {
+            if !peer_is_loopback(ctx, req) {
+                return answer(forbidden("/inflight"))
+            }
+            let snap = state.inflight.snapshot([InflightUpstream.Claude], now_ms)
+            let body = snap.json_members()
+            body.push(",\"draining\":${state.hold.active()},\"drain\":${state.hold.snapshot().json()}}")
+            answer(Reply.json(200, body).set_first("cache-control", "no-store"))
+        },
+        .DrainStart => drain_start(ctx, mut state, req, now_ms),
+        .DrainEnd => {
+            if drain_refusal(ctx, req) is .Some(r) {
+                return answer(r)
+            }
+            let end = state.hold.end(.Cancelled, now_ms)
+            let logs: Vec<str> = []
+            if end.final_snapshot is .Some(f) {
+                logs.push("[PROXY] drain ended (cancelled); ${f.held} held request(s) released, ${f.admitted_at_cap} admitted earlier at the hold cap")
+            }
+            Answer { reply: Reply.json(200, "{\"ended\":${end.ended},\"drain\":${state.hold.snapshot().json()}}").set_first("cache-control", "no-store"), logs }
+        },
+        .Livez => answer(Reply.text(200, render_probe(.Livez, liveness_report(), req.has_query("verbose")))),
+        .Readyz => {
+            let report = readiness_report(ReadinessInput { profile_count: ctx.profile_count, claude_executable_resolved: ctx.claude_executable.is_some() })
+            let code: u16 = if report.ok { 200 } else { 503 }
+            answer(Reply.text(code, render_probe(.Readyz, report, req.has_query("verbose"))))
+        },
+        .Health => {
+            let facts = HealthFacts {
+                draining: state.draining,
+                version: ctx.version.clone(),
+                backend: ctx.backend.clone(),
+                upstream_json: idle_reachability_json(ctx.started_ms),
+                // TODO(P6): `getInstanceAuthStatus` for the active profile.
+                auth: .Unknown,
+                build_json: ctx.build_json.clone(),
+                passthrough: ctx.passthrough,
+                claude_executable: ctx.claude_executable.clone(),
+                boot_identity_problem: ctx.boot_identity_problem.clone(),
+            }
+            let (code, body) = health_reply(facts)
+            answer(Reply.json(code, body).set_first("cache-control", "no-store"))
+        },
+        .Models => {
+            // TODO(P6): the active profile's subscription type, which decides
+            // legacy Opus 4.6's 1M window.
+            let windows = blood_meridian.models.ContextWindows {
+                extended_context_included: blood_meridian.models.subscription_includes_extended_context(.None),
+                disable_1m_context: ctx.disable_1m_context,
+            }
+            let secs = (now_ms / 1000).to_u64()
+            let none: Vec<blood_meridian.models.ChatGptCatalogModel> = []
+            answer(Reply.json(200, blood_meridian.models.models_response_json(windows, secs, none, secs)))
+        },
+        _ => {
+            let url = "http://${ctx.host}:${ctx.port}${req.raw_path}"
+            if !req.query.is_empty() {
+                url.push("?")
+                url.push(req.query)
+            }
+            Answer {
+                reply: Reply.json(404, blood_meridian.errors.not_found_body(req.method, pathname)),
+                logs: ["[PROXY] UNHANDLED ${req.method} $url"],
+            }
+        },
+    }
+}
+
+priv fn drain_refusal(ctx: Context, req: Incoming) -> Option<Reply> {
+    if !peer_is_loopback(ctx, req) {
+        return .Some(forbidden("/drain"))
+    }
+    if req.header("origin").is_some() {
+        return .Some(Reply.json(403, blood_meridian.errors.bare_error_body("forbidden", "/drain is not answered to browser pages")))
+    }
+    .None
+}
+
+priv const DRAIN_BODY_MAX_BYTES: u64 = 1024
+
+priv fn invalid(status: u16, message: str) -> Answer {
+    answer(Reply.json(status, blood_meridian.errors.bare_error_body("invalid_request_error", message)))
+}
+
+priv fn drain_start(ctx: Context, mut state: State, req: Incoming, now_ms: i64) -> Answer {
+    if drain_refusal(ctx, req) is .Some(r) {
+        return answer(r)
+    }
+    if state.draining {
+        return answer(draining_reply(.Anthropic))
+    }
+    if req.body.len() > DRAIN_BODY_MAX_BYTES {
+        return invalid(413, "Drain options body exceeds 1024 bytes")
+    }
+    if req.header("content-length") is .Some(cl) && blood_meridian.config.all_ascii_digits(cl) {
+        if cl.len() > 18 || (std.num.parse_u64(cl) ?? 0) > DRAIN_BODY_MAX_BYTES {
+            return invalid(413, "Drain options body exceeds 1024 bytes")
+        }
+    }
+    let text = std.text.from_utf8_lossy(req.body.view_of())
+    let body: Option<std.json.Value> = if blood_meridian.errors.js_trim(text) == "" {
+        .None
+    } else {
+        let parsed = try {
+            Option.Some(std.json.Doc.parse(text)?.to_value())
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed.is_none() {
+            return invalid(400, "body must be JSON")
+        }
+        parsed
+    }
+    let options = match parse_drain_options(body) {
+        .Ok(o) => o,
+        .Err(message) => return invalid(400, message),
+    }
+    let started = !state.hold.active()
+    let drain = state.hold.start(options, now_ms)
+    let logs: Vec<str> = []
+    if started {
+        let hold = drain.hold_ms ?? 0
+        let ends = blood_meridian.errors.iso_string(drain.ends_at_ms ?? 0)
+        logs.push("[PROXY] drain started: new requests held up to ${hold}ms each, ends by $ends")
+    }
+    Answer { reply: Reply.json(200, "{\"started\":$started,\"drain\":${drain.json()}}").set_first("cache-control", "no-store"), logs }
+}
+
+/// `beginDrain()`: refuse new generation work, end a restart drain with
+/// `shutdown`, and abort nothing yet (the grace period lets admitted work
+/// finish). Answers the lines to log.
+pub fn State.begin_drain(mut s: State, now_ms: i64) -> Vec<str> {
+    if s.draining {
+        return []
+    }
+    s.draining = true
+    let logs: Vec<str> = []
+    let end = s.hold.end(.Shutdown, now_ms)
+    if end.final_snapshot is .Some(f) {
+        logs.push("[PROXY] drain ended (shutdown); ${f.held} held request(s) released, ${f.admitted_at_cap} admitted earlier at the hold cap")
+    }
+    logs
+}
+
+/// The process's own startup lines (`onListening`, server.ts:14864).
+pub fn startup_lines(host: str, port: u16, pins: blood_meridian.config.ModelPins, executable: Option<ExecutableInfo>) -> Vec<str> {
+    let lines: Vec<str> = [
+        "Meridian running at http://$host:$port",
+        "Telemetry dashboard: http://$host:$port/telemetry",
+        "Model pins: fable=${pins.fable} opus=${pins.opus} sonnet=${pins.sonnet} haiku=${pins.haiku}",
+        "GPT models: claude (no ChatGPT credential source)",
+    ]
+    if executable is .Some(e) {
+        lines.push("Claude executable: ${e.path} (resolved via ${e.source})")
+    }
+    lines.push("\nPoint any Anthropic-compatible tool at this endpoint:")
+    lines.push("  ANTHROPIC_API_KEY=x ANTHROPIC_BASE_URL=http://$host:$port")
+    lines
+}
+
+/// The EADDRINUSE lines (server.ts:14938).
+pub fn port_in_use_lines(port: u16) -> Vec<str> {
+    [
+        "\nError: Port $port is already in use.",
+        "\nIs another instance of the proxy already running?",
+        "  Check with: lsof -i :$port",
+        "  Kill it with: kill $(lsof -ti :$port)",
+        "\nOr use a different port:",
+        "  MERIDIAN_PORT=4567 meridian",
+    ]
+}
+
+/// The IPv4 address `host` names, as Node's `listen` would resolve it.
+/// `.None` for a name this port cannot bind (IPv6 and DNS names other
+/// than `localhost`).
+pub fn bind_address(host: str) -> Option<u32> {
+    if host == "localhost" {
+        return .Some(http.LOOPBACK)
+    }
+    if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
+        return .Some(http.ANY_ADDR)
+    }
+    let parts = host.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let addr: u32 = 0
+    for p in parts {
+        if p.is_empty() || p.len() > 3 || !blood_meridian.config.all_ascii_digits(p) {
+            return .None
+        }
+        let v = std.num.parse_u64(p) ?? 256
+        if v > 255 {
+            return .None
+        }
+        addr = (addr << 8) | v.to_u32()
+    }
+    .Some(addr)
+}
+
+/// Whether `addr` is in 127.0.0.0/8.
+pub fn is_loopback_addr(addr: u32) -> bool {
+    (addr >> 24) == 127
+}

@@ -1,0 +1,192 @@
+namespace blood_meridian.server
+
+// Port of upstream/src/proxy/sessionTree.ts: live requests and their declared
+// parent sessions, so a cancel reaches every request below a session. Pure:
+// `cancel_*` returns the registry tokens to abort and the caller aborts them
+// through each request's own abort registry.
+
+/// `MAX_SUBTREE_DEPTH`.
+pub const MAX_SUBTREE_DEPTH: u64 = 64
+
+/// `SessionTreeEntry`, minus the abort closure (the token stands for it).
+@derive(Eq, Show)
+pub struct TreeEntry {
+    pub token: u64
+    pub request_id: str
+    pub session_key: str
+    pub parent_key: Option<str> = .None
+}
+
+/// `SessionTreeStats`.
+@derive(Copy, Eq, Show)
+pub struct TreeStats {
+    pub tracked: u64
+    pub linked: u64
+    pub propagations: u64
+    pub cancelled_descendants: u64
+}
+
+/// `SessionTreeCancellation`, plus the tokens to abort.
+@derive(Eq, Show)
+pub struct TreeCancellation {
+    pub keys: Vec<str>
+    pub request_ids: Vec<str>
+    pub tokens: Vec<u64>
+}
+
+/// `SessionTreeRegistry`.
+@derive(Eq, Show)
+pub struct SessionTree {
+    pub next_token: u64 = 1
+    pub entries: Vec<TreeEntry> = []
+    /// parent key -> live child tokens, in insertion order.
+    pub children: Vec<(str, Vec<u64>)> = []
+    pub propagations: u64 = 0
+    pub cancelled_descendants: u64 = 0
+}
+
+pub fn SessionTree.new() -> SessionTree {
+    SessionTree {}
+}
+
+/// `truncateSessionKey(key, length)`.
+pub fn truncate_session_key(key: str, length: u64) -> str {
+    if blood_meridian.errors.js_length(key) > length {
+        let cut = blood_meridian.errors.js_slice_prefix(key, length)
+        cut.push("…")
+        return cut
+    }
+    key.clone()
+}
+
+priv fn indexed_parent(session_key: str, parent_key: Option<str>) -> Option<str> {
+    let .Some(p) = parent_key else { return .None }
+    if p.is_empty() || p == session_key {
+        return .None
+    }
+    .Some(p.clone())
+}
+
+/// `register(entry)`: the token that `release` takes.
+pub fn SessionTree.register(mut t: SessionTree, request_id: str, session_key: str, parent_key: Option<str>) -> u64 {
+    let token = t.next_token
+    t.next_token += 1
+    let indexed = indexed_parent(session_key, parent_key)
+    t.entries.push(TreeEntry { token, request_id: request_id.clone(), session_key: session_key.clone(), parent_key: parent_key.clone() })
+    if indexed is .Some(p) {
+        let found = false
+        for c in mut t.children {
+            if c.0 == p {
+                c.1.push(token)
+                found = true
+            }
+        }
+        if !found {
+            t.children.push((p, [token]))
+        }
+    }
+    token
+}
+
+/// `registration.release()`: idempotent.
+pub fn SessionTree.release(mut t: SessionTree, token: u64) {
+    t.entries.retain { e => e.token != token }
+    for c in mut t.children {
+        c.1.retain { x => x != token }
+    }
+    t.children.retain { c => !c.1.is_empty() }
+}
+
+priv fn SessionTree.entry_index(t: SessionTree, token: u64) -> Option<u64> {
+    for i in 0..t.entries.len() {
+        if t.entries[i].token == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `descendantsOf(sessionKey)`: entry indexes, nearest first.
+pub fn SessionTree.descendants_of(t: SessionTree, session_key: str) -> Vec<u64> {
+    let visited: Vec<str> = [session_key.clone()]
+    let frontier: Vec<str> = [session_key.clone()]
+    let found: Vec<u64> = []
+    let depth: u64 = 0
+    while depth < MAX_SUBTREE_DEPTH && !frontier.is_empty() {
+        let next: Vec<str> = []
+        for parent in frontier {
+            for c in t.children {
+                if c.0 == parent {
+                    for token in c.1 {
+                        if t.entry_index(token) is .Some(i) {
+                            found.push(i)
+                            let key = t.entries[i].session_key.clone()
+                            if !visited.contains(key) {
+                                visited.push(key.clone())
+                                next.push(key)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        frontier = next
+        depth += 1
+    }
+    found
+}
+
+/// `liveRequestsFor(sessionKey)`: entry indexes.
+pub fn SessionTree.live_requests_for(t: SessionTree, session_key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.entries.len() {
+        if t.entries[i].session_key == session_key {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// `cancelDescendants(sessionKey)`.
+pub fn SessionTree.cancel_descendants(mut t: SessionTree, session_key: str) -> TreeCancellation {
+    t.cancel(session_key, false)
+}
+
+/// `cancelSubtree(sessionKey)`: the session's own live requests and everything below.
+pub fn SessionTree.cancel_subtree(mut t: SessionTree, session_key: str) -> TreeCancellation {
+    t.cancel(session_key, true)
+}
+
+priv fn SessionTree.cancel(mut t: SessionTree, session_key: str, include_self: bool) -> TreeCancellation {
+    let descendants = t.descendants_of(session_key)
+    let targets: Vec<u64> = if include_self { t.live_requests_for(session_key) } else { [] }
+    for d in descendants {
+        targets.push(d)
+    }
+    let out = TreeCancellation { keys: [], request_ids: [], tokens: [] }
+    if targets.is_empty() {
+        return out
+    }
+    for i in targets {
+        let e = t.entries[i].clone()
+        out.tokens.push(e.token)
+        if !out.keys.contains(e.session_key) {
+            out.keys.push(e.session_key.clone())
+        }
+        out.request_ids.push(e.request_id)
+    }
+    t.propagations += 1
+    t.cancelled_descendants += descendants.len()
+    out
+}
+
+/// `stats()`.
+pub fn SessionTree.stats(t: SessionTree) -> TreeStats {
+    let linked: u64 = 0
+    for e in t.entries {
+        if e.parent_key is .Some(p) && !p.is_empty() {
+            linked += 1
+        }
+    }
+    TreeStats { tracked: t.entries.len(), linked, propagations: t.propagations, cancelled_descendants: t.cancelled_descendants }
+}

@@ -1,0 +1,450 @@
+namespace blood_meridian.errors
+
+// Port of upstream/src/proxy/errors.ts (meridian-v1.101.0), lines 1-736:
+// SDK error classification into the HTTP status, Anthropic error type and
+// client-facing message, plus the small predicates beside it. The
+// passthrough tool-recovery helpers further down that file
+// (`canRecoverCapturedToolUses`, `streamedToolBlockVeto`,
+// `cliRejectedToolResults`, `unparseableToolJsonRejectionError`,
+// `uncapturedRecoveryVeto`) belong to the /v1/messages turn and are ported
+// with it (plan task P4). `extractSdkTermination` and
+// `formatSdkTermination` are in errors_termination.blood.
+//
+// The regular expressions are upstream's, translated to the PCRE engine with
+// JavaScript's meaning kept: `\s` is JavaScript's whitespace set, `^` and `$`
+// under the `m` flag also break at `\r`, U+2028 and U+2029, and `$` without
+// it matches only at the very end.
+
+/// `ClassifiedError`.
+@derive(Eq, Show)
+pub struct ClassifiedError {
+    pub status: u16
+    pub r#type: str
+    pub message: str
+}
+
+/// JavaScript's `\s`, as a UTF-8 byte pattern.
+pub const JS_S: str = r"(?:[\t\n\x0B\f\r ]|\xC2\xA0|\xE1\x9A\x80|\xE2\x80[\x80-\x8A\xA8\xA9\xAF]|\xE2\x81\x9F|\xE3\x80\x80|\xEF\xBB\xBF)"
+/// `^` under JavaScript's `m` flag.
+pub const JS_BOL: str = r"(?:^|(?<=\r)|(?<=\xE2\x80\xA8)|(?<=\xE2\x80\xA9))"
+/// `$` under JavaScript's `m` flag.
+pub const JS_EOL: str = r"(?=\r|\n|\xE2\x80\xA8|\xE2\x80\xA9|\z)"
+/// `$` without the `m` flag.
+pub const JS_END: str = r"\z"
+
+/// Joins pattern pieces.
+pub fn rx_cat(parts: [str]) -> str {
+    std.text.join(parts.to_vec(), "")
+}
+
+priv const M: RxFlags = RxFlags { multiline: true }
+priv const I: RxFlags = RxFlags { ignore_case: true }
+priv const PLAIN: RxFlags = RxFlags {}
+
+/// The SDK wrapper prefix group shared by the line-anchored banners:
+/// `(?:(?:error|api error|claude code returned an error result):\s*)*`.
+priv fn wrappers(with_stderr: bool) -> str {
+    let names = if with_stderr {
+        "error|api error|claude code returned an error result|subprocess stderr"
+    } else {
+        "error|api error|claude code returned an error result"
+    }
+    rx_cat(["(?:(?:", names, "):", JS_S, "*)*"])
+}
+
+/// `extendedContextHint(model)`.
+pub fn extended_context_hint(model: Option<str>) -> str {
+    let .Some(m) = model else { return advise("MERIDIAN_1M_CONTEXT_SUPPORT=0") }
+    if m.is_empty() {
+        return advise("MERIDIAN_1M_CONTEXT_SUPPORT=0")
+    }
+    let lower = js_lower(m)
+    if !lower.contains("[1m]") {
+        return ""
+    }
+    if lower.contains("fable") || lower.contains("mythos") {
+        return advise("MERIDIAN_FABLE_MODEL=fable")
+    }
+    if lower.contains("opus") {
+        return advise("MERIDIAN_OPUS_MODEL=opus")
+    }
+    if lower.contains("sonnet") {
+        return advise("MERIDIAN_SONNET_MODEL=sonnet")
+    }
+    advise("MERIDIAN_1M_CONTEXT_SUPPORT=0")
+}
+
+priv fn advise(v: str) -> str {
+    " If you're frequently hitting this, set $v to use the 200k model instead."
+}
+
+/// `BILLING_SIGNALS`, each with its flags.
+pub fn billing_signals() -> Vec<(str, RxFlags)> {
+    [
+        (r"\b402\b(?!:\d)", PLAIN),
+        (r"billing[_ ](?:error|issue|problem|failure)", PLAIN),
+        (r"subscription (?:is |has )?(?:inactive|expired|lapsed|cancell?ed|ended|invalid|not active)", PLAIN),
+        (r"(?:expired|inactive|lapsed|invalid|no active|cancell?ed) subscription", PLAIN),
+        (r"payment (?:method|required|failed|declined|details|info)", PLAIN),
+        (r"update your payment", PLAIN),
+        (r"(?:out of|draw from|draws from)(?: your)? extra usage", PLAIN),
+        (r"insufficient (?:credit|funds|balance)", PLAIN),
+        (rx_cat([JS_BOL, JS_S, "*", wrappers(false), r"credit balance is too low[.!]?", JS_S, "*", JS_EOL]), M),
+        (rx_cat([JS_BOL, JS_S, "*", wrappers(true), r"your (?:group|organization|org)(?:'|’)s usage limit is set to \$\d"]), M),
+    ]
+}
+
+/// `ERROR_WRAPPERS` (flag `i`, no `m`).
+priv fn error_wrappers() -> str {
+    rx_cat(["^", JS_S, "*(?:(?:error|api error|claude code returned an error result|subprocess stderr):", JS_S, r"*)*(?:\d{3}", JS_S, "+)?"])
+}
+
+/// `EXTRA_USAGE_REFUSAL` (flag `i`).
+priv const EXTRA_USAGE_REFUSAL: str = r"^(?:(?:you(?:'|’)re|you are) out of(?: your)? extra usage\b|third-party apps(?: now)? draws? from(?: your)? extra usage\b)"
+
+/// `MAX_QUOTED_REFUSAL`.
+priv const MAX_QUOTED_REFUSAL: u64 = 300
+
+/// `extraUsageRefusal(errMsg)`.
+pub fn extra_usage_refusal(err_msg: str) -> Option<str> {
+    let stripped = match rx_find(error_wrappers(), I, err_msg) {
+        .Some((from, to)) => {
+            let out = err_msg[0..from].clone()
+            out.push(err_msg[to..])
+            out
+        },
+        .None => err_msg.clone(),
+    }
+    let started = js_trim_start(stripped)
+    let first = first_line(started)
+    let sentence = js_trim(first)
+    if !rx_test(EXTRA_USAGE_REFUSAL, I, sentence) {
+        return .None
+    }
+    if js_length(sentence) > MAX_QUOTED_REFUSAL {
+        let cut = js_slice_prefix(sentence, MAX_QUOTED_REFUSAL)
+        cut.push("…")
+        return .Some(cut)
+    }
+    .Some(sentence)
+}
+
+/// `s.split(/\r?\n/, 1)[0]`.
+priv fn first_line(s: str) -> str {
+    let nl = s.find("\n") ?? s.len()
+    if nl < s.len() && nl > 0 && s.byte(nl - 1) == '\r' {
+        return s[0..nl - 1].clone()
+    }
+    s[0..nl].clone()
+}
+
+priv fn subscription_access_disabled() -> str {
+    rx_cat([JS_BOL, JS_S, "*(?:(?:error|api error|claude code returned an error result|subprocess stderr):", JS_S, r"*|failed to authenticate\.", JS_S, r"*)*(?:\d{3} )?your (?:organization|org) has disabled claude subscription access"])
+}
+
+priv const HIT_YOUR_LIMIT: str = r"hit your (?:[\w-]+ )?limit"
+
+priv fn hit_your_spend_limit() -> str {
+    rx_cat([JS_BOL, JS_S, "*", wrappers(true), r"you(?:'|’)ve hit your (?:(?:[\w'-]|’)+ ){0,4}(?:spend|usage) limit"])
+}
+
+priv fn reached_your_tier_limit() -> str {
+    rx_cat([
+        JS_BOL,
+        r"[ \t]*(?:(?:error|api[ _]error|claude code returned an error result|subprocess stderr):[ \t]*)*(?:\d{3}[ \t]+)?you(?:'|’)ve reached your (?:claude )?(?:fable|mythos|opus|sonnet|haiku)(?: \d+(?:\.\d+)*)? limit(?:(?:[.!][ \t]+|[ \t]+)(?:(?:run[ \t]+)?\/usage-credits(?:[ \t]+to[ \t]+continue)?(?:[ \t]+or[ \t]+switch[ \t]+models[ \t]+with[ \t]+\/model)?|\/model[ \t]+to[ \t]+switch[ \t]+models|switch[ \t]+to[ \t]+another[ \t]+model(?:,[ \t]+or[ \t]+manage[ \t]+usage[ \t]+credits[ \t]+at[ \t]+https:\/\/claude\.ai\/",
+        not_space_comma(),
+        r"+,)?(?:[ \t]+to[ \t]+continue)?)\.?|[.!]?)[ \t\r]*",
+        JS_EOL,
+    ])
+}
+
+/// `[^\s,]` with JavaScript's `\s`.
+priv fn not_space_comma() -> str {
+    rx_cat(["(?:(?!", JS_S, ")[^,])"])
+}
+
+priv const OUTPUT_TOKEN_MAXIMUM: str = r"response exceeded the \d+ output token maximum"
+
+/// `isOutputTokenCapExceeded(message)`.
+pub fn is_output_token_cap_exceeded(message: Option<str>) -> bool {
+    let .Some(m) = message else { return false }
+    rx_test(OUTPUT_TOKEN_MAXIMUM, I, m)
+}
+
+priv fn out_of_usage_credits() -> str {
+    rx_cat([
+        "^", JS_S, "*", wrappers(false),
+        r"you(?:'|’)re out of usage credits(?:[.!]", JS_S, r"*)?(?:\/model to switch models\.?|switch to another model(?:, or manage usage credits at https:\/\/claude\.ai\/",
+        not_space_comma(),
+        r"+,)? to continue\.?)?", JS_S, "*", JS_END,
+    ])
+}
+
+priv const HTTP_401: str = r"(?:^|[^0-9a-f])401(?![0-9a-f]|:\d)"
+priv const HTTP_429: str = r"(?:^|[^0-9a-f])429(?![0-9a-f]|:\d)"
+priv const HTTP_500: str = r"(?:^|[^0-9a-f])500(?![0-9a-f]|:\d)"
+priv const HTTP_503: str = r"(?:^|[^0-9a-f])503(?![0-9a-f]|:\d)"
+
+/// `OVERFLOW_PHRASES`; JavaScript's `.` excludes every line terminator.
+priv fn overflow_phrases() -> Vec<str> {
+    let dot = r"(?:(?![\r\n]|\xE2\x80\xA8|\xE2\x80\xA9)[\s\S])"
+    [
+        "prompt is too long",
+        rx_cat(["input length and ", dot.clone(), "?max_tokens", dot, "? exceed context limit"]),
+        "context[_ ]length[_ ]exceeded",
+    ]
+}
+
+priv fn cli_model_unsupported() -> str {
+    rx_cat([
+        "(?:^", JS_S, r"*|\r?\n[ \t]*subprocess stderr:", JS_S, "*)",
+        "(?:(?:error|api error|claude code returned an error result|subprocess stderr):", JS_S, "*(?:400", JS_S, "+)?)*",
+        r"claude code(?: \d[\w.+-]*)? does not support this model\b",
+    ])
+}
+
+/// `CONTEXT_OVERFLOW_SIGNALS` (flag `m`).
+pub fn context_overflow_signals() -> Vec<str> {
+    let out: Vec<str> = []
+    for phrase in move overflow_phrases() {
+        out.push(rx_cat([
+            "(?:", JS_BOL, JS_S, "*(?:(?:error|api error|claude code returned an error result|subprocess stderr):", JS_S, "*)*|\"message\"", JS_S, "*:", JS_S, "*\")",
+            phrase,
+        ]))
+    }
+    out
+}
+
+/// Whether any `CONTEXT_OVERFLOW_SIGNALS` pattern matches `lower`.
+pub fn is_context_overflow(lower: str) -> bool {
+    for p in context_overflow_signals() {
+        if rx_test(p, M, lower) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn classified(status: u16, t: str, message: str) -> ClassifiedError {
+    ClassifiedError { status, r#type: t.clone(), message: message.clone() }
+}
+
+priv const AUTH_EXPIRED_MESSAGE: str = "Claude authentication expired or invalid. Run 'claude login' in your terminal to re-authenticate, then restart the proxy."
+
+/// `classifyError(errMsg, model)`.
+pub fn classify_error(err_msg: str, model: Option<str>) -> ClassifiedError {
+    let lower = js_lower(err_msg)
+
+    if lower.contains("oauth token has expired") || lower.contains("oauth access token has expired") || lower.contains("not logged in") {
+        return classified(401, "authentication_error", "Claude OAuth token has expired and could not be refreshed automatically. Run 'claude login' in your terminal to re-authenticate.")
+    }
+
+    if rx_test(subscription_access_disabled(), M, lower) {
+        return classified(402, "billing_error", "This account's organization has disabled Claude subscription access for Claude Code. Ask the organization admin to re-enable it, or serve this request from an API-key profile — an identical retry on this account fails the same way.")
+    }
+
+    if rx_test(HTTP_401, PLAIN, lower) || lower.contains("authentication") || lower.contains("invalid auth") || lower.contains("credentials") {
+        return classified(401, "authentication_error", AUTH_EXPIRED_MESSAGE)
+    }
+
+    if rx_test(reached_your_tier_limit(), M, lower) {
+        return classified(429, "rate_limit_error", "Claude reported a model usage limit. Switch to another model or manage usage credits.")
+    }
+
+    if rx_test(HTTP_429, PLAIN, lower) || lower.contains("rate limit") || lower.contains("too many requests") || rx_test(HIT_YOUR_LIMIT, PLAIN, lower) || rx_test(hit_your_spend_limit(), M, lower) || lower.contains("usage limit reached") || rx_test(out_of_usage_credits(), PLAIN, lower) {
+        let hint = if lower.contains("1m") || lower.contains("context") { extended_context_hint(model) } else { "" }
+        return classified(429, "rate_limit_error", "Claude Max rate limit reached. Wait a moment and try again.$hint")
+    }
+
+    let billing = false
+    for (p, f) in billing_signals() {
+        if !billing && rx_test(p, f, lower) {
+            billing = true
+        }
+    }
+    if billing {
+        if extra_usage_refusal(err_msg) is .Some(extra) {
+            return classified(402, "billing_error", "Claude returned an Extra Usage refusal: \"$extra\"")
+        }
+        return classified(402, "billing_error", "Claude Max subscription issue. Check your subscription status at https://claude.ai/settings/subscription")
+    }
+
+    if is_context_overflow(lower) {
+        return classified(400, "invalid_request_error", "Prompt is too long for the model's context window. Compact or trim the conversation before retrying — an identical retry fails the same way.")
+    }
+
+    if rx_test(cli_model_unsupported(), PLAIN, lower) {
+        let trimmed = js_trim(err_msg)
+        return classified(400, "invalid_request_error", "$trimmed (Meridian: the Claude Code CLI it resolved is older than the requested model. Update that installation, or choose a newer one under Settings, Claude Code Executable. MERIDIAN_CLAUDE_PATH, when set, overrides that choice.)")
+    }
+
+    let head = before_stderr_marker(err_msg)
+    let stopped_signal = rx_group(r"process terminated by signal (SIGTERM|SIGKILL)\b", PLAIN, head, 1)
+    if lower.contains("exited with code") || lower.contains("process exited") || stopped_signal.is_some() {
+        let code = rx_group(r"exited with code (\d+)", PLAIN, err_msg, 1) ?? "unknown"
+        if code == "143" || code == "137" || stopped_signal.is_some() {
+            let reason = match stopped_signal {
+                .Some(sig) => "signal $sig",
+                .None => "exit code $code",
+            }
+            return classified(503, "api_error", "Service temporarily unavailable: the Claude Code process serving this request was stopped by a signal ($reason), as happens when Meridian restarts or the process is killed for memory. Retry the request.")
+        }
+        let has_stderr = lower.contains("subprocess stderr:")
+        let stderr_content = if has_stderr { js_trim(after_first(lower, "subprocess stderr:")) } else { "" }
+        if stderr_content.contains("authentication") || stderr_content.contains("401") || stderr_content.contains("oauth") {
+            return classified(401, "authentication_error", AUTH_EXPIRED_MESSAGE)
+        }
+        if code == "1" && !lower.contains("tool") && !lower.contains("mcp") {
+            let stderr_hint = if !stderr_content.is_empty() {
+                " Subprocess output: ${js_slice_prefix(stderr_content, 200)}"
+            } else {
+                " Run with CLAUDE_PROXY_DEBUG=1 for more detail."
+            }
+            return classified(401, "authentication_error", "Claude Code process exited (code 1). This is often an authentication issue — try 'claude login' and restart the proxy.$stderr_hint")
+        }
+        return classified(502, "api_error", "Claude Code process exited unexpectedly (code $code). Check proxy logs for details. If this persists, try 'claude login' to refresh authentication.")
+    }
+
+    if (lower.contains("timed out waiting for") && lower.contains(".lock")) || lower.contains("ownership backlog is full") || lower.contains("ownership capacity is full") || lower.contains("lifecycle queue capacity reached") || lower.contains("active lifecycle holder stalled") {
+        let reason = if lower.contains("ownership backlog is full") {
+            "the retirement backlog is full"
+        } else if lower.contains("ownership capacity is full") {
+            "the ownership capacity is full"
+        } else if lower.contains("lifecycle queue capacity reached") {
+            "the bookkeeping queue is full"
+        } else if lower.contains("active lifecycle holder stalled") {
+            "an active bookkeeping transaction has stalled"
+        } else {
+            "a bookkeeping lock is busy"
+        }
+        return classified(503, "overloaded_error", "Meridian's session bookkeeping is saturated: $reason. This is proxy load, not the request; retry shortly.")
+    }
+
+    if lower.contains("timeout") || lower.contains("timed out") {
+        return classified(504, "timeout_error", "Request timed out. The operation may have been too complex. Try a simpler request.")
+    }
+
+    if rx_test(HTTP_500, PLAIN, lower) || lower.contains("server error") || lower.contains("internal error") {
+        return classified(502, "api_error", "Claude API returned a server error. This is usually temporary — try again in a moment.")
+    }
+
+    if rx_test(HTTP_503, PLAIN, lower) || lower.contains("overloaded") {
+        return classified(503, "overloaded_error", "Claude is temporarily overloaded. Try again in a few seconds.")
+    }
+
+    let message = if err_msg.is_empty() { "Unknown error" } else { err_msg }
+    classified(500, "api_error", message)
+}
+
+/// `errMsg.split(/subprocess stderr:/i)[0]`.
+pub fn before_stderr_marker(err_msg: str) -> str {
+    match rx_find("subprocess stderr:", I, err_msg) {
+        .Some((from, _)) => err_msg[0..from].clone(),
+        .None => err_msg.clone(),
+    }
+}
+
+/// `s.split(sep)[1] ?? ""`: the text between the first and second `sep`.
+priv fn after_first(s: str, sep: str) -> str {
+    let at = s.find(sep) ?? s.len()
+    if at == s.len() {
+        return ""
+    }
+    let rest: view str = s[at + sep.len()..]
+    let end = rest.find(sep) ?? rest.len()
+    rest[0..end].clone()
+}
+
+/// `isExpiredTokenError(errMsg)`.
+pub fn is_expired_token_error(err_msg: str) -> bool {
+    let lower = js_lower(err_msg)
+    if lower.contains("oauth token has expired") || lower.contains("oauth access token has expired") || lower.contains("not logged in") {
+        return true
+    }
+    if lower.contains("invalid_token") || lower.contains("token_expired") {
+        return true
+    }
+    lower.contains("401") && (lower.contains("authentication") || lower.contains("unauthorized") || lower.contains("invalid"))
+}
+
+/// A thrown JavaScript value as the predicates below see it: an `Error`
+/// (they read its `message`) or anything else (they read `String(value)`).
+@derive(Eq, Show)
+pub enum Thrown {
+    Error { message: str }
+    Other { text: str }
+}
+
+/// `ResumeRefusal`.
+@derive(Copy, Eq, Show)
+pub enum ResumeRefusal {
+    Busy
+    Unresumable
+    MissingMessage
+}
+
+/// The wire spelling of a `ResumeRefusal`.
+pub fn ResumeRefusal.wire(r: ResumeRefusal) -> str {
+    match r {
+        .Busy => "busy",
+        .Unresumable => "unresumable",
+        .MissingMessage => "missing-message",
+    }
+}
+
+/// `classifyResumeRefusal(error, stderr)`.
+pub fn classify_resume_refusal(error: Thrown, stderr: Option<str>) -> Option<ResumeRefusal> {
+    if is_busy_session_error(error, stderr) {
+        return .Some(.Busy)
+    }
+    if stderr is .Some(s) && s.contains("No message found with message.uuid") {
+        return .Some(.MissingMessage)
+    }
+    let .Error { message } = error else { return .None }
+    if message.contains("No message found with message.uuid") {
+        return .Some(.MissingMessage)
+    }
+    if message.contains("No conversation found with session ID") || message.contains("No conversation found to continue") || message.contains("No conversations found to resume") {
+        return .Some(.Unresumable)
+    }
+    .None
+}
+
+/// `isBusySessionError(error, stderr)`.
+pub fn is_busy_session_error(error: Thrown, stderr: Option<str>) -> bool {
+    let needle = "is currently running as a background agent"
+    let msg = match error {
+        .Error { message } => message.clone(),
+        .Other { text } => text.clone(),
+    }
+    if msg.contains(needle) {
+        return true
+    }
+    if stderr is .Some(s) {
+        return s.contains(needle)
+    }
+    false
+}
+
+/// `isRateLimitError(errMsg)`.
+pub fn is_rate_limit_error(err_msg: str) -> bool {
+    let lower = js_lower(err_msg)
+    lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests")
+}
+
+/// `isAccountFailoverError(errorType)`.
+pub fn is_account_failover_error(error_type: Option<str>) -> bool {
+    let .Some(t) = error_type else { return false }
+    t == "rate_limit_error" || t == "billing_error"
+}
+
+/// `isQuotaRefusal(errorType)`.
+pub fn is_quota_refusal(error_type: Option<str>) -> bool {
+    error_type == .Some("rate_limit_error")
+}
+
+/// `isExtraUsageRequiredError(errMsg)`.
+pub fn is_extra_usage_required_error(err_msg: str) -> bool {
+    let lower = js_lower(err_msg)
+    (lower.contains("extra usage") && lower.contains("1m")) || lower.contains("out of extra usage")
+}

@@ -1,0 +1,173 @@
+namespace blood_meridian.server
+
+// Route-level tests: each pins what a live upstream (meridian-v1.101.0, node
+// dist/cli.js) answered to the same request.
+
+priv fn test_ctx() -> Context {
+    Context {
+        host: "127.0.0.1",
+        port: 47811,
+        version: "1.101.0",
+        backend: "claude",
+        api_key: .None,
+        passthrough: false,
+        silent: false,
+        cache_keepalive_client: false,
+        disable_1m_context: false,
+        loopback_bound: true,
+        build_json: "{}",
+        started_ms: 0,
+    }
+}
+
+priv fn test_state() -> State {
+    State { sdk: Semaphore.new(10), shutdown: Shutdown.new(30_000, false) }
+}
+
+priv fn get(path: str) -> Incoming {
+    Incoming { method: "GET", raw_path: path.clone(), query: "", headers: [], body: [] }
+}
+
+test "paths normalise and decode like new URL and Hono" {
+    assert url_pathname("/a/../livez") == "/livez"
+    assert url_pathname("/a/./b/") == "/a/b/"
+    assert url_pathname("/..") == "/"
+    assert decode_path("/%6civez") == "/livez"
+    assert decode_path("/a%2Fb") == "/a%2Fb"
+    assert decode_path("/bad%zz") == "/bad%zz"
+}
+
+test "bind addresses" {
+    assert bind_address("127.0.0.1") == .Some(http.LOOPBACK)
+    assert bind_address("localhost") == .Some(http.LOOPBACK)
+    assert bind_address("0.0.0.0") == .Some(http.ANY_ADDR)
+    assert bind_address("10.1.2.3") == .Some(0x0A010203)
+    assert bind_address("256.0.0.1").is_none()
+    assert bind_address("example.com").is_none()
+    assert is_loopback_addr(0x7F000002)
+}
+
+test "catch-all 404 names the method and pathname, and logs the URL" {
+    let st = test_state()
+    let req = Incoming { method: "POST", raw_path: "/nope", query: "x=1", headers: [], body: [] }
+    let a = route_request(test_ctx(), mut st, req, 0)
+    assert a.reply.status == 404
+    assert a.reply.body == "{\"error\":{\"type\":\"not_found\",\"message\":\"Endpoint not supported: POST /nope\"}}"
+    assert a.logs == ["[PROXY] UNHANDLED POST http://127.0.0.1:47811/nope?x=1"]
+    assert a.reply.header("access-control-allow-origin") == .Some("*")
+}
+
+test "OPTIONS is answered before auth on any path" {
+    let st = test_state()
+    let ctx = Context { api_key: .Some("k"), ..test_ctx() }
+    let req = Incoming { method: "OPTIONS", raw_path: "/v1/messages", query: "", headers: [], body: [] }
+    assert route_request(ctx, mut st, req, 0).reply.status == 204
+}
+
+test "the API key gates API routes but not /health" {
+    let st = test_state()
+    let ctx = Context { api_key: .Some("k"), ..test_ctx() }
+    let denied = route_request(ctx, mut st, get("/v1/models"), 0)
+    assert denied.reply.status == 401
+    assert denied.reply.body == "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"Invalid or missing API key\"}}"
+    let bearer = Incoming { method: "GET", raw_path: "/v1/nope", query: "", headers: [("authorization", "Bearer k")], body: [] }
+    assert route_request(ctx, mut st, bearer, 0).reply.status == 404
+    assert route_request(ctx, mut st, get("/health"), 0).reply.status == 200
+    assert safe_compare("abc", "abc")
+    assert !safe_compare("abc", "abd")
+}
+
+test "drain: start, held view in /inflight, refusals and end" {
+    let st = test_state()
+    let ctx = test_ctx()
+    let start = Incoming { method: "POST", raw_path: "/drain", query: "", headers: [], body: std.bytes.of_str("{\"holdMs\":2000,\"timeoutMs\":20000}") }
+    let a = route_request(ctx, mut st, start, 0)
+    assert a.reply.status == 200
+    assert a.reply.body == "{\"started\":true,\"drain\":{\"active\":true,\"startedAt\":\"1970-01-01T00:00:00.000Z\",\"endsAt\":\"1970-01-01T00:00:20.000Z\",\"holdMs\":2000,\"held\":0,\"admittedAtCap\":0,\"lastEnded\":null}}"
+    assert a.logs == ["[PROXY] drain started: new requests held up to 2000ms each, ends by 1970-01-01T00:00:20.000Z"]
+    assert a.reply.headers[0] == ("access-control-allow-origin", "*")
+    assert a.reply.header("cache-control") == .Some("no-store")
+    let again = Incoming { method: "POST", raw_path: "/drain", query: "", headers: [], body: [] }
+    assert route_request(ctx, mut st, again, 1).reply.body.starts_with("{\"started\":false,")
+    let origin = Incoming { method: "POST", raw_path: "/drain", query: "", headers: [("origin", "http://x")], body: [] }
+    assert route_request(ctx, mut st, origin, 1).reply.status == 403
+    let inflight = route_request(ctx, mut st, get("/inflight"), 1000)
+    assert inflight.reply.body.contains("\"draining\":true,\"drain\":{\"active\":true")
+    let end = Incoming { method: "DELETE", raw_path: "/drain", query: "", headers: [], body: [] }
+    let e = route_request(ctx, mut st, end, 2000)
+    assert e.reply.body.starts_with("{\"ended\":true,\"drain\":{\"active\":false,")
+    assert e.logs == ["[PROXY] drain ended (cancelled); 0 held request(s) released, 0 admitted earlier at the hold cap"]
+}
+
+test "drain bodies are bounded and validated" {
+    let st = test_state()
+    let ctx = test_ctx()
+    let big = Incoming { method: "POST", raw_path: "/drain", query: "", headers: [("content-length", "2000")], body: [] }
+    let a = route_request(ctx, mut st, big, 0)
+    assert a.reply.status == 413
+    assert a.reply.body == "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Drain options body exceeds 1024 bytes\"}}"
+    let bad = Incoming { method: "POST", raw_path: "/drain", query: "", headers: [], body: std.bytes.of_str("{nope") }
+    assert route_request(ctx, mut st, bad, 0).reply.body == "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"body must be JSON\"}}"
+}
+
+test "loopback-only routes refuse forwarded requests and wildcard listeners" {
+    let st = test_state()
+    let fwd = Incoming { method: "GET", raw_path: "/inflight", query: "", headers: [("x-forwarded-for", "1.2.3.4")], body: [] }
+    let a = route_request(test_ctx(), mut st, fwd, 0)
+    assert a.reply.status == 403
+    assert a.reply.body == "{\"error\":{\"type\":\"forbidden\",\"message\":\"/inflight is answered only to loopback clients\"}}"
+    let wide = Context { loopback_bound: false, ..test_ctx() }
+    assert route_request(wide, mut st, get("/inflight"), 0).reply.status == 403
+}
+
+test "draining refuses generation with the drain 503 in each route's envelope" {
+    let st = test_state()
+    st.begin_drain(0)
+    let msg = Incoming { method: "POST", raw_path: "/v1/messages", query: "", headers: [], body: [] }
+    let a = route_request(test_ctx(), mut st, msg, 0)
+    assert a.reply.status == 503
+    assert a.reply.header("x-meridian-draining") == .Some("1")
+    assert a.reply.header("retry-after") == .Some("5")
+    assert a.reply.body == "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Meridian is shutting down and is not accepting new requests. Retry against another instance.\"}}"
+    let resp = Incoming { method: "POST", raw_path: "/v1/responses", query: "", headers: [], body: [] }
+    assert route_request(test_ctx(), mut st, resp, 0).reply.body == "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"Meridian is shutting down and is not accepting new requests. Retry against another instance.\",\"code\":null}}"
+    let health = route_request(test_ctx(), mut st, get("/health"), 0)
+    assert health.reply.status == 503
+}
+
+test "unported routes answer 501 naming their plan task" {
+    let st = test_state()
+    let a = route_request(test_ctx(), mut st, get("/telemetry"), 0)
+    assert a.reply.status == 501
+    assert a.reply.body.contains("TODO: plan task P7")
+}
+
+test "session cancel reaches live turns" {
+    let st = test_state()
+    let id = st.turns.begin(mut st.inflight, mut st.tree, 1, "req-1", .Some("abc"), .None, .Claude, 0)
+    let req = Incoming { method: "POST", raw_path: "/v1/sessions/abc/cancel", query: "", headers: [], body: [] }
+    let a = route_request(test_ctx(), mut st, req, 0)
+    assert a.reply.body == "{\"session\":\"abc\",\"cancelled\":{\"sessions\":1,\"requests\":1},\"requestIds\":[\"req-1\"]}"
+    assert st.turns.is_aborted(id)
+}
+
+test "lifecycle step: a signal drains, ends a restart drain, then stops when idle" {
+    let st = test_state()
+    st.hold.start(DrainOptions {}, 0)
+    st.signals.push("SIGTERM")
+    let effects = lifecycle_step(mut st, 10)
+    assert effects.contains(Effect.Stdout { line: "\n[meridian] Received SIGTERM, shutting down gracefully..." })
+    assert effects.contains(Effect.Stderr { line: "[PROXY] drain ended (shutdown); 0 held request(s) released, 0 admitted earlier at the hold cap" })
+    assert effects.contains(Effect.Stop { code: 0 })
+    assert st.draining
+    assert st.exit_code == .Some(0)
+}
+
+test "startup and port-in-use lines" {
+    let pins = blood_meridian.config.ModelPins { fable: "f", opus: "o", sonnet: "s", haiku: "h" }
+    let lines = startup_lines("127.0.0.1", 3456, pins, .None)
+    assert lines[0] == "Meridian running at http://127.0.0.1:3456"
+    assert lines[2] == "Model pins: fable=f opus=o sonnet=s haiku=h"
+    assert lines[5] == "  ANTHROPIC_API_KEY=x ANTHROPIC_BASE_URL=http://127.0.0.1:3456"
+    assert port_in_use_lines(9)[3] == "  Kill it with: kill $$(lsof -ti :9)"
+}

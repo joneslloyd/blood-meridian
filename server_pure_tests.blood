@@ -1,0 +1,314 @@
+namespace blood_meridian.server
+
+// Unit tests for the pure server modules. Each names the upstream test it
+// ports (upstream/src/__tests__/...), or the live upstream behaviour it pins.
+
+// probes.test / probes behaviour seen on a live upstream at meridian-v1.101.0.
+test "livez is a bare ok, verbose lists the verdict" {
+    assert render_probe(.Livez, liveness_report(), false) == "ok\n"
+    assert render_probe(.Livez, liveness_report(), true) == "livez check passed\n"
+}
+
+test "readyz names the failed checks, verbose lists every check" {
+    let r = readiness_report(ReadinessInput { profile_count: 0, claude_executable_resolved: true })
+    assert !r.ok
+    assert render_probe(.Readyz, r, false) == "[-]profiles failed: no profiles configured\nreadyz check failed\n"
+    let r2 = readiness_report(ReadinessInput { profile_count: 0, claude_executable_resolved: true })
+    assert render_probe(.Readyz, r2, true) == "[-]profiles failed: no profiles configured\n[+]claude-executable ok\n[+]upstream-claude ok\nreadyz check failed\n"
+}
+
+test "readyz drops the Claude checks for a ChatGPT-only instance" {
+    let r = readiness_report(ReadinessInput { profile_count: 0, claude_executable_resolved: false, chatgpt_accounts: .Some(2) })
+    assert r.ok
+    assert r.checks.len() == 1
+    let r2 = readiness_report(ReadinessInput { profile_count: 1, claude_executable_resolved: false, claude_unreachable: .Some("down") })
+    assert render_probe(.Readyz, r2, false) == "[-]claude-executable failed: no Claude executable resolved (set MERIDIAN_CLAUDE_PATH or install @anthropic-ai/claude-code)\n[-]upstream-claude failed: down\nreadyz check failed\n"
+}
+
+// inflight.test.ts: "counts each request once by state", "oldestStartedAt", "isLoopbackPeer".
+test "inflight counts each request once and reports the oldest" {
+    let r = InflightRegistry.new()
+    let a = r.begin(.Claude, 1000)
+    let b = r.begin(.Claude, 500)
+    let c = r.begin(.Chatgpt, 2000)
+    r.set_stream(a, true)
+    r.enter_queue(c)
+    let s = r.snapshot([InflightUpstream.Claude], 3000)
+    assert s.total == 3
+    assert s.oldest_started_at_ms == .Some(500)
+    assert s.upstreams.len() == 2
+    assert s.upstreams[0].1 == InflightCounts { streams: 1, requests: 1, queued: 0 }
+    assert s.upstreams[1].1 == InflightCounts { streams: 0, requests: 0, queued: 1 }
+    r.leave_queue(c)
+    r.end(b)
+    r.end(b)
+    assert r.size() == 2
+}
+
+test "inflight JSON matches upstream's shape" {
+    let r = InflightRegistry.new()
+    let s = r.snapshot([InflightUpstream.Claude], 0)
+    assert s.json_members() == "{\"scope\":\"client-http\",\"at\":\"1970-01-01T00:00:00.000Z\",\"total\":0,\"oldestStartedAt\":null,\"upstreams\":{\"claude\":{\"streams\":0,\"requests\":0,\"queued\":0}}"
+}
+
+test "loopback peers, never through a proxy" {
+    assert is_loopback_peer(.Some("127.0.0.1"), false)
+    assert is_loopback_peer(.Some("::ffff:127.1.2.3"), false)
+    assert is_loopback_peer(.Some("::1"), false)
+    assert !is_loopback_peer(.Some("127.0.0.1"), true)
+    assert !is_loopback_peer(.Some("10.0.0.1"), false)
+    assert !is_loopback_peer(.Some("127.0.0.1234"), false)
+    assert !is_loopback_peer(.None, false)
+}
+
+// drain.test.ts: parseDrainOptions bounds and defaults.
+test "drain options: defaults, bounds and messages" {
+    assert parse_drain_options(.None) == .Ok(DrainOptions {})
+    let v = std.json.Doc.parse("{\"holdMs\":5000}") ?? std.json.Doc.parse("null") ?? return
+    assert parse_drain_options(.Some(v.to_value())) == .Ok(DrainOptions { hold_ms: 5000 })
+    let bad = std.json.Doc.parse("{\"holdMs\":10}") ?? return
+    assert parse_drain_options(.Some(bad.to_value())) == .Err("holdMs must be an integer from 1000 to 240000")
+    let frac = std.json.Doc.parse("{\"timeoutMs\":10000.5}") ?? return
+    assert parse_drain_options(.Some(frac.to_value())) == .Err("timeoutMs must be an integer from 10000 to 3600000")
+    let arr = std.json.Doc.parse("[1]") ?? return
+    assert parse_drain_options(.Some(arr.to_value())) == .Err("body must be a JSON object")
+    let str_v = std.json.Doc.parse("{\"holdMs\":\"5000\"}") ?? return
+    assert parse_drain_options(.Some(str_v.to_value())) == .Err("holdMs must be an integer from 1000 to 240000")
+}
+
+// drain.test.ts: "holds new requests until DELETE", "caps each hold", "times out".
+test "admission hold releases on end, cap and timeout" {
+    let h = AdmissionHold.new()
+    assert !h.reserve(1, false, 0)
+    let snap = h.start(DrainOptions { hold_ms: 1000, timeout_ms: 10_000 }, 0)
+    assert snap.active
+    assert h.reserve(2, false, 0)
+    assert h.reserve(3, false, 500)
+    assert !h.reserve(4, true, 500)
+    assert h.tick(999).len() == 0
+    let capped = h.tick(1000)
+    assert capped == [(2, AdmissionResolution.Cap)]
+    assert h.snapshot().admitted_at_cap == 1
+    assert h.cancel(3)
+    assert h.reserve(5, false, 2000)
+    let ended = h.end(.Cancelled, 2500)
+    assert ended.ended
+    assert ended.released == [(5, AdmissionResolution.Released)]
+    assert !h.end(.Cancelled, 2600).ended
+    h.start(DrainOptions { hold_ms: 1000, timeout_ms: 10_000 }, 3000)
+    assert h.reserve(6, false, 3000)
+    let timed = h.end(.Shutdown, 3100)
+    assert timed.released == [(6, AdmissionResolution.Shutdown)]
+    assert h.snapshot().last_ended == .Some(DrainEnded { at_ms: 3100, reason: .Shutdown })
+}
+
+test "admission hold fails open at its capacity" {
+    let h = AdmissionHold.new()
+    h.start(DrainOptions {}, 0)
+    for i in 0..MAX_HELD_REQUESTS {
+        assert h.reserve(i, false, 0)
+    }
+    assert !h.reserve(999, false, 0)
+}
+
+test "drain snapshot JSON" {
+    let h = AdmissionHold.new()
+    assert h.snapshot().json() == "{\"active\":false,\"startedAt\":null,\"endsAt\":null,\"holdMs\":null,\"held\":0,\"admittedAtCap\":0,\"lastEnded\":null}"
+    h.start(DrainOptions {}, 0)
+    assert h.snapshot().json() == "{\"active\":true,\"startedAt\":\"1970-01-01T00:00:00.000Z\",\"endsAt\":\"1970-01-01T00:10:00.000Z\",\"holdMs\":60000,\"held\":0,\"admittedAtCap\":0,\"lastEnded\":null}"
+}
+
+// concurrency.test.ts: "FIFO", "cancelled waiter", "setLimit raise/lower", "tryAcquire reserve".
+test "semaphore is FIFO and cancellable" {
+    let s = Semaphore.new(2)
+    assert s.acquire(1)
+    assert s.acquire(2)
+    assert !s.acquire(3)
+    assert !s.acquire(4)
+    assert s.cancel(3)
+    assert s.release() == [4]
+    assert s.release().len() == 0
+    assert s.active == 1
+}
+
+test "semaphore limit changes never revoke a lease" {
+    let s = Semaphore.new(1)
+    assert s.acquire(1)
+    assert !s.acquire(2)
+    assert !s.acquire(3)
+    assert s.set_limit(3) == [2, 3]
+    assert s.set_limit(1).len() == 0
+    assert s.active == 3
+    assert s.release().len() == 0
+    assert s.release().len() == 0
+    assert !s.try_acquire(0)
+    assert s.release().len() == 0
+    assert s.try_acquire(0)
+}
+
+test "tryAcquire leaves the reserve free and never jumps the queue" {
+    let s = Semaphore.new(3)
+    assert s.try_acquire(1)
+    assert s.try_acquire(1)
+    assert !s.try_acquire(1)
+    s.release()
+    s.release()
+    assert s.acquire(1)
+    assert s.acquire(2)
+    assert s.acquire(3)
+    assert !s.acquire(4)
+    s.release()
+    assert s.active == 3
+    s.release()
+    assert !s.try_acquire(0) || s.waiters.is_empty()
+}
+
+// session-tree.test.ts: subtree walk, cycles, self-link, stats.
+test "session tree cancels a subtree nearest first" {
+    let t = SessionTree.new()
+    let p = t.register("r1", "parent", .None)
+    t.register("r2", "child", .Some("parent"))
+    t.register("r3", "grandchild", .Some("child"))
+    t.register("r4", "other", .None)
+    let c = t.cancel_subtree("parent")
+    assert c.keys == ["parent", "child", "grandchild"]
+    assert c.request_ids == ["r1", "r2", "r3"]
+    assert t.stats().propagations == 1
+    assert t.stats().cancelled_descendants == 2
+    t.release(p)
+    assert t.stats().tracked == 3
+    assert t.cancel_subtree("nobody").request_ids.len() == 0
+}
+
+test "session tree survives cycles and ignores self links" {
+    let t = SessionTree.new()
+    t.register("a", "A", .Some("B"))
+    t.register("b", "B", .Some("A"))
+    t.register("s", "S", .Some("S"))
+    let c = t.cancel_descendants("A")
+    assert c.request_ids == ["b", "a"]
+    assert t.cancel_descendants("S").request_ids.len() == 0
+    assert t.stats().linked == 3
+    assert truncate_session_key("abcdefghij", 8) == "abcdefgh…"
+    assert truncate_session_key("abc", 8) == "abc"
+}
+
+// Hono cors() defaults, observed on a live upstream.
+test "cors preflight echoes trimmed request headers" {
+    let r = cors_preflight(.Some("x-api-key , content-type"))
+    assert r.status == 204
+    assert r.header("access-control-allow-headers") == .Some("x-api-key,content-type")
+    assert r.header("vary") == .Some("Access-Control-Request-Headers")
+    assert r.header("access-control-allow-methods") == .Some("GET,HEAD,PUT,POST,DELETE,PATCH,QUERY")
+    let bare = cors_preflight(.None)
+    assert bare.header("vary").is_none()
+    assert with_cors(Reply.json(200, "{}")).headers[0] == ("access-control-allow-origin", "*")
+}
+
+test "routes match like Hono" {
+    assert match_route("GET", "/health").def.route == .Health
+    assert match_route("HEAD", "/livez").def.route == .Livez
+    assert match_route("PUT", "/livez").def.route == .NotFound
+    assert match_route("GET", "/livez/").def.route == .NotFound
+    assert match_route("GET", "/antigravity").def.route == .Antigravity
+    assert match_route("DELETE", "/antigravity/v1/x").def.route == .Antigravity
+    let m = match_route("POST", "/v1/sessions/abc/cancel")
+    assert m.def.route == .SessionCancel
+    assert m.params == ["abc"]
+    assert match_route("POST", "/v1/sessions//cancel").def.route == .NotFound
+    assert match_route("GET", "/v1/sessions/recover").def.route == .SessionsRecover
+    assert match_route("GET", "/v1/sessions/k/recover").def.route == .SessionRecover
+    assert match_route("GET", "/telemetry").def.route == .TelemetryDashboard
+    assert match_route("GET", "/telemetry/").def.route == .NotFound
+}
+
+test "auth gates follow app.use order" {
+    assert auth_gate("GET", "/health") == .Open
+    assert auth_gate("GET", "/") == .Open
+    assert auth_gate("GET", "/v1/models") == .Api
+    assert auth_gate("GET", "/v1/usage/quota/all") == .AdminApi
+    assert auth_gate("POST", "/v1/usage/quota/reset") == .AdminApi
+    assert auth_gate("GET", "/v1/usage/quota") == .Api
+    assert auth_gate("GET", "/telemetry/summary") == .AdminPage
+    assert auth_gate("GET", "/build-status") == .AdminApi
+    assert auth_gate("GET", "/inflight") == .Open
+    assert auth_gate("POST", "/drain") == .Api
+    assert auth_gate("GET", "/antigravity") == .Api
+    assert auth_gate("GET", "/messagesx") == .Open
+}
+
+test "model request paths and generation submissions" {
+    assert is_model_request_path("/v1/messages")
+    assert is_model_request_path("/v1/messages?beta=true")
+    assert is_model_request_path("/v1/responses/abc")
+    assert !is_model_request_path("/messages")
+    assert !is_model_request_path("/v1/messagesx")
+    assert is_generation_submission("POST", "/messages")
+    assert !is_generation_submission("GET", "/v1/messages")
+}
+
+// health: every branch, against bodies captured from a live upstream.
+test "health branches and field order" {
+    let base = HealthFacts {
+        draining: false,
+        version: "1.101.0",
+        backend: "claude",
+        upstream_json: "{\"claude\":{}}",
+        auth: .Unknown,
+        build_json: "{\"version\":\"1.101.0\"}",
+        passthrough: false,
+    }
+    let d = health_reply(HealthFacts { draining: true, ..base.clone() })
+    assert d == (503, "{\"status\":\"draining\",\"version\":\"1.101.0\",\"backend\":\"claude\",\"upstream\":{\"claude\":{}},\"message\":\"Meridian is shutting down; route new requests to another instance.\"}")
+    assert health_reply(base.clone()) == (200, "{\"status\":\"degraded\",\"version\":\"1.101.0\",\"backend\":\"claude\",\"upstream\":{\"claude\":{}},\"build\":{\"version\":\"1.101.0\"},\"error\":\"Could not verify auth status\",\"mode\":\"internal\"}")
+    assert health_reply(HealthFacts { auth: .LoggedOut, ..base.clone() }).0 == 503
+    let ok = health_reply(HealthFacts { auth: .LoggedIn { members: ",\"subscriptionType\":\"max\"" }, hostname: .Some("h"), claude_executable: .Some(ExecutableInfo { path: "/c", source: "env" }), ..base.clone() })
+    assert ok == (200, "{\"status\":\"healthy\",\"version\":\"1.101.0\",\"backend\":\"claude\",\"hostname\":\"h\",\"upstream\":{\"claude\":{}},\"build\":{\"version\":\"1.101.0\"},\"auth\":{\"loggedIn\":true,\"subscriptionType\":\"max\"},\"mode\":\"internal\",\"claudeExecutable\":{\"path\":\"/c\",\"source\":\"env\"},\"plugin\":{\"opencode\":\"not-configured\",\"pi\":\"not-configured\"}}")
+    let boot = health_reply(HealthFacts { boot_identity_problem: .Some("{}"), ..base })
+    assert boot.0 == 503
+}
+
+// graceful-shutdown.test.ts / bin/cli.ts: first signal drains, second exits 130.
+test "shutdown drains, then stops when idle or at the deadline" {
+    let s = Shutdown.new(30_000, false)
+    assert s.on_tick(0, 5).len() == 0
+    let first = s.on_signal("SIGTERM", 1000)
+    assert first == [Effect.Stdout { line: "\n[meridian] Received SIGTERM, shutting down gracefully..." }, Effect.BeginDrain]
+    assert s.on_tick(2000, 1).len() == 0
+    assert s.on_tick(3000, 0) == [Effect.Stop { code: 0 }]
+    let t = Shutdown.new(1000, false)
+    t.on_signal("SIGINT", 0)
+    let late = t.on_tick(1000, 2)
+    assert late == [Effect.Stderr { line: "[PROXY] Grace period elapsed with 2 request(s) still in flight after 1000ms; forcing remaining HTTP connections closed." }, Effect.Stop { code: 0 }]
+    let again = t.on_signal("SIGINT", 1100)
+    assert again == [Effect.Stdout { line: "\n[meridian] Received SIGINT again, exiting immediately." }, Effect.ExitNow { code: 130 }]
+}
+
+// socket-activation idle exit (server.ts:15112).
+test "idle exit polls and fires once" {
+    assert IdleExit.new(.None, 0, false).is_none()
+    let .Some(i) = IdleExit.new(.Some(2), 0, false) else { return }
+    assert i.poll_ms == 500
+    assert i.on_tick(400, 0).len() == 0
+    assert i.on_tick(500, 1).len() == 0
+    assert i.on_tick(1000, 0).len() == 0
+    let fired = i.on_tick(3000, 0)
+    assert fired == [Effect.Stdout { line: "[PROXY] idle 2s reached — exiting (socket activation restarts on demand)" }, Effect.BeginDrain]
+    assert i.on_tick(9000, 0).len() == 0
+}
+
+test "abort registry latches the first cause" {
+    let r = blood_meridian.errors.AbortRegistry.new(100)
+    assert r.snapshot(200).cause == .None
+    r.set_cause(.SubtreeCancel)
+    r.set_cause(.ClientAbort)
+    r.abort()
+    let s = r.snapshot(350)
+    assert s.cause == .SubtreeCancel
+    assert s.elapsed_ms == .Some(250)
+    let u = blood_meridian.errors.AbortRegistry.new(0)
+    u.abort()
+    assert u.snapshot(0).cause == .UnknownAbort
+    assert blood_meridian.errors.is_client_stop(.StreamCancel)
+    assert !blood_meridian.errors.is_client_stop(.SubtreeCancel)
+}

@@ -1,0 +1,221 @@
+namespace blood_meridian.errors
+
+// Port of upstream/src/proxy/retryAfter.ts: the wait every 429, 503 and 529
+// carries, as a `Retry-After` header and a `retry_after` body field.
+
+/// `OVERLOADED_RETRY_AFTER_SECONDS`.
+pub const OVERLOADED_RETRY_AFTER_SECONDS: u64 = 5
+/// `RATE_LIMIT_DEFAULT_RETRY_AFTER_SECONDS`.
+pub const RATE_LIMIT_DEFAULT_RETRY_AFTER_SECONDS: u64 = 60
+/// `RETRY_AFTER_MIN_SECONDS`.
+pub const RETRY_AFTER_MIN_SECONDS: u64 = 1
+/// `RETRY_AFTER_MAX_SECONDS`.
+pub const RETRY_AFTER_MAX_SECONDS: u64 = 86400
+
+/// Whether `status` carries a `Retry-After` (`RETRYABLE_STATUSES`).
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 429 || status == 503 || status == 529
+}
+
+/// `parseRetryAfterMs(raw, now)`: milliseconds, or `.None` when absent or
+/// unparseable. `Number(raw)` first, then an HTTP-date.
+pub fn parse_retry_after_ms(raw: Option<str>, now_ms: i64) -> Option<f64> {
+    let .Some(text) = raw else { return .None }
+    if text.is_empty() {
+        return .None
+    }
+    if blood_meridian.config.js_number(text) is .Some(seconds) {
+        if seconds == seconds && seconds - seconds == 0.0 {
+            return .Some(max_f64(0.0, seconds * 1000.0))
+        }
+    }
+    let .Some(at) = parse_http_date_ms(text) else { return .None }
+    .Some(max_f64(0.0, (at - now_ms).to_f64()))
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// `extractRetryAfterSeconds(errMsg)`.
+pub fn extract_retry_after_seconds(err_msg: Option<str>) -> Option<u64> {
+    let .Some(msg) = err_msg else { return .None }
+    if msg.is_empty() {
+        return .None
+    }
+    let digits = rx_group("retry[-_ ]?after\"?${JS_S}*[:=]${JS_S}*\"?(\\d+)", RxFlags { ignore_case: true }, msg, 1)
+    digits.map { move d => js_digits_number(d) }
+}
+
+/// `RetryAfterInput`.
+@derive(Eq, Show)
+pub struct RetryAfterInput {
+    pub status: u16
+    pub upstream_retry_after: Option<str> = .None
+    pub error_message: Option<str> = .None
+    pub reset_at_ms: Option<i64> = .None
+    pub now_ms: i64
+}
+
+/// `retryAfterSeconds(input)`.
+pub fn retry_after_seconds(input: RetryAfterInput) -> Option<u64> {
+    if !is_retryable_status(input.status) {
+        return .None
+    }
+    if parse_retry_after_ms(input.upstream_retry_after, input.now_ms) is .Some(ms) {
+        return .Some(clamp_seconds_f64(ceil_f64(ms / 1000.0)))
+    }
+    if extract_retry_after_seconds(input.error_message) is .Some(s) {
+        return .Some(clamp_seconds(s))
+    }
+    if input.reset_at_ms is .Some(reset) && reset > input.now_ms {
+        let delta = (reset - input.now_ms).to_u64()
+        return .Some(clamp_seconds((delta + 999) / 1000))
+    }
+    if input.status == 429 { .Some(RATE_LIMIT_DEFAULT_RETRY_AFTER_SECONDS) } else { .Some(OVERLOADED_RETRY_AFTER_SECONDS) }
+}
+
+priv fn ceil_f64(x: f64) -> f64 {
+    let t = x.to_i64().to_f64()
+    if t < x { t + 1.0 } else { t }
+}
+
+priv fn clamp_seconds(s: u64) -> u64 {
+    if s < RETRY_AFTER_MIN_SECONDS {
+        return RETRY_AFTER_MIN_SECONDS
+    }
+    if s > RETRY_AFTER_MAX_SECONDS {
+        return RETRY_AFTER_MAX_SECONDS
+    }
+    s
+}
+
+/// `clamp(seconds)` for a float: non-finite becomes the rate-limit default.
+priv fn clamp_seconds_f64(s: f64) -> u64 {
+    if s != s || s > 1.0e300 || s < -1.0e300 {
+        return RATE_LIMIT_DEFAULT_RETRY_AFTER_SECONDS
+    }
+    if s < 1.0 {
+        return RETRY_AFTER_MIN_SECONDS
+    }
+    if s > RETRY_AFTER_MAX_SECONDS.to_f64() {
+        return RETRY_AFTER_MAX_SECONDS
+    }
+    (s + 0.5).to_u64()
+}
+
+/// `retryAfterHeaders(seconds)` as header pairs.
+pub fn retry_after_headers(seconds: Option<u64>) -> Vec<(str, str)> {
+    match seconds {
+        .Some(s) => [("Retry-After", "$s")],
+        .None => [],
+    }
+}
+
+/// `retryAfterBodyFields(seconds)` as the JSON members to append inside an
+/// error object, with a leading comma: `,"retry_after":30`, or `""`.
+pub fn retry_after_body_fields(seconds: Option<u64>) -> str {
+    match seconds {
+        .Some(s) => ",\"retry_after\":$s",
+        .None => "",
+    }
+}
+
+/// `Date.parse` for the HTTP-date forms of RFC 9110 that a `Retry-After`
+/// carries: IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) and RFC 3339
+/// timestamps. V8 accepts further free-form dates that no server sends here.
+pub fn parse_http_date_ms(s: str) -> Option<i64> {
+    let t = js_trim(s)
+    if parse_imf_fixdate(t) is .Some(ms) {
+        return .Some(ms)
+    }
+    let ts = try {
+        Option.Some(std.time.parse_rfc3339(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(stamp) = ts else { return .None }
+    .Some(floor_div(stamp.ns, 1_000_000))
+}
+
+priv fn parse_imf_fixdate(s: str) -> Option<i64> {
+    // `Day, DD Mon YYYY HH:MM:SS GMT`
+    let parts = s.split(" ")
+    if parts.len() != 6 || !parts[0].ends_with(",") || parts[5] != "GMT" {
+        return .None
+    }
+    let day = std.num.parse_u64(parts[1]) ?? 0
+    let month = month_index(parts[2]) ?? 0
+    let year = std.num.parse_u64(parts[3]) ?? 0
+    let hms = parts[4].split(":")
+    if day == 0 || month == 0 || year == 0 || hms.len() != 3 {
+        return .None
+    }
+    let h = std.num.parse_u64(hms[0]) ?? 99
+    let m = std.num.parse_u64(hms[1]) ?? 99
+    let sec = std.num.parse_u64(hms[2]) ?? 99
+    if h > 23 || m > 59 || sec > 59 || day > 31 {
+        return .None
+    }
+    let days = days_from_civil(year.to_i64(), month, day)
+    .Some(((days * 86400) + (h * 3600 + m * 60 + sec).to_i64()) * 1000)
+}
+
+priv fn month_index(m: str) -> Option<u64> {
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for i in 0..names.len() {
+        if names[i] == m {
+            return .Some(i + 1)
+        }
+    }
+    .None
+}
+
+/// Days from 1970-01-01 to the civil date (Howard Hinnant's algorithm).
+pub fn days_from_civil(y0: i64, m: u64, d: u64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy.to_i64()
+    era * 146097 + doe - 719468
+}
+
+/// `new Date(ms).toISOString()` for a millisecond epoch time.
+pub fn iso_string(ms: i64) -> str {
+    let days = floor_div(ms, 86_400_000)
+    let rem = ms - days * 86_400_000
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    let h = rem / 3_600_000
+    let mi = (rem / 60_000) % 60
+    let s = (rem / 1000) % 60
+    let milli = rem % 1000
+    "${pad(y, 4)}-${pad(m, 2)}-${pad(d, 2)}T${pad(h, 2)}:${pad(mi, 2)}:${pad(s, 2)}.${pad(milli, 3)}Z"
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+priv fn pad(n: i64, width: u64) -> str {
+    let s = "$n"
+    let out = ""
+    let len = s.len()
+    if len < width {
+        for _ in 0..(width - len) {
+            out.push("0")
+        }
+    }
+    out.push(s)
+    out
+}

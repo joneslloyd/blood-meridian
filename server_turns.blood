@@ -1,0 +1,183 @@
+namespace blood_meridian.server
+
+// Per-request cancellation (the Cancellation Contract in
+// upstream/ARCHITECTURE.md, `ownClaudeAdmission` in server.ts:1416 and
+// requestAbort.ts): every admitted generation request gets an abort
+// registry, an `/inflight` entry and, when it names a session, a place in
+// the session tree. A client going away, a subtree cancel and shutdown all
+// abort through that one registry, labelling the cause first; the worker
+// running the turn polls `is_aborted` and stops its CLI child. Pure state:
+// server_http.blood calls it under the state mutex.
+
+@derive(Copy, Eq, Show)
+pub struct Turn {
+    pub id: u64
+    /// `meta.request_id` of the HTTP exchange that owns it.
+    pub exchange: u64
+    pub abort: blood_meridian.errors.AbortRegistry
+    pub inflight_id: u64
+    pub tree_token: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Turns {
+    pub next_id: u64 = 1
+    pub live: Vec<Turn> = []
+}
+
+pub fn Turns.new() -> Turns {
+    Turns {}
+}
+
+/// Admits a turn for exchange `exchange`, counting it in `/inflight` and,
+/// with a session key, registering it in the session tree.
+pub fn Turns.begin(
+    mut t: Turns,
+    mut inflight: InflightRegistry,
+    mut tree: SessionTree,
+    exchange: u64,
+    request_id: str,
+    session_key: Option<str>,
+    parent_key: Option<str>,
+    upstream: InflightUpstream,
+    now_ms: i64,
+) -> u64 {
+    let id = t.next_id
+    t.next_id += 1
+    let inflight_id = inflight.begin(upstream, now_ms)
+    let tree_token: Option<u64> = match session_key {
+        .Some(k) => Option.Some(tree.register(request_id, k, parent_key)),
+        .None => .None,
+    }
+    t.live.push(Turn { id, exchange, abort: blood_meridian.errors.AbortRegistry.new(now_ms), inflight_id, tree_token })
+    id
+}
+
+/// Labels and aborts turn `id`. `false` when it is not live.
+pub fn Turns.abort(mut t: Turns, id: u64, cause: blood_meridian.errors.AbortCause) -> bool {
+    let hit = false
+    for turn in mut t.live {
+        if turn.id == id {
+            turn.abort.set_cause(cause)
+            turn.abort.abort()
+            hit = true
+        }
+    }
+    hit
+}
+
+/// The client behind `exchange` went away (its socket closed or it
+/// cancelled the response body): abort its turns as `client_abort`, and
+/// everything below their sessions as `subtree_cancel`. Answers the turn ids
+/// aborted.
+pub fn Turns.client_gone(mut t: Turns, mut tree: SessionTree, exchange: u64, cause: blood_meridian.errors.AbortCause) -> Vec<u64> {
+    let own: Vec<u64> = []
+    let tokens: Vec<u64> = []
+    for turn in t.live {
+        if turn.exchange == exchange && !turn.abort.aborted {
+            own.push(turn.id)
+        }
+    }
+    let out: Vec<u64> = []
+    for id in own {
+        t.abort(id, cause)
+        out.push(id)
+        for turn in t.live {
+            if turn.id == id && turn.tree_token is .Some(tok) {
+                tokens.push(tok)
+            }
+        }
+    }
+    for tok in tokens {
+        let key = tree.key_of(tok)
+        if key is .Some(k) {
+            let c = tree.cancel_descendants(k)
+            for d in c.tokens {
+                for id in t.ids_for_token(d) {
+                    t.abort(id, .SubtreeCancel)
+                    out.push(id)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Turn ids registered under session-tree token `token`.
+pub fn Turns.ids_for_token(t: Turns, token: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for turn in t.live {
+        if turn.tree_token == .Some(token) {
+            out.push(turn.id)
+        }
+    }
+    out
+}
+
+/// `POST /v1/sessions/:key/cancel` and a parent's abort: aborts the turns
+/// behind `tokens` as `subtree_cancel`.
+pub fn Turns.cancel_tokens(mut t: Turns, tokens: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for tok in tokens {
+        for id in t.ids_for_token(tok) {
+            t.abort(id, .SubtreeCancel)
+            out.push(id)
+        }
+    }
+    out
+}
+
+/// Shutdown's force-abort of everything still live (`forceAbortInFlight`).
+pub fn Turns.abort_all(mut t: Turns, cause: blood_meridian.errors.AbortCause) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for turn in t.live {
+        ids.push(turn.id)
+    }
+    for id in ids {
+        t.abort(id, cause)
+    }
+    ids
+}
+
+/// Whether turn `id` was aborted (or is already gone); the worker polls this.
+pub fn Turns.is_aborted(t: Turns, id: u64) -> bool {
+    for turn in t.live {
+        if turn.id == id {
+            return turn.abort.aborted
+        }
+    }
+    true
+}
+
+/// The abort snapshot diagnostics print for turn `id`.
+pub fn Turns.snapshot(t: Turns, id: u64, now_ms: i64) -> Option<blood_meridian.errors.AbortSnapshot> {
+    for turn in t.live {
+        if turn.id == id {
+            return .Some(turn.abort.snapshot(now_ms))
+        }
+    }
+    .None
+}
+
+/// The turn settled: leave `/inflight` and the session tree. Idempotent.
+pub fn Turns.finish(mut t: Turns, mut inflight: InflightRegistry, mut tree: SessionTree, id: u64) {
+    for turn in t.live {
+        if turn.id == id {
+            inflight.end(turn.inflight_id)
+            if turn.tree_token is .Some(tok) {
+                tree.release(tok)
+            }
+        }
+    }
+    t.live.retain { turn => turn.id != id }
+}
+
+/// The session key registered under `token`.
+pub fn SessionTree.key_of(t: SessionTree, token: u64) -> Option<str> {
+    for e in t.entries {
+        if e.token == token {
+            return .Some(e.session_key.clone())
+        }
+    }
+    .None
+}

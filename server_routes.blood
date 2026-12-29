@@ -1,0 +1,377 @@
+namespace blood_meridian.server
+
+// Meridian's route table (upstream/src/proxy/server.ts and
+// upstream/src/telemetry/routes.ts at meridian-v1.101.0), in registration
+// order, with Hono's matching rules: `:name` takes one non-empty segment, a
+// trailing `/*` also matches the bare prefix, a `GET` route answers `HEAD`,
+// paths are strict about trailing slashes, and the first route registered
+// wins. docs/routes.md is the human-readable inventory of the same table.
+
+/// Every route Meridian registers.
+@derive(Copy, Eq, Show)
+pub enum Route {
+    Antigravity
+    ProvidersPage
+    ProvidersStatus
+    ProvidersView
+    Landing
+    LoginPage
+    Login
+    Logout
+    Messages
+    MessagesAlias
+    SessionCancel
+    SessionCacheBeat
+    TelemetryDashboard
+    TelemetryIcon
+    TelemetryRequests
+    TelemetryRoutes
+    TelemetryRetention
+    TelemetrySummary
+    TelemetryTimeseries
+    TelemetryLogs
+    SettingsPage
+    SettingsFeaturesGet
+    SettingsFeaturesPatch
+    SettingsFeaturesDelete
+    SettingsRoutingGet
+    SettingsRoutingPut
+    SettingsTelemetryGet
+    SettingsTelemetryPut
+    SettingsUpdatesGet
+    SettingsUpdatesPut
+    SettingsHeaderGet
+    SettingsHeaderPut
+    SettingsChatgptGet
+    SettingsChatgptPatch
+    SettingsChatgptDelete
+    SettingsLayoutGet
+    SettingsLayoutPut
+    SettingsExecutableGet
+    SettingsExecutablePut
+    SettingsTranscriptsGet
+    SettingsTranscriptsPut
+    SettingsPricingGet
+    SettingsPricingPut
+    SettingsPricingDelete
+    Metrics
+    Inflight
+    DrainStart
+    DrainEnd
+    Livez
+    Readyz
+    UpstreamReachability
+    BuildStatus
+    Health
+    ProfilesList
+    ProfilesEvents
+    ProfilesHealth
+    ProfilesPage
+    ProfilesActive
+    ChatgptConnectStart
+    ChatgptConnectDevice
+    ChatgptConnectCancel
+    ChatgptConnectStatus
+    ChatgptConnectComplete
+    ChatgptRefresh
+    ProfilesRename
+    ChatgptRemove
+    ClaudeRemove
+    ProfileLoginStart
+    ProfileLoginStatus
+    ProfileLoginComplete
+    OAuthCallback
+    ProfileAddStart
+    ProfileAddComplete
+    PluginsList
+    PluginsReload
+    PluginsPage
+    AuthRefresh
+    ChatCompletions
+    Responses
+    ImageGenerations
+    ImageEdits
+    Models
+    QuotaReset
+    Quota
+    QuotaAll
+    SessionContextUsage
+    SessionsRecover
+    SessionRecover
+    DesignLoginGet
+    DesignLoginPost
+    DesignGet
+    DesignPost
+    NotFound
+}
+
+/// Which methods a route answers.
+@derive(Copy, Eq, Show)
+pub enum RouteMethod {
+    Get
+    Post
+    Put
+    Patch
+    Delete
+    All
+}
+
+/// How far the Blood port has come for a route.
+@derive(Eq, Show)
+pub enum Port {
+    /// Answers as Meridian does.
+    Ported
+    /// Not ported yet: answers 501 naming the plan task.
+    Todo { task: str }
+}
+
+/// One row of the table.
+@derive(Eq, Show)
+pub struct RouteDef {
+    pub method: RouteMethod
+    pub pattern: str
+    pub route: Route
+    pub port: Port
+}
+
+priv fn row(method: RouteMethod, pattern: str, route: Route, move port: Port) -> RouteDef {
+    RouteDef { method, pattern: pattern.clone(), route, port }
+}
+
+
+/// The table, in server.ts's registration order.
+pub fn route_table() -> Vec<RouteDef> {
+    [
+        row(.All, "/antigravity/*", .Antigravity, Port.Ported),
+        row(.Get, "/providers", .ProvidersPage, .Todo { task: "P7" }),
+        row(.Get, "/providers/status", .ProvidersStatus, .Todo { task: "P7" }),
+        row(.Get, "/providers/view", .ProvidersView, .Todo { task: "P7" }),
+        row(.Get, "/", .Landing, Port.Ported),
+        row(.Get, "/login", .LoginPage, .Todo { task: "P6" }),
+        row(.Post, "/login", .Login, .Todo { task: "P6" }),
+        row(.Post, "/logout", .Logout, .Todo { task: "P6" }),
+        row(.Post, "/v1/messages", .Messages, .Todo { task: "P4" }),
+        row(.Post, "/messages", .MessagesAlias, .Todo { task: "P4" }),
+        row(.Post, "/v1/sessions/:key/cancel", .SessionCancel, Port.Ported),
+        row(.Post, "/v1/sessions/:key/cache-beat", .SessionCacheBeat, Port.Ported),
+        row(.Get, "/telemetry", .TelemetryDashboard, .Todo { task: "P7" }),
+        row(.Get, "/telemetry/icon.svg", .TelemetryIcon, .Todo { task: "P7" }),
+        row(.Get, "/telemetry/requests", .TelemetryRequests, .Todo { task: "P7" }),
+        row(.Get, "/telemetry/routes", .TelemetryRoutes, .Todo { task: "P7" }),
+        row(.Get, "/telemetry/retention", .TelemetryRetention, .Todo { task: "P7" }),
+        row(.Get, "/telemetry/summary", .TelemetrySummary, .Todo { task: "P7" }),
+        row(.Get, "/telemetry/timeseries", .TelemetryTimeseries, .Todo { task: "P7" }),
+        row(.Get, "/telemetry/logs", .TelemetryLogs, .Todo { task: "P7" }),
+        row(.Get, "/settings", .SettingsPage, .Todo { task: "P7" }),
+        row(.Get, "/settings/api/features", .SettingsFeaturesGet, .Todo { task: "P4" }),
+        row(.Patch, "/settings/api/features/:adapter", .SettingsFeaturesPatch, .Todo { task: "P4" }),
+        row(.Delete, "/settings/api/features/:adapter", .SettingsFeaturesDelete, .Todo { task: "P4" }),
+        row(.Get, "/settings/api/routing", .SettingsRoutingGet, .Todo { task: "P6" }),
+        row(.Put, "/settings/api/routing", .SettingsRoutingPut, .Todo { task: "P6" }),
+        row(.Get, "/settings/api/telemetry", .SettingsTelemetryGet, .Todo { task: "P7" }),
+        row(.Put, "/settings/api/telemetry", .SettingsTelemetryPut, .Todo { task: "P7" }),
+        row(.Get, "/settings/api/updates", .SettingsUpdatesGet, .Todo { task: "P7" }),
+        row(.Put, "/settings/api/updates", .SettingsUpdatesPut, .Todo { task: "P7" }),
+        row(.Get, "/settings/api/header", .SettingsHeaderGet, .Todo { task: "P7" }),
+        row(.Put, "/settings/api/header", .SettingsHeaderPut, .Todo { task: "P7" }),
+        row(.Get, "/settings/api/chatgpt", .SettingsChatgptGet, .Todo { task: "L2" }),
+        row(.Patch, "/settings/api/chatgpt", .SettingsChatgptPatch, .Todo { task: "L2" }),
+        row(.Delete, "/settings/api/chatgpt", .SettingsChatgptDelete, .Todo { task: "L2" }),
+        row(.Get, "/settings/api/layout", .SettingsLayoutGet, .Todo { task: "P7" }),
+        row(.Put, "/settings/api/layout", .SettingsLayoutPut, .Todo { task: "P7" }),
+        row(.Get, "/settings/api/claude-executable", .SettingsExecutableGet, .Todo { task: "P2" }),
+        row(.Put, "/settings/api/claude-executable", .SettingsExecutablePut, .Todo { task: "P2" }),
+        row(.Get, "/settings/api/transcripts", .SettingsTranscriptsGet, .Todo { task: "P1" }),
+        row(.Put, "/settings/api/transcripts", .SettingsTranscriptsPut, .Todo { task: "P1" }),
+        row(.Get, "/settings/api/pricing", .SettingsPricingGet, .Todo { task: "P7" }),
+        row(.Put, "/settings/api/pricing/:model", .SettingsPricingPut, .Todo { task: "P7" }),
+        row(.Delete, "/settings/api/pricing/:model", .SettingsPricingDelete, .Todo { task: "P7" }),
+        row(.Get, "/metrics", .Metrics, .Todo { task: "P7" }),
+        row(.Get, "/inflight", .Inflight, Port.Ported),
+        row(.Post, "/drain", .DrainStart, Port.Ported),
+        row(.Delete, "/drain", .DrainEnd, Port.Ported),
+        row(.Get, "/livez", .Livez, Port.Ported),
+        row(.Get, "/readyz", .Readyz, Port.Ported),
+        row(.Put, "/upstream-reachability", .UpstreamReachability, .Todo { task: "P4" }),
+        row(.Get, "/build-status", .BuildStatus, .Todo { task: "P7" }),
+        row(.Get, "/health", .Health, Port.Ported),
+        row(.Get, "/profiles/list", .ProfilesList, .Todo { task: "P6" }),
+        row(.Get, "/profiles/events", .ProfilesEvents, .Todo { task: "P6" }),
+        row(.Get, "/profiles/health", .ProfilesHealth, .Todo { task: "P6" }),
+        row(.Get, "/profiles", .ProfilesPage, .Todo { task: "P6" }),
+        row(.Post, "/profiles/active", .ProfilesActive, .Todo { task: "P6" }),
+        row(.Post, "/profiles/chatgpt/connect/start", .ChatgptConnectStart, .Todo { task: "L2" }),
+        row(.Post, "/profiles/chatgpt/connect/device", .ChatgptConnectDevice, .Todo { task: "L2" }),
+        row(.Post, "/profiles/chatgpt/connect/cancel", .ChatgptConnectCancel, .Todo { task: "L2" }),
+        row(.Get, "/profiles/chatgpt/connect/status", .ChatgptConnectStatus, .Todo { task: "L2" }),
+        row(.Post, "/profiles/chatgpt/connect/complete", .ChatgptConnectComplete, .Todo { task: "L2" }),
+        row(.Post, "/profiles/chatgpt/refresh", .ChatgptRefresh, .Todo { task: "L2" }),
+        row(.Post, "/profiles/rename", .ProfilesRename, .Todo { task: "P6" }),
+        row(.Post, "/profiles/chatgpt/remove", .ChatgptRemove, .Todo { task: "L2" }),
+        row(.Post, "/profiles/claude/remove", .ClaudeRemove, .Todo { task: "P6" }),
+        row(.Post, "/profiles/login/start", .ProfileLoginStart, .Todo { task: "P6" }),
+        row(.Get, "/profiles/login/status", .ProfileLoginStatus, .Todo { task: "P6" }),
+        row(.Post, "/profiles/login/complete", .ProfileLoginComplete, .Todo { task: "P6" }),
+        row(.Get, "/callback", .OAuthCallback, .Todo { task: "P6" }),
+        row(.Post, "/profiles/add/start", .ProfileAddStart, .Todo { task: "P6" }),
+        row(.Post, "/profiles/add/complete", .ProfileAddComplete, .Todo { task: "P6" }),
+        row(.Get, "/plugins/list", .PluginsList, .Todo { task: "L3" }),
+        row(.Post, "/plugins/reload", .PluginsReload, .Todo { task: "L3" }),
+        row(.Get, "/plugins", .PluginsPage, .Todo { task: "L3" }),
+        row(.Post, "/auth/refresh", .AuthRefresh, .Todo { task: "P6" }),
+        row(.Post, "/v1/chat/completions", .ChatCompletions, .Todo { task: "P5" }),
+        row(.Post, "/v1/responses", .Responses, .Todo { task: "P5" }),
+        row(.Post, "/v1/images/generations", .ImageGenerations, .Todo { task: "L2" }),
+        row(.Post, "/v1/images/edits", .ImageEdits, .Todo { task: "L2" }),
+        row(.Get, "/v1/models", .Models, Port.Ported),
+        row(.Post, "/v1/usage/quota/reset", .QuotaReset, .Todo { task: "P6" }),
+        row(.Get, "/v1/usage/quota", .Quota, .Todo { task: "P6" }),
+        row(.Get, "/v1/usage/quota/all", .QuotaAll, .Todo { task: "P6" }),
+        row(.Get, "/v1/sessions/:claudeSessionId/context-usage", .SessionContextUsage, .Todo { task: "P1" }),
+        row(.Get, "/v1/sessions/recover", .SessionsRecover, .Todo { task: "P1" }),
+        row(.Get, "/v1/sessions/:key/recover", .SessionRecover, .Todo { task: "P1" }),
+        row(.Get, "/design-login", .DesignLoginGet, .Todo { task: "P6" }),
+        row(.Post, "/design-login", .DesignLoginPost, .Todo { task: "P6" }),
+        row(.Get, "/v1/design/*", .DesignGet, .Todo { task: "P6" }),
+        row(.Post, "/v1/design/*", .DesignPost, .Todo { task: "P6" }),
+        row(.All, "*", .NotFound, Port.Ported),
+    ]
+}
+
+/// Whether a route registered for `m` answers `method`.
+pub fn RouteMethod.allows(m: RouteMethod, method: str) -> bool {
+    match m {
+        .All => true,
+        .Get => method == "GET" || method == "HEAD",
+        .Post => method == "POST",
+        .Put => method == "PUT",
+        .Patch => method == "PATCH",
+        .Delete => method == "DELETE",
+    }
+}
+
+/// A match: the row and its `:name` parameters in order.
+@derive(Eq, Show)
+pub struct RouteMatch {
+    pub def: RouteDef
+    pub params: Vec<str>
+}
+
+/// The parameters `pattern` binds in `path`, or `.None` when it does not match.
+pub fn match_pattern(pattern: str, path: str) -> Option<Vec<str>> {
+    if pattern == "*" {
+        return .Some([])
+    }
+    if pattern.ends_with("/*") {
+        let prefix: view str = pattern[0..pattern.len() - 2]
+        if path == prefix {
+            return .Some([])
+        }
+        let with_slash = prefix.to_owned()
+        with_slash.push("/")
+        if path.starts_with(with_slash) {
+            return .Some([])
+        }
+        return .None
+    }
+    let ps = pattern.split("/")
+    let xs = path.split("/")
+    if ps.len() != xs.len() {
+        return .None
+    }
+    let params: Vec<str> = []
+    for i in 0..ps.len() {
+        let p = ps[i].clone()
+        let x = xs[i].clone()
+        if p.starts_with(":") {
+            if x.is_empty() {
+                return .None
+            }
+            params.push(x)
+        } else if p != x {
+            return .None
+        }
+    }
+    .Some(params)
+}
+
+/// The first route that answers `method` on `path` (decoded, without the
+/// query). The table ends in a catch-all, so there is always one.
+pub fn match_route(method: str, path: str) -> RouteMatch {
+    for def in route_table() {
+        if def.method.allows(method) {
+            if match_pattern(def.pattern, path) is .Some(params) {
+                return RouteMatch { def: def.clone(), params }
+            }
+        }
+    }
+    RouteMatch { def: row(.All, "*", .NotFound, Port.Ported), params: [] }
+}
+
+/// The authentication middleware a request passes through before its route
+/// (server.ts:1814-1847, 2802), whatever route it reaches.
+@derive(Copy, Eq, Show)
+pub enum AuthGate {
+    Open
+    /// `requireAuth`: the API key header only.
+    Api
+    /// `requireAdminPageAuth`: key header or admin cookie; HTML navigations
+    /// are redirected to `/login`.
+    AdminPage
+    /// `requireAdminApiAuth`: key header or admin cookie, no redirect.
+    AdminApi
+}
+
+priv fn under(path: str, prefix: str) -> bool {
+    if path == prefix {
+        return true
+    }
+    let p = prefix.clone()
+    p.push("/")
+    path.starts_with(p)
+}
+
+/// `app.use(...)` order for `method path`.
+pub fn auth_gate(method: str, path: str) -> AuthGate {
+    if under(path, "/v1") {
+        if (method == "GET" && path == "/v1/usage/quota/all") || (method == "POST" && path == "/v1/usage/quota/reset") {
+            return .AdminApi
+        }
+        return .Api
+    }
+    if path == "/messages" || path == "/metrics" || path == "/design-login" || path == "/drain" || path == "/upstream-reachability" {
+        return .Api
+    }
+    if path == "/build-status" {
+        return .AdminApi
+    }
+    if under(path, "/telemetry") || under(path, "/profiles") || under(path, "/plugins") || under(path, "/settings") || under(path, "/providers") {
+        return .AdminPage
+    }
+    if under(path, "/antigravity") || under(path, "/auth") {
+        return .Api
+    }
+    .Open
+}
+
+/// Whether `app.use` sets `Cache-Control: no-store` ahead of the route
+/// (`/v1/usage/quota/reset` and `/upstream-reachability`).
+pub fn middleware_no_store(path: str) -> bool {
+    path == "/v1/usage/quota/reset" || path == "/upstream-reachability"
+}
+
+/// `isModelRequestPath(path)` (upstream/src/proxy/socketActivation.ts).
+pub fn is_model_request_path(path: str) -> bool {
+    let bases = ["/v1/messages", "/v1/chat/completions", "/v1/responses"]
+    for b in bases {
+        if path == b || path.starts_with("$b/") || path.starts_with("$b?") {
+            return true
+        }
+    }
+    false
+}
+
+/// `isGenerationSubmission(method, path)` (generationAdmission.ts).
+pub fn is_generation_submission(method: str, path: str) -> bool {
+    method == "POST" && (path == "/v1/messages" || path == "/messages" || path == "/v1/chat/completions" || path == "/v1/responses")
+}

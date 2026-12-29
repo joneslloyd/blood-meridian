@@ -1,0 +1,208 @@
+namespace blood_meridian.server
+
+// Wiring: the `http.Exchange` and `http.Ticker` layers, the signal watcher
+// thread, binding, and the process exit code.
+
+priv const WATCHED_HEADERS: [str; 10] = ["connection", "accept", "access-control-request-headers", "x-api-key", "authorization", "origin", "forwarded", "x-forwarded-for", "x-real-ip", "content-length"]
+
+/// The request as route logic sees it.
+pub fn incoming_of(req: http.Request) -> Incoming {
+    let headers: Vec<(str, str)> = []
+    for name in WATCHED_HEADERS {
+        if req.header(name) is .Some(v) {
+            headers.push((name.clone(), v.clone()))
+        }
+    }
+    Incoming {
+        method: method_name_of(req.method()),
+        raw_path: std.text.from_utf8_lossy(req.path()),
+        query: std.text.from_utf8_lossy(req.query()),
+        headers,
+        body: req.body_bytes().to_vec(),
+    }
+}
+
+pub fn method_name_of(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}
+
+/// A `Reply` as an `http.Response`.
+pub fn response_of(move r: Reply, keep_alive_seconds: i64, closing: bool) -> http.Response {
+    let ct = r.header("content-type") ?? ""
+    let body = if r.body.is_empty() { http.Body.Empty } else { http.Body.Bytes(std.bytes.of_str(r.body)) }
+    let out = http.Response { status: r.status, content_type: ct, headers: "", body }
+    for h in r.headers {
+        if h.0 != "content-type" {
+            out = out.with_added_header(h.0, h.1)
+        }
+    }
+    // `Connection` is the transport's to write; Node's `Keep-Alive` hint is
+    // ours, and Node leaves it off a connection that is closing.
+    if closing {
+        return out
+    }
+    out.with_added_header("Keep-Alive", "timeout=$keep_alive_seconds")
+}
+
+/// Prints log lines the way `plog` does: stderr, unless silent.
+pub fn plog_all(silent: bool, lines: [str]) needs { std.sys.Stdio } {
+    if silent {
+        return
+    }
+    for l in lines {
+        std.sys.Stdio.eprintln(l)
+    }
+}
+
+/// The HTTP side.
+pub layer Meridian(state: std.sync.Shared<std.sync.Mutex<State>>, ctx: Context): http.Exchange needs { std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let incoming = incoming_of(req)
+        let closing = std.text.lower(incoming.header("connection") ?? "").contains("close")
+        let now = wall_ms()
+        let a: Answer = std.sync.Shared.with_mutex(state) { mut s =>
+            let model = is_model_request_path(incoming.raw_path)
+            if model && s.idle is .Some(_) {
+                let i = std.mem.take(mut s.idle)
+                if i is .Some(idle) {
+                    let touched = idle
+                    touched.touch(now)
+                    s.idle = .Some(touched)
+                }
+            }
+            route_request(ctx, mut s, incoming, now)
+        }
+        plog_all(ctx.silent, a.logs)
+        let _ = meta.request_id
+        .Reply(response_of(a.reply, ctx.keep_alive_seconds, closing))
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        let cause = match reason {
+            .Shutdown => blood_meridian.errors.AbortCause.ProcessShutdown,
+            .Closed => blood_meridian.errors.AbortCause.StreamCancel,
+            _ => blood_meridian.errors.AbortCause.ClientAbort,
+        }
+        if reason == .Closed {
+            return
+        }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.turns.client_gone(mut s.tree, meta.request_id, cause)
+            ()
+        }
+    }
+}
+
+/// Shutdown, idle exit and the restart drain's timers.
+pub layer Lifecycle(state: std.sync.Shared<std.sync.Mutex<State>>, silent: bool): http.Ticker needs { std.sys.Clock, std.sys.Stdio } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let now = wall_ms()
+        let effects: Vec<Effect> = std.sync.Shared.with_mutex(state) { mut s => lifecycle_step(mut s, now) }
+        let stop = false
+        for e in effects {
+            match e {
+                .Stdout { line } => std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? (),
+                .Stderr { line } => std.sys.Stdio.eprintln(line),
+                .Stop { .. } | .ExitNow { .. } => stop = true,
+                .BeginDrain => {},
+            }
+        }
+        if stop { .Stop } else { .Continue }
+    }
+}
+
+/// One tick of the lifecycle under the state lock: signals, idle exit, the
+/// grace loop and the drain timers. Answers what to print and whether to stop.
+pub fn lifecycle_step(mut s: State, now_ms: i64) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    let signals = std.mem.take(mut s.signals)
+    for sig in signals {
+        for e in move s.shutdown.on_signal(sig, now_ms) {
+            out.push(e)
+        }
+    }
+    let idle = std.mem.take(mut s.idle)
+    if idle is .Some(i) {
+        let next = i
+        let fired = next.on_tick(now_ms, s.in_flight())
+        s.idle = .Some(next)
+        if !fired.is_empty() {
+            for e in move fired {
+                out.push(e)
+            }
+            for e in move s.shutdown.begin(now_ms) {
+                out.push(e)
+            }
+        }
+    }
+    let begin = false
+    for e in out {
+        if e == .BeginDrain {
+            begin = true
+        }
+    }
+    if begin {
+        for l in move s.begin_drain(now_ms) {
+            if !s.shutdown.silent {
+                out.push(Effect.Stderr { line: l })
+            }
+        }
+    }
+    s.hold.tick(now_ms)
+    for e in move s.shutdown.on_tick(now_ms, s.in_flight()) {
+        out.push(e)
+    }
+    for e in out {
+        match e {
+            .Stop { code } => s.exit_code = .Some(code),
+            .ExitNow { code } => s.exit_code = .Some(code),
+            _ => {},
+        }
+    }
+    out
+}
+
+/// The signal watcher thread: SIGTERM and SIGINT become names in the state
+/// queue, and the reactor is woken so its ticker reads them at once.
+pub fn watch_signals(state: std.sync.Shared<std.sync.Mutex<State>>, handle: http.ServerHandle) needs { std.sys.Signals } {
+    let opened = try {
+        Option.Some(std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(w) = opened else { return }
+    loop {
+        let got = std.sys.Signals.wait(w, .Some(200_000_000)) ?? .None
+        if got is .Some(sig) {
+            let name = if sig == .Term { "SIGTERM" } else { "SIGINT" }
+            std.sync.Shared.with_mutex(state) { mut s => s.signals.push(name) }
+            handle.wake()
+        }
+        let stopped = std.sync.Shared.with_mutex(state) { s => s.stopped }
+        if stopped {
+            break
+        }
+    }
+    std.sys.Signals.close(move w) ?? ()
+}
+
+/// `http.Config` with Meridian's ingress limits: a 32 KiB request head
+/// (`maxHeaderSize`), Node's 2000 header lines, and no practical body cap
+/// (Node and Hono impose none; 1 GiB bounds a single buffered body).
+pub fn ingress_config(idle_timeout_seconds: i64) -> http.Config {
+    let idle_ms: u64 = if idle_timeout_seconds > 0 { (idle_timeout_seconds * 1000).to_u64() } else { 120_000 }
+    http.Config { max_body: 1 << 30, max_head: 32 * 1024, max_headers: 2000, idle_ms }
+}

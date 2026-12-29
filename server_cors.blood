@@ -1,0 +1,36 @@
+namespace blood_meridian.server
+
+// Hono 4.13's `cors()` with its defaults, as server.ts installs it on every
+// path ahead of all other middleware (`app.use("*", cors())`): every response
+// carries `Access-Control-Allow-Origin: *`, and every `OPTIONS` request, on
+// any path and before authentication, is answered 204 here.
+
+/// The default `allowMethods`.
+pub const CORS_ALLOW_METHODS: str = "GET,HEAD,PUT,POST,DELETE,PATCH,QUERY"
+
+/// The preflight answer for an `OPTIONS` request. `request_headers` is the
+/// `Access-Control-Request-Headers` value, if any. The `content-type` line is
+/// what @hono/node-server writes for the bodiless 204.
+pub fn cors_preflight(request_headers: Option<str>) -> Reply {
+    let r = Reply { status: 204 }
+    r.headers.push(("access-control-allow-origin", "*"))
+    r.headers.push(("access-control-allow-methods", CORS_ALLOW_METHODS))
+    if request_headers is .Some(raw) && !raw.is_empty() {
+        let parts: Vec<str> = []
+        for p in raw.split(",") {
+            parts.push(blood_meridian.errors.js_trim(p))
+        }
+        let joined = std.text.join(parts, ",")
+        if !joined.is_empty() {
+            r.headers.push(("access-control-allow-headers", joined))
+            r.headers.push(("vary", "Access-Control-Request-Headers"))
+        }
+    }
+    r.headers.push(("content-type", CT_TEXT))
+    r
+}
+
+/// Adds the CORS header every non-preflight response carries.
+pub fn with_cors(move r: Reply) -> Reply {
+    r.set_first("access-control-allow-origin", "*")
+}

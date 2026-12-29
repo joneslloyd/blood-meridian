@@ -1,0 +1,127 @@
+namespace blood_meridian.server
+
+// Process lifecycle: graceful shutdown on SIGTERM/SIGINT (bin/cli.ts:466-487
+// and `closeServerWithGracePeriod` in upstream/src/proxy/shutdown.ts) and the
+// opt-in idle exit for socket activation (server.ts:15112-15140). Pure: the
+// ticker feeds it signals, times and the in-flight count, and carries out
+// what it answers.
+
+/// Something the process must do.
+@derive(Eq, Show)
+pub enum Effect {
+    /// `console.log(line)`.
+    Stdout { line: str }
+    /// `console.error` / `console.warn` / `plog(line)`.
+    Stderr { line: str }
+    /// Refuse new generation requests from now on (`beginDrain`).
+    BeginDrain
+    /// Stop serving and exit with `code` once cleanup is done.
+    Stop { code: u8 }
+    /// Exit now with `code`, skipping cleanup (the second signal).
+    ExitNow { code: u8 }
+}
+
+/// Graceful-shutdown state.
+@derive(Copy, Eq, Show)
+pub struct Shutdown {
+    pub shutting_down: bool = false
+    /// `Date.now() + graceMs` once the drain began.
+    pub deadline_ms: i64 = 0
+    pub grace_ms: i64 = 30_000
+    pub silent: bool = false
+    pub stopped: bool = false
+}
+
+pub fn Shutdown.new(grace_ms: i64, silent: bool) -> Shutdown {
+    Shutdown { grace_ms: if grace_ms < 0 { 0 } else { grace_ms }, silent }
+}
+
+/// `handleShutdownSignal(signal)`: the first signal drains, the second exits 130.
+pub fn Shutdown.on_signal(mut s: Shutdown, signal: str, now_ms: i64) -> Vec<Effect> {
+    if s.shutting_down {
+        return [Effect.Stdout { line: "\n[meridian] Received $signal again, exiting immediately." }, Effect.ExitNow { code: 130 }]
+    }
+    s.shutting_down = true
+    s.deadline_ms = now_ms + s.grace_ms
+    [Effect.Stdout { line: "\n[meridian] Received $signal, shutting down gracefully..." }, Effect.BeginDrain]
+}
+
+/// The same close the idle exit starts, without a signal line.
+pub fn Shutdown.begin(mut s: Shutdown, now_ms: i64) -> Vec<Effect> {
+    if s.shutting_down {
+        return []
+    }
+    s.shutting_down = true
+    s.deadline_ms = now_ms + s.grace_ms
+    [Effect.BeginDrain]
+}
+
+/// One turn of the grace loop: keep serving (drain answers included) while
+/// admitted work runs and the grace lasts; then close, warning when work was
+/// still in flight.
+pub fn Shutdown.on_tick(mut s: Shutdown, now_ms: i64, in_flight: u64) -> Vec<Effect> {
+    if !s.shutting_down || s.stopped {
+        return []
+    }
+    if in_flight == 0 {
+        s.stopped = true
+        return [Effect.Stop { code: 0 }]
+    }
+    if now_ms < s.deadline_ms {
+        return []
+    }
+    s.stopped = true
+    let out: Vec<Effect> = []
+    if !s.silent {
+        out.push(Effect.Stderr { line: "[PROXY] Grace period elapsed with $in_flight request(s) still in flight after ${s.grace_ms}ms; forcing remaining HTTP connections closed." })
+    }
+    out.push(Effect.Stop { code: 0 })
+    out
+}
+
+/// The opt-in idle exit.
+@derive(Copy, Eq, Show)
+pub struct IdleExit {
+    pub seconds: i64
+    pub last_busy_ms: i64
+    pub poll_ms: i64
+    pub next_poll_ms: i64
+    pub silent: bool
+}
+
+/// `parseIdleExitSeconds()` already resolved by config; `.None` turns it off.
+pub fn IdleExit.new(seconds: Option<i64>, now_ms: i64, silent: bool) -> Option<IdleExit> {
+    let .Some(secs) = seconds else { return .None }
+    let threshold = secs * 1000
+    let quarter = threshold / 4
+    let poll = if quarter < 250 { 250 } else if quarter > 15_000 { 15_000 } else { quarter }
+    .Some(IdleExit { seconds: secs, last_busy_ms: now_ms, poll_ms: poll, next_poll_ms: now_ms + poll, silent })
+}
+
+/// A model request started or finished (`server.on("request")` for
+/// `isModelRequestPath`, and its response's `close`).
+pub fn IdleExit.touch(mut i: IdleExit, now_ms: i64) {
+    i.last_busy_ms = now_ms
+}
+
+/// The idle poll: `true` once the process should close and exit 0.
+pub fn IdleExit.on_tick(mut i: IdleExit, now_ms: i64, in_flight: u64) -> Vec<Effect> {
+    if now_ms < i.next_poll_ms {
+        return []
+    }
+    i.next_poll_ms = now_ms + i.poll_ms
+    if in_flight > 0 {
+        i.last_busy_ms = now_ms
+        return []
+    }
+    if now_ms - i.last_busy_ms <= i.seconds * 1000 {
+        return []
+    }
+    i.next_poll_ms = std.i64.MAX
+    let out: Vec<Effect> = []
+    if !i.silent {
+        out.push(Effect.Stdout { line: "[PROXY] idle ${i.seconds}s reached — exiting (socket activation restarts on demand)" })
+    }
+    out.push(Effect.BeginDrain)
+    out
+}

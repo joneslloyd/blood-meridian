@@ -29,7 +29,7 @@ Each item is done when the harness shows no differences for it:
 | P1b | SQLite bookkeeping backend (`MERIDIAN_BOOKKEEPING=sqlite`) behind the same store interface. JSON stays the default. | P1, B1. | todo |
 | P7a | Telemetry store (`telemetry.db`) on bsqlite, as a storage module. | S2. | done |
 | P2 | SDK transport: translate the Python SDK's `subprocess_cli.py` and `query.py` to Blood. | S1. | done |
-| P3 | HTTP server skeleton: port 3456 binding, routing, health, admission and throttling, cancellation, error responses (`errors.ts`). Takes config as parameters until C1 lands. | S1. | running |
+| P3 | HTTP server skeleton: port 3456 binding, routing, health, admission and throttling, cancellation, error responses (`errors.ts`). Takes config as parameters until C1 lands. | S1. | done |
 | T1 | Client adapters and transforms (`adapters/`, `transforms/`, `adapter.ts`, `transform.ts`, `messages.ts`), as pure logic. | None. | done |
 | T2 | OpenAI translation (`openai.ts`, `openaiResponses.ts`), as pure logic. | None. | done |
 | T3 | Model catalogue and mapping (`models.ts`), as pure logic. | None. | done |

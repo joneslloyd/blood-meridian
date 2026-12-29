@@ -1,0 +1,342 @@
+namespace blood_meridian.server
+
+// Ports of upstream/src/proxy/admissionHold.ts (the `POST /drain` hold) and
+// upstream/src/proxy/concurrency.ts (the FIFO SDK semaphore), as state
+// machines driven by explicit times and ids. Meridian has no concurrency
+// refusal: a request past `MERIDIAN_MAX_CONCURRENT` queues, it is never
+// answered 429. Promises become ids: a call that would resolve later returns
+// the ids it releases, and the caller wakes those requests.
+
+/// `DrainOptions`.
+@derive(Copy, Eq, Show)
+pub struct DrainOptions {
+    pub hold_ms: u64 = 60_000
+    pub timeout_ms: u64 = 600_000
+}
+
+/// `DrainEndReason`.
+@derive(Copy, Eq, Show)
+pub enum DrainEndReason {
+    Cancelled
+    Timeout
+    Shutdown
+}
+
+pub fn DrainEndReason.name(r: DrainEndReason) -> str {
+    match r {
+        .Cancelled => "cancelled",
+        .Timeout => "timeout",
+        .Shutdown => "shutdown",
+    }
+}
+
+/// `AdmissionResolution`.
+@derive(Copy, Eq, Show)
+pub enum AdmissionResolution {
+    Released
+    Cap
+    Aborted
+    Shutdown
+}
+
+/// `MAX_HELD_REQUESTS`.
+pub const MAX_HELD_REQUESTS: u64 = 128
+/// `DRAIN_LIMITS`.
+pub const DRAIN_HOLD_MIN_MS: u64 = 1_000
+pub const DRAIN_HOLD_MAX_MS: u64 = 240_000
+pub const DRAIN_TIMEOUT_MIN_MS: u64 = 10_000
+pub const DRAIN_TIMEOUT_MAX_MS: u64 = 3_600_000
+
+/// One held request: its id and when its own hold cap admits it.
+@derive(Copy, Eq, Show)
+pub struct HeldWaiter {
+    pub id: u64
+    pub cap_at_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct ActiveDrain {
+    pub started_at_ms: i64
+    pub options: DrainOptions
+    pub waiters: Vec<HeldWaiter>
+    pub admitted_at_cap: u64
+}
+
+/// `DrainSnapshot["lastEnded"]`.
+@derive(Copy, Eq, Show)
+pub struct DrainEnded {
+    pub at_ms: i64
+    pub reason: DrainEndReason
+}
+
+/// `AdmissionHold`.
+@derive(Eq, Show)
+pub struct AdmissionHold {
+    pub drain: Option<ActiveDrain> = .None
+    pub last_ended: Option<DrainEnded> = .None
+}
+
+/// `DrainSnapshot`.
+@derive(Eq, Show)
+pub struct DrainSnapshot {
+    pub active: bool
+    pub started_at_ms: Option<i64>
+    pub ends_at_ms: Option<i64>
+    pub hold_ms: Option<u64>
+    pub held: u64
+    pub admitted_at_cap: u64
+    pub last_ended: Option<DrainEnded>
+}
+
+pub fn AdmissionHold.new() -> AdmissionHold {
+    AdmissionHold {}
+}
+
+pub fn AdmissionHold.active(h: AdmissionHold) -> bool {
+    h.drain.is_some()
+}
+
+/// `start(options, now)`: while a drain is active this changes nothing.
+pub fn AdmissionHold.start(mut h: AdmissionHold, options: DrainOptions, now_ms: i64) -> DrainSnapshot {
+    if h.drain.is_none() {
+        h.drain = .Some(ActiveDrain { started_at_ms: now_ms, options, waiters: [], admitted_at_cap: 0 })
+    }
+    h.snapshot()
+}
+
+/// What ending a drain did: whether one was active, its final snapshot, and
+/// the held requests it releases.
+@derive(Eq, Show)
+pub struct DrainEnd {
+    pub ended: bool
+    pub final_snapshot: Option<DrainSnapshot>
+    pub released: Vec<(u64, AdmissionResolution)>
+}
+
+/// `end(reason, now)`.
+pub fn AdmissionHold.end(mut h: AdmissionHold, reason: DrainEndReason, now_ms: i64) -> DrainEnd {
+    if h.drain.is_none() {
+        return DrainEnd { ended: false, final_snapshot: .None, released: [] }
+    }
+    let final_snapshot = h.snapshot()
+    let taken = std.mem.take(mut h.drain)
+    h.last_ended = .Some(DrainEnded { at_ms: now_ms, reason })
+    let released: Vec<(u64, AdmissionResolution)> = []
+    if taken is .Some(d) {
+        let resolution = if reason == .Shutdown { AdmissionResolution.Shutdown } else { AdmissionResolution.Released }
+        for w in d.waiters {
+            released.push((w.id, resolution))
+        }
+    }
+    DrainEnd { ended: true, final_snapshot: .Some(final_snapshot), released }
+}
+
+/// `reserve(signal)`: `true` when request `id` is now held, `false` when it
+/// may proceed at once (no drain, already aborted, or the hold is full).
+pub fn AdmissionHold.reserve(mut h: AdmissionHold, id: u64, aborted: bool, now_ms: i64) -> bool {
+    if aborted {
+        return false
+    }
+    let .Some(d) = std.mem.take(mut h.drain) else { return false }
+    if d.waiters.len() >= MAX_HELD_REQUESTS {
+        h.drain = .Some(d)
+        return false
+    }
+    let cap_at_ms = now_ms + d.options.hold_ms.to_i64()
+    d.waiters.push(HeldWaiter { id, cap_at_ms })
+    h.drain = .Some(d)
+    true
+}
+
+/// The held request went away: release it without admitting or counting it.
+pub fn AdmissionHold.cancel(mut h: AdmissionHold, id: u64) -> bool {
+    let .Some(d) = std.mem.take(mut h.drain) else { return false }
+    let before = d.waiters.len()
+    d.waiters.retain { w => w.id != id }
+    let removed = d.waiters.len() != before
+    h.drain = .Some(d)
+    removed
+}
+
+/// Advances the timers to `now`: a drain past its timeout ends (`timeout`),
+/// and held requests past their own cap are admitted (`cap`).
+pub fn AdmissionHold.tick(mut h: AdmissionHold, now_ms: i64) -> Vec<(u64, AdmissionResolution)> {
+    let timed_out = match h.drain {
+        .Some(d) => now_ms >= d.started_at_ms + d.options.timeout_ms.to_i64(),
+        .None => false,
+    }
+    if timed_out {
+        return h.end(.Timeout, now_ms).released
+    }
+    let out: Vec<(u64, AdmissionResolution)> = []
+    let .Some(d) = std.mem.take(mut h.drain) else { return out }
+    for w in d.waiters {
+        if now_ms >= w.cap_at_ms {
+            out.push((w.id, AdmissionResolution.Cap))
+        }
+    }
+    d.waiters.retain { w => now_ms < w.cap_at_ms }
+    d.admitted_at_cap += out.len()
+    h.drain = .Some(d)
+    out
+}
+
+/// The earliest time `tick` has work to do.
+pub fn AdmissionHold.next_deadline(h: AdmissionHold) -> Option<i64> {
+    let .Some(d) = h.drain else { return .None }
+    let at = d.started_at_ms + d.options.timeout_ms.to_i64()
+    for w in d.waiters {
+        if w.cap_at_ms < at {
+            at = w.cap_at_ms
+        }
+    }
+    .Some(at)
+}
+
+/// `snapshot()`.
+pub fn AdmissionHold.snapshot(h: AdmissionHold) -> DrainSnapshot {
+    match h.drain {
+        .Some(d) => DrainSnapshot {
+            active: true,
+            started_at_ms: .Some(d.started_at_ms),
+            ends_at_ms: .Some(d.started_at_ms + d.options.timeout_ms.to_i64()),
+            hold_ms: .Some(d.options.hold_ms),
+            held: d.waiters.len(),
+            admitted_at_cap: d.admitted_at_cap,
+            last_ended: h.last_ended,
+        },
+        .None => DrainSnapshot {
+            active: false,
+            started_at_ms: .None,
+            ends_at_ms: .None,
+            hold_ms: .None,
+            held: 0,
+            admitted_at_cap: 0,
+            last_ended: h.last_ended,
+        },
+    }
+}
+
+priv fn iso_or_null(ms: Option<i64>) -> str {
+    match ms {
+        .Some(v) => "\"${blood_meridian.errors.iso_string(v)}\"",
+        .None => "null",
+    }
+}
+
+/// The snapshot as JSON, in server.ts's field order.
+pub fn DrainSnapshot.json(s: DrainSnapshot) -> str {
+    let hold = match s.hold_ms {
+        .Some(v) => "$v",
+        .None => "null",
+    }
+    let last = match s.last_ended {
+        .Some(e) => "{\"at\":\"${blood_meridian.errors.iso_string(e.at_ms)}\",\"reason\":\"${e.reason.name()}\"}",
+        .None => "null",
+    }
+    "{\"active\":${s.active},\"startedAt\":${iso_or_null(s.started_at_ms)},\"endsAt\":${iso_or_null(s.ends_at_ms)},\"holdMs\":$hold,\"held\":${s.held},\"admittedAtCap\":${s.admitted_at_cap},\"lastEnded\":$last}"
+}
+
+/// `parseDrainOptions(body)`: `.Ok` options, or `.Err` with the message.
+/// `body` is `.None` for an empty body (`undefined`).
+pub fn parse_drain_options(body: Option<std.json.Value>) -> Result<DrainOptions, str> {
+    let .Some(v) = body else { return .Ok(DrainOptions {}) }
+    if v.is_null() {
+        return .Ok(DrainOptions {})
+    }
+    if !v.is_object() {
+        return .Err("body must be a JSON object")
+    }
+    let hold = read_drain_field(v, "holdMs", 60_000, DRAIN_HOLD_MIN_MS, DRAIN_HOLD_MAX_MS)
+    let hold_ms = match hold {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    let timeout = read_drain_field(v, "timeoutMs", 600_000, DRAIN_TIMEOUT_MIN_MS, DRAIN_TIMEOUT_MAX_MS)
+    let timeout_ms = match timeout {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(DrainOptions { hold_ms, timeout_ms })
+}
+
+priv fn read_drain_field(v: std.json.Value, key: str, default: u64, min: u64, max: u64) -> Result<u64, str> {
+    let .Some(field) = v.get_view(key) else { return .Ok(default) }
+    let bad = "$key must be an integer from $min to $max"
+    let .Some(n) = field.as_f64() else { return .Err(bad) }
+    if !field.is_number() || n != n || n < min.to_f64() || n > max.to_f64() || n.to_u64().to_f64() != n {
+        return .Err(bad)
+    }
+    .Ok(n.to_u64())
+}
+
+/// `AbortableSemaphore`: a FIFO semaphore whose queued acquisitions can be
+/// cancelled.
+@derive(Eq, Show)
+pub struct Semaphore {
+    pub active: u64 = 0
+    pub limit: u64
+    /// Queued request ids, oldest first.
+    pub waiters: Vec<u64> = []
+}
+
+pub fn Semaphore.new(limit: u64) -> Semaphore {
+    Semaphore { limit: if limit == 0 { 1 } else { limit } }
+}
+
+/// `acquire()`: `true` when granted at once, `false` when `id` is queued.
+pub fn Semaphore.acquire(mut s: Semaphore, id: u64) -> bool {
+    if s.active < s.limit && s.waiters.is_empty() {
+        s.active += 1
+        return true
+    }
+    s.waiters.push(id)
+    false
+}
+
+/// `tryAcquire(reserve)`: never queues, never goes ahead of a waiter, and
+/// leaves `reserve` permits free.
+pub fn Semaphore.try_acquire(mut s: Semaphore, reserve: u64) -> bool {
+    if !s.waiters.is_empty() || s.active + 1 + reserve > s.limit {
+        return false
+    }
+    s.active += 1
+    true
+}
+
+/// A lease's `release()`: the ids granted in its place, in queue order.
+pub fn Semaphore.release(mut s: Semaphore) -> Vec<u64> {
+    if s.active > 0 {
+        s.active -= 1
+    }
+    s.grant_next()
+}
+
+/// A queued acquisition whose request went away. `false` when it was not queued.
+pub fn Semaphore.cancel(mut s: Semaphore, id: u64) -> bool {
+    let before = s.waiters.len()
+    s.waiters.retain { w => w != id }
+    s.waiters.len() != before
+}
+
+/// `setLimit(next)`: raising it grants waiters at once; lowering it never
+/// revokes a live lease.
+pub fn Semaphore.set_limit(mut s: Semaphore, next: u64) -> Vec<u64> {
+    if next == 0 || next == s.limit {
+        return []
+    }
+    let raised = next > s.limit
+    s.limit = next
+    if raised { s.grant_next() } else { [] }
+}
+
+priv fn Semaphore.grant_next(mut s: Semaphore) -> Vec<u64> {
+    let n: u64 = 0
+    while s.active < s.limit && n < s.waiters.len() {
+        s.active += 1
+        n += 1
+    }
+    let granted: Vec<u64> = s.waiters.view_of()[0..n].to_vec()
+    s.waiters = s.waiters.view_of()[n..].to_vec()
+    granted
+}
