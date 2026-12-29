@@ -1,0 +1,88 @@
+namespace blood_meridian.openai
+
+// The golden tables live in openai_js_golden_tests.blood, generated from Bun.
+
+/// Each line of `table` that `check` rejects, as `line: got`.
+priv fn mismatches(table: str, check: (Vec<str>) -> Option<str>) -> str {
+    let bad: str = ""
+    for line in table.lines() {
+        if line.len() == 0 { continue }
+        let cols = line.split("\t")
+        if check(cols) is .Some(got) {
+            bad.push("$line => $got\n")
+        }
+    }
+    bad
+}
+
+priv fn parsed(text: str) -> std.json.Value {
+    parse(text) catch { std.json.Bad { .. } => .Str("<parse failed>") }
+}
+
+test "JSON.stringify(JSON.parse(n)) matches Bun for every golden number" {
+    let bad = mismatches(JS_NUMBER_CASES) { cols =>
+        let got = stringify(parsed(cols[0]))
+        if got == cols[1] { .None } else { .Some(got) }
+    }
+    assert bad == ""
+}
+
+test "JSON.stringify(JSON.parse(doc)) matches Bun for escapes, key order and duplicates" {
+    let bad = mismatches(JS_DOC_CASES) { cols =>
+        let got = stringify(parsed(cols[0]))
+        if got == cols[1] { .None } else { .Some(got) }
+    }
+    assert bad == ""
+}
+
+test "String(v) matches Bun" {
+    let bad = mismatches(JS_STRING_CASES) { cols =>
+        let v = parsed(cols[0])
+        let got = quote(to_js_string(.Some(v)))
+        if got == cols[1] { .None } else { .Some(got) }
+    }
+    assert bad == ""
+}
+
+test "a + b matches Bun's coercions" {
+    let bad = mismatches(JS_ADD_CASES) { cols =>
+        let got = stringify(js_add(parsed(cols[0]), parsed(cols[1])))
+        if got == cols[2] { .None } else { .Some(got) }
+    }
+    assert bad == ""
+}
+
+test "Obj.set keeps the first position and the last value" {
+    let o = Obj.new()
+    o.set("a", num_u64(1))
+    o.set("b", num_u64(2))
+    o.set("a", num_u64(3))
+    o.set_opt("c", .None)
+    o.set_opt("b", .None)
+    assert stringify(o.finish()) == "{\"a\":3}"
+}
+
+test "Obj.spread copies object members and array indexes" {
+    let v = parsed("[\"x\",\"y\"]")
+    let o = Obj.spread(.Some(v))
+    o.set("message", jstr("m"))
+    assert stringify(o.finish()) == "{\"0\":\"x\",\"1\":\"y\",\"message\":\"m\"}"
+}
+
+test "truthy follows JavaScript" {
+    assert !truthy(.None)
+    assert !truthy(.Some(parsed("0")))
+    assert !truthy(.Some(parsed("-0")))
+    assert !truthy(.Some(parsed("\"\"")))
+    assert !truthy(.Some(parsed("null")))
+    assert truthy(.Some(parsed("[]")))
+    assert truthy(.Some(parsed("{}")))
+    assert truthy(.Some(parsed("\"0\"")))
+}
+
+test "len16 counts UTF-16 code units and js_trim strips JavaScript whitespace" {
+    assert len16("a😀é") == 4
+    assert js_trim("\u{feff}\u{a0} x y\u{2028}\t") == "x y"
+    assert !has_non_space(" \u{3000}\n")
+    assert has_non_space(" a ")
+}

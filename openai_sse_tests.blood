@@ -1,0 +1,105 @@
+namespace blood_meridian.openai
+
+// Rebuilds the route loops from the pure parts (SseLineReader, the
+// translators and the frame helpers) and compares the client bytes with the
+// generated cases in openai_sse_golden_tests.blood.
+
+priv fn case_chunks(c: std.json.Value) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if get(c, "chunks") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let bytes: Vec<u8> = []
+            if items[i] is .List { items: bs } {
+                for j in 0..bs.len() { bytes.push((number_of(bs[j]) ?? 0.0).to_u8()) }
+            }
+            out.push(bytes)
+        }
+    }
+    out
+}
+
+priv fn chat_case(c: std.json.Value) -> str {
+    let ctx_v = get(c, "ctx")
+    let tp = get_opt(ctx_v, "thinkingPassthrough")
+    let s = ChatStream.new(ChatStreamContext {
+        completion_id: str_or_empty(get_opt(ctx_v, "completionId")),
+        model: str_or_empty(get_opt(ctx_v, "model")),
+        created: (number_opt(get_opt(ctx_v, "created")) ?? 0.0).to_u64(),
+        thinking_passthrough: if tp is .Some(.Bool(b)) { .Some(b) } else { .None },
+        include_usage: truthy(get_opt(ctx_v, "includeUsage")),
+    })
+    let reader = SseLineReader.new()
+    let out: str = ""
+    for chunk in case_chunks(c) {
+        for line in reader.feed(chunk) {
+            match line {
+                .Comment(l) => out.push(comment_frame(l)),
+                .Event(e) => {
+                    if chat_stream_error(e) is .Some(err) {
+                        out.push(chat_sse_frame(err))
+                    } else if s.translate(e) is .Some(chunk_v) {
+                        out.push(chat_sse_frame(chunk_v))
+                    }
+                }
+                .Throw(_) => return out,
+            }
+        }
+    }
+    out.push(s.tail())
+    out
+}
+
+priv fn responses_case(c: std.json.Value) -> str {
+    let s = ResponsesStream.new(responses_ctx(get(c, "ctx")))
+    let reader = SseLineReader.new()
+    let out: str = ""
+    for chunk in case_chunks(c) {
+        for line in reader.feed(chunk) {
+            match line {
+                .Comment(l) => out.push(comment_frame(l)),
+                .Event(e) => {
+                    for emission in s.translate(e) { out.push(emission.frame()) }
+                }
+                .Throw(m) => {
+                    out.push(responses_failed_frame(s.ctx.response_id, m))
+                    return out
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `""` when the rebuilt loop writes exactly the recorded bytes.
+priv fn check_sse_case(case_json: str) -> str {
+    let c = parse(case_json) catch { std.json.Bad { .. } => .Null }
+    let got = if is_str(get(c, "kind"), "chat") { chat_case(c) } else { responses_case(c) }
+    let want = str_or_empty(get(c, "want"))
+    if got == want { "" } else { "got:\n$got\nwant:\n$want" }
+}
+
+test "chat_sse_frame and the terminator match upstream's framing" {
+    let o = Obj.new()
+    o.set("a", jstr("x\ny"))
+    assert chat_sse_frame(o.finish()) == "data: {\"a\":\"x\\ny\"}\n\n"
+    assert CHAT_SSE_DONE == "data: [DONE]\n\n"
+}
+
+test "responses_failed_frame matches server.ts" {
+    assert responses_failed_frame("resp_1", "boom \"x\"") == "event: response.failed\ndata: {\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"message\":\"boom \\\"x\\\"\"}}}\n\n"
+}
+
+test "SseLineReader reports data: null as the throw that ends the loop" {
+    let r = SseLineReader.new()
+    let lines = r.feed(std.bytes.of_str("data: null\n"))
+    assert lines.len() == 1
+    assert lines[0] is .Throw(_)
+}
+
+test "SseLineReader keeps a partial line until its newline arrives" {
+    let r = SseLineReader.new()
+    assert r.feed(std.bytes.of_str("data: {\"type\":\"pi")).len() == 0
+    let lines = r.feed(std.bytes.of_str("ng\"}\n"))
+    assert lines.len() == 1
+    assert lines[0] is .Event(_)
+}

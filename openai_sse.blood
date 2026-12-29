@@ -1,0 +1,107 @@
+namespace blood_meridian.openai
+
+// SSE framing for the OpenAI-compatible routes, and the reader that splits
+// the internal /v1/messages stream into events. Ported from the streaming
+// loops of `/v1/chat/completions` and `/v1/responses` in
+// upstream/src/proxy/server.ts (lines 13860-13916 and 14048-14080). The loops
+// themselves (admission, cancellation, Zed's held length finish) belong to
+// the endpoint port; these are their pure parts.
+
+/// The chat stream's terminator.
+pub const CHAT_SSE_DONE: str = "data: [DONE]\n\n"
+
+/// A chat chunk or in-band error as one SSE frame: `data: <json>\n\n`.
+pub fn chat_sse_frame(chunk: std.json.Value) -> str {
+    "data: ${stringify(chunk)}\n\n"
+}
+
+/// What ends a chat stream that closed without error: the usage chunk when
+/// the client asked for one, then `[DONE]`.
+pub fn ChatStream.tail(s: ChatStream) -> str {
+    let out: str = ""
+    if s.usage_chunk() is .Some(u) { out.push(chat_sse_frame(u)) }
+    out.push(CHAT_SSE_DONE)
+    out
+}
+
+/// A Responses event as one SSE frame: `event: <name>\ndata: <json>\n\n`.
+pub fn ResponsesEmission.frame(e: ResponsesEmission) -> str {
+    "event: ${e.event}\ndata: ${stringify(e.data)}\n\n"
+}
+
+/// The frame a Responses stream sends when reading the internal stream fails,
+/// so Codex does not hang (server.ts:14075).
+pub fn responses_failed_frame(response_id: str, message: str) -> str {
+    let err = Obj.new()
+    err.set("message", jstr(message))
+    let r = Obj.new()
+    r.set("id", jstr(response_id))
+    r.set("status", jstr("failed"))
+    r.set("error", err.finish())
+    let o = Obj.new()
+    o.set("response", r.finish())
+    "event: response.failed\ndata: ${stringify(o.finish())}\n\n"
+}
+
+/// One complete line of the internal stream, as the route loops treat it.
+pub enum SseLine {
+    /// A `:` comment (keepalive), forwarded verbatim as `<line>\n\n`.
+    Comment(str)
+    /// A `data:` line holding a JSON object with a string `type`.
+    Event(std.json.Value)
+    /// A `data: null` line: upstream's `event.type` throws, which ends the
+    /// stream through the loop's error path with this message.
+    Throw(str)
+}
+
+/// The frame a comment line forwards as.
+pub fn comment_frame(line: str) -> str {
+    "$line\n\n"
+}
+
+/// Splits the internal stream into lines. Bytes after the last newline wait
+/// for the next chunk; whatever is left when the stream ends is dropped, as
+/// upstream drops it.
+pub struct SseLineReader {
+    pending: std.bytes.Bytes
+}
+
+/// A reader with nothing buffered.
+pub fn SseLineReader.new() -> SseLineReader {
+    SseLineReader { pending: std.bytes.Bytes.new() }
+}
+
+/// Feeds one chunk and returns the lines it completes that the route acts on.
+/// Lines that are not comments or `data: ` lines, blank data, unparseable
+/// JSON, and events without a string `type` are skipped.
+pub fn SseLineReader.feed(mut r: SseLineReader, chunk: [u8]) -> Vec<SseLine> {
+    let out: Vec<SseLine> = []
+    r.pending.push_bytes(chunk)
+    let buf = r.pending.view_of()
+    let start: u64 = 0
+    for i in 0..buf.len() {
+        if buf[i] != '\n' { continue }
+        let line = std.text.from_utf8_lossy(buf[start..i])
+        start = i + 1
+        if classify(line) is .Some(l) { out.push(l) }
+    }
+    if start > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(buf[start..])
+        r.pending = rest
+    }
+    out
+}
+
+priv fn classify(line: str) -> Option<SseLine> {
+    if line.starts_with(":") { return .Some(.Comment(line.clone())) }
+    if !line.starts_with("data: ") { return .None }
+    let data = js_trim(line[6..])
+    if data.len() == 0 { return .None }
+    let event = parse(data) catch { std.json.Bad { .. } => return .None }
+    if event is .Null {
+        return .Some(.Throw("Cannot read properties of null (reading 'type')"))
+    }
+    if str_of(get(event, "type")).is_none() { return .None }
+    .Some(.Event(event))
+}

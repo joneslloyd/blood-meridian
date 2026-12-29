@@ -1,0 +1,1247 @@
+namespace blood_meridian.openai
+
+// OpenAI Responses API ⇄ Anthropic translation (#475), ported from
+// upstream/src/proxy/openaiResponses.ts. Pure functions, mirroring
+// openai_chat.blood. Serves the Codex CLI, which speaks only
+// `POST /v1/responses`.
+
+// ---------------------------------------------------------------------------
+// Tool aliasing: namespaced and custom tools
+// ---------------------------------------------------------------------------
+
+/// `RESPONSES_TOOL_ALIAS_MAX` (openaiResponses.ts:152): Claude's 64-character
+/// tool-name limit less the passthrough MCP prefix `mcp__oc__`.
+pub const RESPONSES_TOOL_ALIAS_MAX: u64 = 55
+
+/// `ResponsesToolAlias` (openaiResponses.ts:139): what Codex calls the tool
+/// behind one Claude-visible name. `namespace` and `name` are the client's own
+/// JSON values, echoed back unchanged.
+pub struct ToolAlias {
+    pub ns: Option<std.json.Value> = .None
+    pub name: Option<std.json.Value> = .None
+    /// `function` or `custom`.
+    pub kind: str
+}
+
+/// `ResponsesToolAliases`: an insertion-ordered map from alias to tool.
+pub struct ToolAliases {
+    keys: Vec<str>
+    entries: Vec<ToolAlias>
+}
+
+/// An empty alias table.
+pub fn ToolAliases.new() -> ToolAliases {
+    ToolAliases { keys: [], entries: [] }
+}
+
+/// `Map#set`: a repeated alias keeps its position and takes the new entry.
+pub fn ToolAliases.set(mut a: ToolAliases, alias: str, move entry: ToolAlias) {
+    for i in 0..a.keys.len() {
+        if a.keys[i] == alias {
+            let _ = std.mem.replace(mut a.entries[i], move entry)
+            return
+        }
+    }
+    a.keys.push(alias.clone())
+    a.entries.push(move entry)
+}
+
+/// `Map#get`.
+pub fn ToolAliases.get(a: ToolAliases, alias: str) -> Option<view ToolAlias> from { a } {
+    for i in 0..a.keys.len() {
+        if a.keys[i] == alias { return .Some(a.entries[i]) }
+    }
+    .None
+}
+
+/// The table as `[[alias, {namespace?, name, kind}], ...]`, the entries of
+/// upstream's `Map`.
+pub fn ToolAliases.to_json(a: ToolAliases) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..a.keys.len() {
+        let e = a.entries[i]
+        let o = Obj.new()
+        if e.ns is .Some(ns) { o.set("namespace", ns.clone()) }
+        if e.name is .Some(n) { o.set("name", n.clone()) }
+        o.set("kind", jstr(e.kind))
+        out.push(list([jstr(a.keys[i]), o.finish()]))
+    }
+    list(move out)
+}
+
+/// `responsesToolAlias(namespace, name)` (openaiResponses.ts:159) for string
+/// inputs: deterministic, so a replayed history lands on the same alias.
+pub fn tool_alias(ns_v: Option<view str>, name: view str) -> str {
+    let raw: str = ""
+    if ns_v is .Some(ns) {
+        if ns.len() > 0 {
+            raw.push(ns)
+            raw.push("__")
+        }
+    }
+    raw.push(name)
+    alias_of_raw(raw)
+}
+
+/// `responsesToolAlias` over the client's untyped values: a truthy namespace
+/// is joined with `String()`, and without one the name must be a string, or
+/// `raw.replace` throws.
+pub fn tool_alias_value(ns_v: Option<view std.json.Value>, name: Option<view std.json.Value>) -> str fails { JsTypeError } {
+    if truthy(ns_v) {
+        let raw = "${to_js_string(ns_v)}__${to_js_string(name)}"
+        return alias_of_raw(raw)
+    }
+    let .Some(n) = name else {
+        fail JsTypeError { message: "Cannot read properties of undefined (reading 'replace')" }
+    }
+    let .Str(s) = n else {
+        if n is .Null {
+            fail JsTypeError { message: "Cannot read properties of null (reading 'replace')" }
+        }
+        fail JsTypeError { message: "raw.replace is not a function" }
+    }
+    alias_of_raw(s)
+}
+
+priv fn alias_of_raw(raw: view str) -> str {
+    // `[^A-Za-z0-9_-]` replaces per UTF-16 code unit: one `_` per BMP code
+    // point, two per astral one.
+    let safe = std.bytes.Bytes.new()
+    for c in raw.chars() {
+        if c < 0x80 && is_alias_char(c.to_u8()) {
+            safe.push_byte(c.to_u8())
+        } else if c >= 0x10000 {
+            safe.push_str("__")
+        } else {
+            safe.push_byte('_')
+        }
+    }
+    let s = safe.to_str() ?? ""
+    if s.len() <= RESPONSES_TOOL_ALIAS_MAX { return s }
+    let digest = std.crypto.sha256(std.bytes.of_str(raw))
+    let hex = std.bytes.Bytes.new()
+    for i in 0..4 {
+        hex.push_byte(hex_char(digest[i] >> 4))
+        hex.push_byte(hex_char(digest[i] & 15))
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(s[0..RESPONSES_TOOL_ALIAS_MAX - 9])
+    out.push_byte('_')
+    out.push_bytes(hex.view_of())
+    out.to_str() ?? ""
+}
+
+priv fn is_alias_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+priv fn hex_char(d: u8) -> u8 {
+    if d < 10 { '0' + d } else { 'a' + d - 10 }
+}
+
+/// Fails as `for (const x of v)` does on a value that is not an array; the
+/// caller has already replaced `null` and `undefined` with `[]`.
+priv fn require_list(v: std.json.Value, what: str) -> u64 fails { JsTypeError } {
+    match v {
+        .List { items } => items.len(),
+        .Str(s) => {
+            if len16(s) == 0 { return 0 }
+            fail JsTypeError { message: "$what: string items are not objects" }
+        }
+        _ => fail JsTypeError { message: "$what is not iterable" },
+    }
+}
+
+priv fn require_non_null(v: Option<view std.json.Value>, key: str) fails { JsTypeError } {
+    if v is .Some(.Null) {
+        fail JsTypeError { message: "Cannot read properties of null (reading '$key')" }
+    }
+}
+
+/// `buildResponsesToolAliases(tools)` (openaiResponses.ts:173). Top-level
+/// function tools keep their own names and are not listed.
+pub fn tool_aliases(tools: Option<view std.json.Value>) -> ToolAliases fails { JsTypeError } {
+    let aliases = ToolAliases.new()
+    let list_v = or_default(tools, empty_list())
+    let n = require_list(list_v, "tools")?
+    for i in 0..n {
+        let tool = list_v.at_view(i)
+        require_non_null(tool, "type")?
+        let t = get_opt(tool, "type")
+        if is_str(t, "custom") {
+            let name = get_opt(tool, "name")
+            aliases.set(tool_alias_value(.None, name)?, ToolAlias { name: name_value(name), kind: "custom" })
+        } else if is_str(t, "namespace") {
+            let ns = get_opt(tool, "name")
+            let nested_v = or_default(get_opt(tool, "tools"), empty_list())
+            let m = require_list(nested_v, "tool.tools")?
+            for j in 0..m {
+                let nested = nested_v.at_view(j)
+                require_non_null(nested, "type")?
+                let nt = get_opt(nested, "type")
+                if !is_str(nt, "function") && !is_str(nt, "custom") { continue }
+                let nn = get_opt(nested, "name")
+                aliases.set(tool_alias_value(ns, nn)?, ToolAlias {
+                    ns: name_value(ns),
+                    name: name_value(nn),
+                    kind: str_or_empty(nt),
+                })
+            }
+        }
+    }
+    aliases
+}
+
+priv fn name_value(v: Option<view std.json.Value>) -> Option<std.json.Value> {
+    if v is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+/// The input schema Claude sees for a freeform tool: one `input` string.
+priv fn custom_tool_input_schema() -> std.json.Value {
+    let input = Obj.new()
+    input.set("type", jstr("string"))
+    input.set("description", jstr("The complete freeform payload, exactly as the tool's format requires."))
+    let props = Obj.new()
+    props.set("input", input.finish())
+    let o = Obj.new()
+    o.set("type", jstr("object"))
+    o.set("properties", props.finish())
+    o.set("required", list([jstr("input")]))
+    o.set("additionalProperties", .Bool(false))
+    o.finish()
+}
+
+/// `s.length > 0` inside `parts.filter(...)`: strings and arrays by length,
+/// objects by a numeric `length` property, anything else never.
+priv fn has_positive_length(v: std.json.Value) -> bool {
+    match v {
+        .Str(s) => s.len() > 0,
+        .List { items } => items.len() > 0,
+        .Object { .. } => (number_opt(get(v, "length")) ?? 0.0) > 0.0,
+        _ => false,
+    }
+}
+
+/// `customToolDescription(tool)` (openaiResponses.ts:205).
+priv fn custom_tool_description(tool: Option<view std.json.Value>) -> str {
+    let parts: Vec<std.json.Value> = [
+        or_default(get_opt(tool, "description"), jstr("")),
+        jstr("Freeform tool: put the entire payload in the `input` string; do not wrap it in JSON."),
+    ]
+    let format = get_opt(tool, "format")
+    if truthy(format) && is_object_like(format) {
+        if str_of(get_opt(format, "definition")) is .Some(definition) {
+            let syntax = if str_of(get_opt(format, "syntax")) is .Some(s) { " ($s)" } else { "" }
+            parts.push(jstr("Input grammar$syntax:\n$definition"))
+        }
+    }
+    let out: str = ""
+    let first = true
+    for p in parts {
+        if !has_positive_length(p) { continue }
+        if !first { out.push("\n\n") }
+        first = false
+        out.push(to_js_string(.Some(p)))
+    }
+    out
+}
+
+/// `String#trimEnd` with JavaScript's whitespace set.
+priv fn js_trim_end(s: view str) -> str {
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let w: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if !is_js_space(c) { end = at + w }
+        at += w
+    }
+    s[0..end]
+}
+
+/// `translateResponsesTools(tools)` (openaiResponses.ts:214).
+priv fn responses_tools(tools: std.json.Value) -> Vec<std.json.Value> fails { JsTypeError } {
+    let out: Vec<std.json.Value> = []
+    let n = require_list(tools, "tools")?
+    for i in 0..n {
+        let tool = tools.at_view(i)
+        require_non_null(tool, "type")?
+        if is_str(get_opt(tool, "type"), "namespace") {
+            let ns = get_opt(tool, "name")
+            let nested_v = or_default(get_opt(tool, "tools"), empty_list())
+            let m = require_list(nested_v, "tool.tools")?
+            for j in 0..m {
+                let nested = nested_v.at_view(j)
+                require_non_null(nested, "type")?
+                push_responses_tool(mut out, ns, nested)?
+            }
+        } else {
+            push_responses_tool(mut out, .None, tool)?
+        }
+    }
+    out
+}
+
+priv fn push_responses_tool(mut out: Vec<std.json.Value>, ns_v: Option<view std.json.Value>, tool: Option<view std.json.Value>) fails { JsTypeError } {
+    let t = get_opt(tool, "type")
+    let has_ns = truthy(ns_v)
+    if is_str(t, "function") {
+        let o = Obj.new()
+        if has_ns {
+            o.set("name", jstr(tool_alias_value(ns_v, get_opt(tool, "name"))?))
+            let d = or_default(get_opt(tool, "description"), jstr(""))
+            let text = "[${to_js_string(ns_v)}] ${to_js_string(.Some(d))}"
+            o.set("description", jstr(js_trim_end(text)))
+        } else {
+            o.set_from("name", get_opt(tool, "name"))
+            o.set("description", or_default(get_opt(tool, "description"), jstr("")))
+        }
+        let schema = Obj.new()
+        schema.set("type", jstr("object"))
+        schema.set("properties", Obj.new().finish())
+        o.set("input_schema", or_default(get_opt(tool, "parameters"), schema.finish()))
+        out.push(o.finish())
+    } else if is_str(t, "custom") {
+        let o = Obj.new()
+        o.set("name", jstr(tool_alias_value(if has_ns { ns_v } else { .None }, get_opt(tool, "name"))?))
+        o.set("description", jstr(custom_tool_description(tool)))
+        o.set("input_schema", custom_tool_input_schema())
+        out.push(o.finish())
+    }
+    // Server-side tool kinds (`web_search`, …) have no Claude counterpart.
+}
+
+/// `toolCallItem` (openaiResponses.ts:243): the Responses item for a Claude
+/// `tool_use`, resolved through the alias table.
+priv struct ToolCall {
+    id: str
+    call_id: str
+    name: str
+    args_json: str
+    status: str
+}
+
+priv fn tool_call_item(aliases: ToolAliases, call: ToolCall) -> std.json.Value {
+    let id = call.id.clone()
+    let call_id = call.call_id.clone()
+    let name = call.name.clone()
+    let args_json = call.args_json.clone()
+    let status = call.status.clone()
+    let alias = aliases.get(name)
+    let o = Obj.new()
+    if alias is .Some(a) && a.kind == "custom" {
+        let input = args_json.clone()
+        let source = if args_json.len() > 0 { args_json.clone() } else { "{}" }
+        let parsed = try parse(source)
+        if parsed is .Ok(p) {
+            if truthy(.Some(p)) && is_object_like(.Some(p)) && str_of(get(p, "input")) is .Some(s) {
+                input = s.to_owned()
+            } else if args_json == "" || args_json == "{}" {
+                input = ""
+            }
+        }
+        o.set("type", jstr("custom_tool_call"))
+        o.set("id", jstr(id))
+        o.set("call_id", jstr(call_id))
+        if a.name is .Some(n) { o.set("name", n.clone()) }
+        if a.ns is .Some(ns) {
+            if truthy(.Some(ns)) { o.set("namespace", ns.clone()) }
+        }
+        o.set("input", jstr(input))
+        o.set("status", jstr(status))
+        return o.finish()
+    }
+    o.set("type", jstr("function_call"))
+    o.set("id", jstr(id))
+    o.set("call_id", jstr(call_id))
+    let alias_name: Option<std.json.Value> = .None
+    if alias is .Some(a) {
+        if a.name is .Some(n) {
+            if !(n is .Null) { alias_name = .Some(n.clone()) }
+        }
+    }
+    o.set("name", alias_name ?? jstr(name))
+    if alias is .Some(a) {
+        if a.ns is .Some(ns) {
+            if truthy(.Some(ns)) { o.set("namespace", ns.clone()) }
+        }
+    }
+    o.set("arguments", jstr(args_json))
+    o.set("status", jstr(status))
+    o.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Codex thread identity
+// ---------------------------------------------------------------------------
+
+/// `CodexThreadIdentity` (openaiResponses.ts:274).
+@derive(Eq, Show)
+pub struct CodexThreadIdentity {
+    /// The codex adapter's `x-codex-session`.
+    pub session_key: Option<str> = .None
+    /// `x-meridian-source`: the concurrency declaration of a side flow.
+    pub request_source: Option<str> = .None
+}
+
+/// The identity as upstream's object: `{"sessionKey"?, "requestSource"?}`.
+pub fn CodexThreadIdentity.to_json(id: CodexThreadIdentity) -> std.json.Value {
+    let o = Obj.new()
+    if id.session_key is .Some(k) { o.set("sessionKey", jstr(k)) }
+    if id.request_source is .Some(s) { o.set("requestSource", jstr(s)) }
+    o.finish()
+}
+
+/// The longest `thread_source` / `request_kind` tag echoed into a key.
+const CODEX_THREAD_SOURCE_MAX: u64 = 24
+
+priv fn non_empty(v: Option<view std.json.Value>) -> Option<str> {
+    if str_of(v) is .Some(s) {
+        if s.len() > 0 { return .Some(s.to_owned()) }
+    }
+    .None
+}
+
+/// `codexTag(value)` (openaiResponses.ts:303): lowered, every UTF-16 unit
+/// outside `[a-z0-9-]` replaced by `-`, cut to 24 units; `.None` when only
+/// separators remain.
+pub fn codex_tag(value: view str) -> Option<str> {
+    let tag = std.bytes.Bytes.new()
+    let units: u64 = 0
+    for c in value.chars() {
+        // `toLowerCase` maps two non-ASCII code points onto ASCII: U+212A
+        // (Kelvin) to `k`, and U+0130 to `i` plus a combining dot.
+        let lowered: Vec<u8> = []
+        if c < 0x80 {
+            lowered.push(std.text.ascii_lower(c.to_u8()))
+        } else if c == 0x212a {
+            lowered.push('k')
+        } else if c == 0x130 {
+            lowered.push('i')
+            lowered.push('-')
+        } else if c >= 0x10000 {
+            lowered.push('-')
+            lowered.push('-')
+        } else {
+            lowered.push('-')
+        }
+        for b in lowered {
+            if units == CODEX_THREAD_SOURCE_MAX { break }
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+            tag.push_byte(if ok { b } else { '-' })
+            units += 1
+        }
+        if units == CODEX_THREAD_SOURCE_MAX { break }
+    }
+    let s = tag.to_str() ?? ""
+    for i in 0..s.len() {
+        if s.byte(i) != '-' { return .Some(s) }
+    }
+    .None
+}
+
+/// `parseCodexTurnMetadata(value)` (openaiResponses.ts:308).
+priv fn turn_metadata(value: Option<view std.json.Value>) -> Option<std.json.Value> {
+    if truthy(value) && is_object_like(value) {
+        if value is .Some(v) { return .Some(v.to_owned()) }
+    }
+    let .Some(raw) = non_empty(value) else { return .None }
+    let parsed = parse(raw) catch { std.json.Bad { .. } => return .None }
+    if truthy(.Some(parsed)) && is_object_like(.Some(parsed)) { .Some(parsed) } else { .None }
+}
+
+/// `resolveCodexThreadIdentity(body, metadataHeader)` (openaiResponses.ts:359):
+/// the session key and flow of one Codex turn, from the
+/// `x-codex-turn-metadata` header, else the same value inside
+/// `client_metadata`, else `prompt_cache_key`.
+pub fn codex_thread_identity(body: std.json.Value, metadata_header: Option<str>) -> CodexThreadIdentity {
+    let header: Option<std.json.Value> = .None
+    if metadata_header is .Some(h) { header = .Some(jstr(h)) }
+    let metadata = turn_metadata(if header is .Some(h) { .Some(h) } else { .None })
+    if metadata.is_none() {
+        let client = get(body, "client_metadata")
+        if truthy(client) && is_object_like(client) {
+            metadata = turn_metadata(get_opt(client, "x-codex-turn-metadata"))
+        }
+    }
+    let m: Option<view std.json.Value> = if metadata is .Some(x) { .Some(x) } else { .None }
+    let identity = CodexThreadIdentity {}
+
+    let thread_key = non_empty(get_opt(m, "thread_id"))
+    if thread_key.is_none() { thread_key = non_empty(get(body, "prompt_cache_key")) }
+    let kind_tag: Option<str> = .None
+    if non_empty(get_opt(m, "request_kind")) is .Some(kind) {
+        if kind != "turn" { kind_tag = codex_tag(kind) }
+    }
+    if thread_key is .Some(k) {
+        identity.session_key = .Some(if kind_tag is .Some(t) { "$k:$t" } else { k.clone() })
+    }
+    let source_tag: Option<str> = .None
+    if non_empty(get_opt(m, "thread_source")) is .Some(source) {
+        if source != "user" { source_tag = codex_tag(source) }
+    }
+    let flow = if kind_tag.is_some() { kind_tag } else { source_tag }
+    if flow is .Some(f) { identity.request_source = .Some("fork-codex-$f") }
+    identity
+}
+
+// ---------------------------------------------------------------------------
+// Request translation: Responses → Anthropic
+// ---------------------------------------------------------------------------
+
+/// `itemDiscriminator(item)` (openaiResponses.ts:402): a typeless item with a
+/// role is a message; anything unrecognised is skipped.
+priv fn item_discriminator(item: std.json.Value) -> Option<str> {
+    if !(item is .Object { .. }) {
+        return .None
+    }
+    let t = get(item, "type")
+    if str_of(t) is .Some(s) { return .Some(s.to_owned()) }
+    if t.is_none() && get(item, "role").is_some() { return .Some("message") }
+    .None
+}
+
+/// `partsToText(content)` (openaiResponses.ts:410).
+priv fn parts_to_text(content: Option<view std.json.Value>) -> str fails { JsTypeError } {
+    let .Some(c) = content else { return "" }
+    if c is .Str(s) { return s.clone() }
+    let .List { items } = c else {
+        fail JsTypeError { message: "content.filter is not a function" }
+    }
+    let out: str = ""
+    for i in 0..items.len() {
+        require_non_null(.Some(items[i]), "text")?
+        if str_of(get(items[i], "text")) is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+/// `mediaPartToBlock(part)` (openaiResponses.ts:423).
+priv fn media_part_block(part: std.json.Value) -> Option<std.json.Value> {
+    let t = get(part, "type")
+    if is_str(t, "input_image") {
+        if str_of(get(part, "image_url")) is .Some(url) {
+            if parse_data_url_image(url) is .Some(img) { return .Some(img) }
+        }
+        return .Some(responses_text_block("[Unsupported input_image omitted: only data URLs are currently supported]"))
+    }
+    if is_str(t, "input_file") {
+        if str_of(get(part, "file_data")) is .Some(data) {
+            if parse_data_url_pdf(data, get(part, "filename")) is .Some(doc) { return .Some(doc) }
+        }
+        return .Some(responses_text_block("[Unsupported input_file omitted: only base64 PDF data URLs are currently supported]"))
+    }
+    .None
+}
+
+priv fn responses_text_block(text: view str) -> std.json.Value {
+    let o = Obj.new()
+    o.set("type", jstr("text"))
+    o.set("text", jstr(text))
+    o.finish()
+}
+
+/// `partsToBlocks(content)` (openaiResponses.ts:440): blocks for a message
+/// with image or file parts, `.None` when it has none.
+priv fn parts_to_blocks(content: Option<view std.json.Value>) -> Option<Vec<std.json.Value>> fails { JsTypeError } {
+    let .Some(c) = content else { return .None }
+    if c is .Str(_) { return .None }
+    let .List { items } = c else {
+        fail JsTypeError { message: "content.some is not a function" }
+    }
+    for i in 0..items.len() {
+        require_non_null(.Some(items[i]), "type")?
+    }
+    let has_media = for i in 0..items.len() {
+        let t = get(items[i], "type")
+        if is_str(t, "input_image") || is_str(t, "input_file") { break true }
+    } else {
+        false
+    }
+    if !has_media { return .None }
+    let blocks: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if str_of(get(items[i], "text")) is .Some(s) {
+            blocks.push(responses_text_block(s))
+        } else if media_part_block(items[i]) is .Some(b) {
+            blocks.push(b)
+        }
+    }
+    .Some(blocks)
+}
+
+/// `toolOutputToContent(output)` (openaiResponses.ts:463).
+priv fn tool_output_content(output: Option<view std.json.Value>) -> std.json.Value {
+    let .Some(o) = output else { return jstr("") }
+    match o {
+        .Null => jstr(""),
+        .Str(s) => jstr(s),
+        .Object { .. } => jstr(stringify(o)),
+        .List { items } => {
+            let blocks: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let part = items[i]
+                if !truthy(.Some(part)) || !is_object_like(.Some(part)) { continue }
+                if str_of(get(part, "text")) is .Some(s) {
+                    blocks.push(responses_text_block(s))
+                } else if media_part_block(part) is .Some(b) {
+                    blocks.push(b)
+                } else {
+                    blocks.push(responses_text_block("[Unsupported ${to_js_string(get(part, "type"))} tool output part omitted]"))
+                }
+            }
+            if blocks.len() > 0 { list(move blocks) } else { jstr("") }
+        }
+        _ => jstr(to_js_string(output)),
+    }
+}
+
+/// `mapToolChoice(tc)` (openaiResponses.ts:486).
+priv fn responses_tool_choice(tc: Option<view std.json.Value>) -> Option<std.json.Value> {
+    if is_str(tc, "auto") { return .Some(responses_choice("auto", .None)) }
+    if is_str(tc, "required") { return .Some(responses_choice("any", .None)) }
+    if truthy(tc) && is_object_like(tc) {
+        let t = get_opt(tc, "type")
+        let name = get_opt(tc, "name")
+        if is_str(t, "function") && truthy(name) { return .Some(responses_choice("tool", name)) }
+        if is_str(t, "auto") { return .Some(responses_choice("auto", .None)) }
+        if is_str(t, "any") || is_str(t, "required") { return .Some(responses_choice("any", .None)) }
+    }
+    .None
+}
+
+priv fn responses_choice(kind: str, name: Option<view std.json.Value>) -> std.json.Value {
+    let o = Obj.new()
+    o.set("type", jstr(kind))
+    o.set_from("name", name)
+    o.finish()
+}
+
+/// A message under construction: every Responses message holds a block list.
+priv struct RMessage {
+    role: str
+    content: Vec<std.json.Value>
+}
+
+/// `pushBlock(role, block)` (openaiResponses.ts:518): a tool result is filed
+/// ahead of any text already in the message, since a tool_result must lead.
+priv fn push_rblock(mut messages: Vec<RMessage>, role: str, move block: std.json.Value) {
+    let n = messages.len()
+    if n > 0 && messages[n - 1].role == role {
+        let last = n - 1
+        if block_kind(block) == "tool_result" {
+            let first_text: Option<u64> = .None
+            for i in 0..messages[last].content.len() {
+                if block_kind(messages[last].content[i]) != "tool_result" {
+                    first_text = .Some(i)
+                    break
+                }
+            }
+            if first_text is .Some(at) {
+                let old = std.mem.replace(mut messages[last].content, [])
+                let rebuilt: Vec<std.json.Value> = []
+                let j: u64 = 0
+                let pending: Option<std.json.Value> = .Some(block)
+                for b in move old {
+                    if j == at {
+                        if std.mem.replace(mut pending, .None) is .Some(x) { rebuilt.push(x) }
+                    }
+                    rebuilt.push(move b)
+                    j += 1
+                }
+                messages[last].content = rebuilt
+            } else {
+                messages[last].content.push(move block)
+            }
+        } else {
+            messages[last].content.push(move block)
+        }
+        return
+    }
+    messages.push(RMessage { role: role.clone(), content: [block] })
+}
+
+priv fn block_kind(b: std.json.Value) -> str {
+    str_or_empty(get(b, "type"))
+}
+
+/// `translateResponsesToAnthropic(body)` (openaiResponses.ts:502). `.None` when
+/// `input` is missing: the caller answers 400 `input: Field required`.
+pub fn responses_request_to_anthropic(body: std.json.Value) -> Option<std.json.Value> fails { JsTypeError } {
+    let input = get(body, "input")
+    if nullish(input) { return .None }
+    let items: std.json.Value = .Null
+    if str_of(input) is .Some(text) {
+        let part = Obj.new()
+        part.set("type", jstr("input_text"))
+        part.set("text", jstr(text))
+        let msg = Obj.new()
+        msg.set("type", jstr("message"))
+        msg.set("role", jstr("user"))
+        msg.set("content", list([part.finish()]))
+        items = list([msg.finish()])
+    } else if input is .Some(v) {
+        if !(v is .List { .. }) {
+            fail JsTypeError { message: "items is not iterable" }
+        }
+        items = v.to_owned()
+    }
+
+    // System: instructions plus the developer/system messages that precede
+    // the conversation. One that arrives mid-history stays in the history, so
+    // the cached prompt prefix before it survives.
+    let system_parts: Vec<str> = []
+    let instructions = get(body, "instructions")
+    if truthy(instructions) { system_parts.push(to_js_string(instructions)) }
+
+    let messages: Vec<RMessage> = []
+    let conversation_started = false
+    let .List { items: list_items } = items else { return .None }
+    for i in 0..list_items.len() {
+        let item = list_items[i]
+        let Some(kind) = item_discriminator(item) else { continue }
+        if kind == "message" {
+            let role = get(item, "role")
+            let content = get(item, "content")
+            if is_str(role, "developer") || is_str(role, "system") {
+                let t = parts_to_text(content)?
+                if t.len() == 0 { continue }
+                if !conversation_started {
+                    system_parts.push(t)
+                    continue
+                }
+                push_rblock(mut messages, "user", responses_text_block(t))
+                continue
+            }
+            conversation_started = true
+            let r = if is_str(role, "assistant") { "assistant" } else { "user" }
+            if parts_to_blocks(content)? is .Some(blocks) {
+                for b in move blocks { push_rblock(mut messages, r, move b) }
+                continue
+            }
+            let text = parts_to_text(content)?
+            if text.len() > 0 { push_rblock(mut messages, r, responses_text_block(text)) }
+        } else if kind == "function_call" {
+            conversation_started = true
+            let args = get(item, "arguments")
+            let input_v = Obj.new().finish()
+            if truthy(args) {
+                let text = if str_of(args) is .Some(s) { s.to_owned() } else { to_js_string(args) }
+                input_v = parse(text) catch { std.json.Bad { .. } => Obj.new().finish() }
+            }
+            let ns = get(item, "namespace")
+            let b = Obj.new()
+            b.set("type", jstr("tool_use"))
+            b.set_from("id", get(item, "call_id"))
+            if truthy(ns) {
+                b.set("name", jstr(tool_alias_value(ns, get(item, "name"))?))
+            } else {
+                b.set_from("name", get(item, "name"))
+            }
+            b.set("input", input_v)
+            push_rblock(mut messages, "assistant", b.finish())
+        } else if kind == "function_call_output" || kind == "custom_tool_call_output" {
+            // Only a function_call_output opens the conversation.
+            if kind == "function_call_output" { conversation_started = true }
+            let b = Obj.new()
+            b.set("type", jstr("tool_result"))
+            b.set_from("tool_use_id", get(item, "call_id"))
+            b.set("content", tool_output_content(get(item, "output")))
+            push_rblock(mut messages, "user", b.finish())
+        } else if kind == "custom_tool_call" {
+            let inner = Obj.new()
+            inner.set("input", or_default(get(item, "input"), jstr("")))
+            let b = Obj.new()
+            b.set("type", jstr("tool_use"))
+            b.set_from("id", get(item, "call_id"))
+            b.set("name", jstr(tool_alias_value(get(item, "namespace"), get(item, "name"))?))
+            b.set("input", inner.finish())
+            push_rblock(mut messages, "assistant", b.finish())
+        }
+        // `reasoning` items are dropped (phase 1), as is anything unknown.
+    }
+
+    let msgs: Vec<std.json.Value> = []
+    for m in move messages {
+        let o = Obj.new()
+        o.set("role", jstr(m.role))
+        o.set("content", list(move m.content))
+        msgs.push(o.finish())
+    }
+    let result = Obj.new()
+    let model = get(body, "model")
+    result.set("model", if str_of(model) is .Some(s) { jstr(s) } else { jstr("") })
+    result.set("messages", list(move msgs))
+    result.set("max_tokens", or_default(get(body, "max_output_tokens"), num_u64(8192)))
+    result.set("stream", or_default(get(body, "stream"), .Bool(false)))
+    if system_parts.len() > 0 { result.set("system", jstr(std.text.join(system_parts, "\n\n"))) }
+    let tools = get(body, "tools")
+    if tools is .Some(.List { items: tool_items }) {
+        if tool_items.len() > 0 {
+            if tools is .Some(tv) { result.set("tools", list(responses_tools(tv.to_owned())?)) }
+        }
+    }
+    if responses_tool_choice(get(body, "tool_choice")) is .Some(tc) { result.set("tool_choice", tc) }
+    if get(body, "temperature") is .Some(v) { result.set("temperature", v.to_owned()) }
+    if get(body, "top_p") is .Some(v) { result.set("top_p", v.to_owned()) }
+    if get_opt(get(body, "reasoning"), "effort") is .Some(v) { result.set("reasoning_effort", v.to_owned()) }
+    .Some(result.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Response translation: Anthropic → Responses (non-streaming)
+// ---------------------------------------------------------------------------
+
+/// `ResponsesCtx` (openaiResponses.ts:640). The id and clock come from the
+/// caller: upstream uses `resp_` plus a dashless UUID, and
+/// `Math.floor(Date.now() / 1000)`.
+pub struct ResponsesContext {
+    pub response_id: str
+    pub model: str
+    pub created: u64
+    /// `reasoningRequested(body)`: emit the placeholder reasoning item.
+    pub reasoning_requested: bool = false
+    /// `buildResponsesToolAliases(request.tools)`.
+    pub tool_aliases: ToolAliases = ToolAliases.new()
+}
+
+/// `reasoningRequested(body)` (openaiResponses.ts:660).
+pub fn reasoning_requested(body: std.json.Value) -> bool {
+    let r = get(body, "reasoning")
+    if truthy(r) && is_object_like(r) { return true }
+    if get(body, "include") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Str(s) {
+                if s.starts_with("reasoning") { return true }
+            }
+        }
+    }
+    false
+}
+
+/// `mapUsage(usage)` (openaiResponses.ts:672), with JavaScript's `+` over the
+/// raw values.
+priv fn responses_usage(usage: Option<view std.json.Value>) -> std.json.Value {
+    let input = total_input_tokens(usage)
+    let output = or_default(get_opt(usage, "output_tokens"), num_u64(0))
+    let total = js_add(input, output)
+    let details = Obj.new()
+    details.set("cached_tokens", or_default(get_opt(usage, "cache_read_input_tokens"), num_u64(0)))
+    details.set("cache_write_tokens", or_default(get_opt(usage, "cache_creation_input_tokens"), num_u64(0)))
+    let o = Obj.new()
+    o.set("input_tokens", input)
+    o.set("output_tokens", output)
+    o.set("total_tokens", total)
+    o.set("input_tokens_details", details.finish())
+    o.finish()
+}
+
+/// Merged stream usage as the object upstream keeps.
+priv fn usage_value(u: Usage) -> std.json.Value {
+    let o = Obj.new()
+    if u.input_tokens is .Some(x) { o.set("input_tokens", num(x)) }
+    if u.output_tokens is .Some(x) { o.set("output_tokens", num(x)) }
+    if u.cache_read_input_tokens is .Some(x) { o.set("cache_read_input_tokens", num(x)) }
+    if u.cache_creation_input_tokens is .Some(x) { o.set("cache_creation_input_tokens", num(x)) }
+    o.finish()
+}
+
+/// `toResponsesStatus` (openaiResponses.ts:692).
+priv fn responses_status(stop_reason: Option<view std.json.Value>) -> str {
+    if is_str(stop_reason, "max_tokens") || is_str(stop_reason, "refusal") { "incomplete" } else { "completed" }
+}
+
+/// `incompleteDetails` (openaiResponses.ts:696).
+priv fn incomplete_details(stop_reason: Option<view std.json.Value>) -> std.json.Value {
+    let d = Obj.new()
+    d.set("reason", jstr(if is_str(stop_reason, "refusal") { "content_filter" } else { "max_output_tokens" }))
+    d.finish()
+}
+
+priv fn reasoning_item(response_id: str, status: str) -> std.json.Value {
+    let o = Obj.new()
+    o.set("type", jstr("reasoning"))
+    o.set("id", jstr("rs_$response_id"))
+    o.set("summary", empty_list())
+    o.set("encrypted_content", .Null)
+    o.set("status", jstr(status))
+    o.finish()
+}
+
+priv fn output_text_part(text: view str) -> std.json.Value {
+    let o = Obj.new()
+    o.set("type", jstr("output_text"))
+    o.set("text", jstr(text))
+    o.set("annotations", empty_list())
+    o.finish()
+}
+
+/// `translateAnthropicToResponses(res, ctx)` (openaiResponses.ts:705): text
+/// becomes one `message` item, tool_use blocks become call items, thinking is
+/// dropped.
+pub fn responses_from_anthropic(res: std.json.Value, ctx: ResponsesContext) -> std.json.Value fails { JsTypeError } {
+    if res is .Null {
+        fail JsTypeError { message: "Cannot read properties of null (reading 'content')" }
+    }
+    let content = or_default(get(res, "content"), empty_list())
+    let n = require_list(content, "res.content")?
+    let tools: Vec<std.json.Value> = []
+    let text_parts: Vec<std.json.Value> = []
+    for i in 0..n {
+        let block = content.at_view(i)
+        require_non_null(block, "type")?
+        let t = get_opt(block, "type")
+        if is_str(t, "text") {
+            if str_of(get_opt(block, "text")) is .Some(s) { text_parts.push(output_text_part(s)) }
+        } else if is_str(t, "tool_use") {
+            let call_id = to_js_string(get_opt(block, "id"))
+            let input = or_default(get_opt(block, "input"), Obj.new().finish())
+            tools.push(tool_call_item(ctx.tool_aliases, ToolCall {
+                id: "fc_$call_id", call_id, name: to_js_string(get_opt(block, "name")), args_json: stringify(input), status: "completed",
+            }))
+        }
+    }
+    let output: Vec<std.json.Value> = []
+    if ctx.reasoning_requested { output.push(reasoning_item(ctx.response_id, "completed")) }
+    if text_parts.len() > 0 {
+        let m = Obj.new()
+        m.set("type", jstr("message"))
+        m.set("id", jstr("msg_${ctx.response_id}"))
+        m.set("status", jstr("completed"))
+        m.set("role", jstr("assistant"))
+        m.set("content", list(move text_parts))
+        output.push(m.finish())
+    }
+    for t in move tools { output.push(move t) }
+
+    let stop = get(res, "stop_reason")
+    let status = responses_status(stop)
+    let o = Obj.new()
+    o.set("id", jstr(ctx.response_id))
+    o.set("object", jstr("response"))
+    o.set("created_at", num_u64(ctx.created))
+    o.set("model", jstr(ctx.model))
+    o.set("status", jstr(status))
+    if status == "incomplete" { o.set("incomplete_details", incomplete_details(stop)) }
+    o.set("output", list(move output))
+    o.set("usage", responses_usage(get(res, "usage")))
+    o.set("parallel_tool_calls", .Bool(true))
+    o.set("tool_choice", jstr("auto"))
+    o.set("tools", empty_list())
+    o.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Response translation: Anthropic SSE → Responses SSE (streaming)
+// ---------------------------------------------------------------------------
+
+/// `ResponsesSseEmission` (openaiResponses.ts:772): one SSE event to send.
+pub struct ResponsesEmission {
+    pub event: str
+    pub data: std.json.Value
+}
+
+/// `{"event": ..., "data": ...}`, upstream's emission object.
+pub fn ResponsesEmission.to_json(e: ResponsesEmission) -> std.json.Value {
+    let o = Obj.new()
+    o.set("event", jstr(e.event))
+    o.set("data", e.data.clone())
+    o.finish()
+}
+
+@derive(Copy, Eq)
+priv enum BlockKind {
+    Text
+    Tool
+    Skip
+}
+
+/// Per-open-block state, keyed by Anthropic block index.
+priv struct BlockState {
+    key: str
+    kind: BlockKind
+    output_index: u64
+    item_id: str
+    text: str
+    args: str
+    initial_input: Option<std.json.Value>
+    call_id: str
+    name: str
+    custom: bool
+}
+
+/// `createResponsesSseTranslator(ctx)` (openaiResponses.ts:781): one per stream.
+pub struct ResponsesStream {
+    ctx: ResponsesContext
+    seq: u64
+    output_index: u64
+    usage: Option<Usage>
+    created_emitted: bool
+    stop_reason: Option<str>
+    blocks: Vec<BlockState>
+    final_output: Vec<std.json.Value>
+}
+
+/// A translator for one stream.
+pub fn ResponsesStream.new(move ctx: ResponsesContext) -> ResponsesStream {
+    ResponsesStream {
+        ctx,
+        seq: 0,
+        output_index: 0,
+        usage: .None,
+        created_emitted: false,
+        stop_reason: .None,
+        blocks: [],
+        final_output: [],
+    }
+}
+
+/// The `Map` key of `event.index ?? 0`: JavaScript's SameValueZero over
+/// primitives. An object or array index is a fresh key that never matches.
+priv fn block_key(index: Option<view std.json.Value>) -> Option<str> {
+    let .Some(v) = index else { return .Some("n:0") }
+    match v {
+        .Null => .Some("n:0"),
+        .Number(_) => .Some("n:${number_string(number_of(v) ?? 0.0)}"),
+        .Str(s) => .Some("s:$s"),
+        .Bool(b) => .Some(if b { "b:1" } else { "b:0" }),
+        _ => .None,
+    }
+}
+
+priv fn ResponsesStream.slot(s: ResponsesStream, key: Option<str>) -> Option<u64> {
+    let .Some(k) = key else { return .None }
+    for i in 0..s.blocks.len() {
+        if s.blocks[i].key == k { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ResponsesStream.put(mut s: ResponsesStream, key: Option<str>, move st: BlockState) {
+    let .Some(k) = key else { return }
+    let state = BlockState { key: k.clone(), ..st }
+    if s.slot(key) is .Some(i) {
+        let _ = std.mem.replace(mut s.blocks[i], move state)
+    } else {
+        s.blocks.push(move state)
+    }
+}
+
+/// `emit(event, data)`: the payload carries its own `type` first and a
+/// `sequence_number` last; Codex's deserializer needs the `type`.
+priv fn ResponsesStream.emit(mut s: ResponsesStream, event: str, move data: Obj) -> ResponsesEmission {
+    let o = Obj.new()
+    o.set("type", jstr(event))
+    let fields = data.finish()
+    if fields is .Object { keys, values } {
+        for i in 0..keys.len() { o.set(keys[i], values[i].clone()) }
+    }
+    o.set("sequence_number", num_u64(s.seq))
+    s.seq += 1
+    ResponsesEmission { event: event.clone(), data: o.finish() }
+}
+
+priv fn ResponsesStream.envelope(s: ResponsesStream, status: str) -> Obj {
+    let o = Obj.new()
+    o.set("id", jstr(s.ctx.response_id))
+    o.set("object", jstr("response"))
+    o.set("created_at", num_u64(s.ctx.created))
+    o.set("model", jstr(s.ctx.model))
+    o.set("status", jstr(status))
+    o
+}
+
+/// Translates one Anthropic SSE event into the Responses events to send, in
+/// order.
+pub fn ResponsesStream.translate(mut s: ResponsesStream, event: std.json.Value) -> Vec<ResponsesEmission> {
+    let out: Vec<ResponsesEmission> = []
+    let kind = str_or_empty(get(event, "type"))
+    if kind == "message_start" {
+        let usage = get_opt(get(event, "message"), "usage")
+        if truthy(usage) && usage is .Some(u) { s.usage = .Some(merge_usage(s.usage, u)) }
+        if !s.created_emitted {
+            s.created_emitted = true
+            for name in ["response.created", "response.in_progress"] {
+                let env = s.envelope("in_progress")
+                env.set("output", empty_list())
+                let d = Obj.new()
+                d.set("response", env.finish())
+                out.push(s.emit(name, d))
+            }
+            // Placeholder reasoning item (#475): Codex hangs if it asked for
+            // reasoning and none appears.
+            if s.ctx.reasoning_requested {
+                let oi = s.output_index
+                s.output_index += 1
+                let added = Obj.new()
+                added.set("output_index", num_u64(oi))
+                added.set("item", reasoning_item(s.ctx.response_id, "in_progress"))
+                out.push(s.emit("response.output_item.added", added))
+                let item = reasoning_item(s.ctx.response_id, "completed")
+                s.final_output.push(item.clone())
+                let done = Obj.new()
+                done.set("output_index", num_u64(oi))
+                done.set("item", item)
+                out.push(s.emit("response.output_item.done", done))
+            }
+        }
+    } else if kind == "content_block_start" {
+        let key = block_key(get(event, "index"))
+        let cb_v = or_default(get(event, "content_block"), Obj.new().finish())
+        let cb: Option<view std.json.Value> = .Some(cb_v)
+        let cb_type = get_opt(cb, "type")
+        if is_str(cb_type, "text") {
+            let oi = s.output_index
+            s.output_index += 1
+            let item_id = "msg_${s.ctx.response_id}_$oi"
+            s.put(key, BlockState {
+                key: "", kind: .Text, output_index: oi, item_id: item_id.clone(), text: "", args: "",
+                initial_input: .None, call_id: "", name: "", custom: false,
+            })
+            let item = Obj.new()
+            item.set("type", jstr("message"))
+            item.set("id", jstr(item_id))
+            item.set("status", jstr("in_progress"))
+            item.set("role", jstr("assistant"))
+            item.set("content", empty_list())
+            let added = Obj.new()
+            added.set("output_index", num_u64(oi))
+            added.set("item", item.finish())
+            out.push(s.emit("response.output_item.added", added))
+            let part = Obj.new()
+            part.set("item_id", jstr(item_id))
+            part.set("output_index", num_u64(oi))
+            part.set("content_index", num_u64(0))
+            part.set("part", output_text_part(""))
+            out.push(s.emit("response.content_part.added", part))
+        } else if is_str(cb_type, "tool_use") {
+            let oi = s.output_index
+            s.output_index += 1
+            let id = get_opt(cb, "id")
+            let item_id = "fc_${to_js_string(id)}"
+            let call_id = to_js_string(.Some(or_default(id, jstr(""))))
+            let name = to_js_string(.Some(or_default(get_opt(cb, "name"), jstr(""))))
+            let custom = if s.ctx.tool_aliases.get(name) is .Some(a) { a.kind == "custom" } else { false }
+            let initial: Option<std.json.Value> = if get_opt(cb, "input") is .Some(x) { .Some(x.to_owned()) } else { .None }
+            s.put(key, BlockState {
+                key: "", kind: .Tool, output_index: oi, item_id: item_id.clone(), text: "", args: "",
+                initial_input: initial, call_id: call_id.clone(), name: name.clone(), custom,
+            })
+            let added = Obj.new()
+            added.set("output_index", num_u64(oi))
+            added.set("item", tool_call_item(s.ctx.tool_aliases, ToolCall { id: item_id, call_id, name, args_json: "", status: "in_progress" }))
+            out.push(s.emit("response.output_item.added", added))
+        } else {
+            // thinking / unknown: tracked so its deltas and stop are ignored.
+            s.put(key, BlockState {
+                key: "", kind: .Skip, output_index: 0, item_id: "", text: "", args: "",
+                initial_input: .None, call_id: "", name: "", custom: false,
+            })
+        }
+    } else if kind == "content_block_delta" {
+        let .Some(i) = s.slot(block_key(get(event, "index"))) else { return out }
+        let delta = get(event, "delta")
+        let delta_type = get_opt(delta, "type")
+        if s.blocks[i].kind is .Text && is_str(delta_type, "text_delta") {
+            if str_of(get_opt(delta, "text")) is .Some(text) {
+                s.blocks[i].text.push(text)
+                let d = Obj.new()
+                d.set("item_id", jstr(s.blocks[i].item_id))
+                d.set("output_index", num_u64(s.blocks[i].output_index))
+                d.set("content_index", num_u64(0))
+                d.set("delta", jstr(text))
+                out.push(s.emit("response.output_text.delta", d))
+            }
+        } else if s.blocks[i].kind is .Tool && is_str(delta_type, "input_json_delta") {
+            if str_of(get_opt(delta, "partial_json")) is .Some(partial) {
+                s.blocks[i].args.push(partial)
+                // A custom tool's payload is the `input` string inside Claude's
+                // JSON; Codex takes it whole from output_item.done.
+                if !s.blocks[i].custom {
+                    let d = Obj.new()
+                    d.set("item_id", jstr(s.blocks[i].item_id))
+                    d.set("output_index", num_u64(s.blocks[i].output_index))
+                    d.set("delta", jstr(partial))
+                    out.push(s.emit("response.function_call_arguments.delta", d))
+                }
+            }
+        }
+    } else if kind == "content_block_stop" {
+        let .Some(i) = s.slot(block_key(get(event, "index"))) else { return out }
+        let oi = s.blocks[i].output_index
+        let item_id = s.blocks[i].item_id.clone()
+        if s.blocks[i].kind is .Text {
+            let text = s.blocks[i].text.clone()
+            let d = Obj.new()
+            d.set("item_id", jstr(item_id))
+            d.set("output_index", num_u64(oi))
+            d.set("content_index", num_u64(0))
+            d.set("text", jstr(text))
+            out.push(s.emit("response.output_text.done", d))
+            let p = Obj.new()
+            p.set("item_id", jstr(item_id))
+            p.set("output_index", num_u64(oi))
+            p.set("content_index", num_u64(0))
+            p.set("part", output_text_part(text))
+            out.push(s.emit("response.content_part.done", p))
+            let item = Obj.new()
+            item.set("type", jstr("message"))
+            item.set("id", jstr(item_id))
+            item.set("status", jstr("completed"))
+            item.set("role", jstr("assistant"))
+            item.set("content", list([output_text_part(text)]))
+            let item = item.finish()
+            s.final_output.push(item.clone())
+            let done = Obj.new()
+            done.set("output_index", num_u64(oi))
+            done.set("item", item)
+            out.push(s.emit("response.output_item.done", done))
+        } else if s.blocks[i].kind is .Tool {
+            // A zero-argument tool can close without any JSON delta; its
+            // initial input is still a complete object. Nonempty deltas, even
+            // malformed ones, are kept as they are.
+            let args = if s.blocks[i].args.len() > 0 {
+                s.blocks[i].args.clone()
+            } else if s.blocks[i].initial_input is .Some(x) && !(x is .Null) {
+                stringify(x)
+            } else {
+                "{}"
+            }
+            if !s.blocks[i].custom {
+                let d = Obj.new()
+                d.set("item_id", jstr(item_id))
+                d.set("output_index", num_u64(oi))
+                d.set("arguments", jstr(args))
+                out.push(s.emit("response.function_call_arguments.done", d))
+            }
+            let item = tool_call_item(s.ctx.tool_aliases, ToolCall {
+                id: item_id.clone(), call_id: s.blocks[i].call_id.clone(), name: s.blocks[i].name.clone(), args_json: args.clone(), status: "completed",
+            })
+            s.final_output.push(item.clone())
+            let done = Obj.new()
+            done.set("output_index", num_u64(oi))
+            done.set("item", item)
+            out.push(s.emit("response.output_item.done", done))
+        }
+    } else if kind == "message_delta" {
+        let usage = get(event, "usage")
+        if truthy(usage) && usage is .Some(u) { s.usage = .Some(merge_usage(s.usage, u)) }
+        if str_of(get_opt(get(event, "delta"), "stop_reason")) is .Some(r) { s.stop_reason = .Some(r.to_owned()) }
+    } else if kind == "message_stop" {
+        let stop: Option<std.json.Value> = if s.stop_reason is .Some(r) { .Some(jstr(r)) } else { .None }
+        let stop_view: Option<view std.json.Value> = if stop is .Some(x) { .Some(x) } else { .None }
+        let status = responses_status(stop_view)
+        let usage_v: Option<std.json.Value> = if s.usage is .Some(u) { .Some(usage_value(u)) } else { .None }
+        let usage_view: Option<view std.json.Value> = if usage_v is .Some(x) { .Some(x) } else { .None }
+        let env = s.envelope(status)
+        env.set("output", list(s.final_output.clone()))
+        env.set("usage", responses_usage(usage_view))
+        env.set("parallel_tool_calls", .Bool(true))
+        env.set("tool_choice", jstr("auto"))
+        env.set("tools", empty_list())
+        if status == "incomplete" { env.set("incomplete_details", incomplete_details(stop_view)) }
+        let d = Obj.new()
+        d.set("response", env.finish())
+        out.push(s.emit(if status == "incomplete" { "response.incomplete" } else { "response.completed" }, d))
+    }
+    out
+}

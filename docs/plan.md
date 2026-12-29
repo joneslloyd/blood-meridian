@@ -30,7 +30,7 @@ Each item is done when the harness shows no differences for it:
 | P2 | SDK transport: translate the Python SDK's `subprocess_cli.py` and `query.py` to Blood. | S1. | running |
 | P3 | HTTP server skeleton: port 3456 binding, routing, health, admission and throttling, cancellation, error responses (`errors.ts`). Takes config as parameters until C1 lands. | S1. | running |
 | T1 | Client adapters and transforms (`adapters/`, `transforms/`, `adapter.ts`, `transform.ts`, `messages.ts`), as pure logic. | None. | running |
-| T2 | OpenAI translation (`openai.ts`, `openaiResponses.ts`), as pure logic. | None. | running |
+| T2 | OpenAI translation (`openai.ts`, `openaiResponses.ts`), as pure logic. | None. | done |
 | T3 | Model catalogue and mapping (`models.ts`), as pure logic. | None. | done |
 | P4 | `/v1/messages` (Anthropic), streaming and non-streaming. | P1, P2, P3, H1. | todo |
 | P5 | OpenAI-compatible endpoints (`/v1/chat/completions`, Responses). | P4. | todo |

@@ -1,0 +1,571 @@
+namespace blood_meridian.openai
+
+// JavaScript value semantics over `std.json.Value`, as upstream's untyped
+// TypeScript sees parsed JSON (upstream/src/proxy/openai.ts and
+// openaiResponses.ts read request bodies as `unknown`). An absent property is
+// `.None`, JavaScript's `undefined`. Output is serialised exactly as
+// `JSON.stringify` does it: integer-like keys first, numbers in
+// `Number#toString` form, and JavaScript's string escapes.
+
+/// Raised where upstream's property access on untrusted JSON would throw a
+/// JavaScript `TypeError` (for example `null.content`, or `.map` on a number).
+/// Upstream surfaces these as an unhandled exception, so the server answers 500.
+@derive(Eq, Show)
+pub struct JsTypeError {
+    pub message: str
+}
+
+/// The deepest `parse` nests, the most `std.json` allows. JavaScript has no
+/// fixed limit, only its stack.
+const PARSE_MAX_DEPTH: u64 = 256
+
+/// `JSON.parse`: a duplicate key keeps its first position and its last value.
+pub fn parse(text: str) -> std.json.Value fails { std.json.Bad } {
+    let v = std.json.decode_value_bytes(std.bytes.of_str(text), PARSE_MAX_DEPTH)?
+    dedupe(move v)
+}
+
+priv fn dedupe(move v: std.json.Value) -> std.json.Value {
+    match move v {
+        .Object { keys, values } => {
+            let ks: buf<str> = std.buf.new()
+            let vs: buf<std.json.Value> = std.buf.new()
+            let at: Map<str, u64> = Map.new()
+            let ins = keys
+            let ivs = values
+            for i in 0..ins.len() {
+                let item = dedupe(std.mem.replace(mut ivs[i], .Null))
+                if at.lookup(ins[i]) is .Some(j) {
+                    std.buf.set(mut vs, j, move item)
+                } else {
+                    at.insert(ins[i].clone(), ks.len())
+                    ks.push(ins[i].clone())
+                    vs.push(move item)
+                }
+            }
+            .Object { keys: ks, values: vs }
+        }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            let its = items
+            for i in 0..its.len() {
+                out.push(dedupe(std.mem.replace(mut its[i], .Null)))
+            }
+            .List { items: out }
+        }
+        other => other,
+    }
+}
+
+/// `JSON.stringify` of a value.
+pub fn stringify(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    stringify_into(v, mut out)
+    out.to_str() ?? ""
+}
+
+/// `JSON.stringify` of a possibly absent value: `undefined` stays `undefined`.
+pub fn stringify_opt(v: Option<view std.json.Value>) -> Option<str> {
+    if v is .Some(x) { .Some(stringify(x)) } else { .None }
+}
+
+priv fn stringify_into(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Number(n) => {
+            let x = std.num.parse_f64(n.text) ?? 0.0
+            if x.is_nan() || x.is_infinite() {
+                out.push_str("null")
+            } else {
+                out.push_str(number_string(x))
+            }
+        }
+        .Str(s) => quote_into(s, mut out),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                stringify_into(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            out.push_byte('{')
+            let order = key_order(keys)
+            for i in 0..order.len() {
+                if i > 0 { out.push_byte(',') }
+                let k = order[i]
+                quote_into(keys[k], mut out)
+                out.push_byte(':')
+                stringify_into(values[k], mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// JavaScript's own-key order: array-index keys ascending, then the rest in
+/// insertion order.
+priv fn key_order(keys: buf<str>) -> Vec<u64> {
+    let ints: Vec<(u64, u64)> = []
+    let rest: Vec<u64> = []
+    for i in 0..keys.len() {
+        if array_index(keys[i]) is .Some(n) {
+            ints.push((n, i))
+        } else {
+            rest.push(i)
+        }
+    }
+    let out: Vec<u64> = []
+    if ints.len() > 0 {
+        ints.sort_by { a, b => a.0.cmp(b.0) }
+        for p in ints { out.push(p.1) }
+    }
+    for i in rest { out.push(i) }
+    out
+}
+
+/// A canonical array index: `0`, or digits without a leading zero, below 2^32 - 1.
+priv fn array_index(k: str) -> Option<u64> {
+    if k.len() == 0 || k.len() > 10 { return .None }
+    if k.len() > 1 && k.byte(0) == '0' { return .None }
+    let n: u64 = 0
+    for i in 0..k.len() {
+        let c = k.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n >= 4294967295 { .None } else { .Some(n) }
+}
+
+/// `JSON.stringify` of a string.
+pub fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    quote_into(s, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn quote_into(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 0x20 && c != '"' && c != '\\' { continue }
+        if i > start { out.push_str(s[start..i]) }
+        start = i + 1
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == 0x08 {
+            out.push_str("\\b")
+        } else if c == 0x0c {
+            out.push_str("\\f")
+        } else {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(c >> 4))
+            out.push_byte(hex_digit(c & 15))
+        }
+    }
+    if s.len() > start { out.push_str(s[start..]) }
+    out.push_byte('"')
+}
+
+priv fn hex_digit(d: u8) -> u8 {
+    if d < 10 { '0' + d } else { 'a' + d - 10 }
+}
+
+/// `Number#toString` for a finite or non-finite double.
+pub fn number_string(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x.is_infinite() { return if x < 0.0 { "-Infinity" } else { "Infinity" } }
+    if x == 0.0 { return "0" }
+    let neg = x < 0.0
+    let a = if neg { 0.0 - x } else { x }
+    let out = std.bytes.Bytes.new()
+    if neg { out.push_byte('-') }
+    if a < 9007199254740992.0 && std.f64.floor(a) == a {
+        out.push_u64(a.to_u64())
+        return out.to_str() ?? ""
+    }
+    // Shortest round-trip digits from Blood's own formatting, re-laid out by
+    // ECMAScript's Number::toString rules.
+    let shown = "$a"
+    let digits = std.bytes.Bytes.new()
+    let int_digits: i64 = 0
+    let exp: i64 = 0
+    let seen_point = false
+    for i in 0..shown.len() {
+        let c = shown.byte(i)
+        if c == '.' {
+            seen_point = true
+        } else if c == 'e' || c == 'E' {
+            exp = parse_exponent(shown[i + 1..])
+            break
+        } else if c >= '0' && c <= '9' {
+            digits.push_byte(c)
+            if !seen_point { int_digits += 1 }
+        }
+    }
+    let ds = digits.to_str() ?? ""
+    let lead: u64 = 0
+    while lead < ds.len() && ds.byte(lead) == '0' { lead += 1 }
+    let trail: u64 = ds.len()
+    while trail > lead && ds.byte(trail - 1) == '0' { trail -= 1 }
+    let d: view str = ds[lead..trail]
+    let k = d.len().to_i64()
+    let n = int_digits + exp - lead.to_i64()
+    if k <= n && n <= 21 {
+        out.push_str(d)
+        for _ in 0..(n - k).to_u64() { out.push_byte('0') }
+    } else if 0 < n && n <= 21 {
+        out.push_str(d[0..n.to_u64()])
+        out.push_byte('.')
+        out.push_str(d[n.to_u64()..])
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.")
+        for _ in 0..(0 - n).to_u64() { out.push_byte('0') }
+        out.push_str(d)
+    } else {
+        let e = n - 1
+        out.push_str(d[0..1])
+        if k > 1 {
+            out.push_byte('.')
+            out.push_str(d[1..])
+        }
+        out.push_byte('e')
+        out.push_byte(if e < 0 { '-' } else { '+' })
+        out.push_u64((if e < 0 { 0 - e } else { e }).to_u64())
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_exponent(s: view str) -> i64 {
+    let neg = s.len() > 0 && s.byte(0) == '-'
+    let from: u64 = if s.len() > 0 && (s.byte(0) == '-' || s.byte(0) == '+') { 1 } else { 0 }
+    let n: i64 = 0
+    for i in from..s.len() {
+        n = n * 10 + (s.byte(i) - '0').to_i64()
+    }
+    if neg { 0 - n } else { n }
+}
+
+/// A JSON number holding `x`. A non-finite result serialises as `null`, as
+/// `JSON.stringify` writes it.
+pub fn num(x: f64) -> std.json.Value {
+    if x.is_nan() || x.is_infinite() { return .Null }
+    .Number(std.json.Number { text: number_string(x) })
+}
+
+/// A JSON number from an unsigned integer.
+pub fn num_u64(x: u64) -> std.json.Value {
+    let out: str = ""
+    std.text.push_u64(mut out, x)
+    .Number(std.json.Number { text: out })
+}
+
+/// A JSON number from a signed integer.
+pub fn num_i64(x: i64) -> std.json.Value {
+    let out: str = ""
+    std.text.push_i64(mut out, x)
+    .Number(std.json.Number { text: out })
+}
+
+/// A JSON string.
+pub fn jstr(s: view str) -> std.json.Value {
+    .Str(s.to_owned())
+}
+
+/// `s` with ASCII letters lowered, as `toLowerCase` treats ASCII.
+pub fn ascii_lower(s: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { out.push_byte(std.text.ascii_lower(s.byte(i))) }
+    out.to_str() ?? ""
+}
+
+/// The double a JSON number holds, `.None` for any other value.
+pub fn number_of(v: std.json.Value) -> Option<f64> {
+    if v is .Number(n) { (try std.num.parse_f64(n.text)).ok() } else { .None }
+}
+
+/// `typeof v === "number"` for a possibly absent value.
+pub fn number_opt(v: Option<view std.json.Value>) -> Option<f64> {
+    if v is .Some(x) { number_of(x) } else { .None }
+}
+
+/// A property of an object: `v.key` on a value that is not `null`. Arrays,
+/// strings, numbers and booleans have none of the named properties upstream
+/// reads, so they answer `undefined`.
+pub fn get(v: std.json.Value, key: str) -> Option<view std.json.Value> from { v } {
+    if v is .Object { .. } { v.get_view(key) } else { .None }
+}
+
+/// `v?.key`: `undefined` when `v` is itself absent.
+pub fn get_opt(v: Option<view std.json.Value>, key: str) -> Option<view std.json.Value> from { v } {
+    if v is .Some(x) { get(x, key) } else { .None }
+}
+
+/// `v.key` that throws on `null` and `undefined`, as JavaScript does.
+pub fn get_strict(v: Option<view std.json.Value>, key: str) -> Option<view std.json.Value> from { v } fails { JsTypeError } {
+    let .Some(x) = v else {
+        fail JsTypeError { message: "Cannot read properties of undefined (reading '$key')" }
+    }
+    if x is .Null {
+        fail JsTypeError { message: "Cannot read properties of null (reading '$key')" }
+    }
+    get(x, key)
+}
+
+/// The text of a string value: `typeof v === "string"`.
+pub fn str_of(v: Option<view std.json.Value>) -> Option<view str> from { v } {
+    if v is .Some(x) {
+        if x is .Str(s) { return .Some(s) }
+    }
+    .None
+}
+
+/// An owned copy of a string value's text, or `""` for anything else.
+pub fn str_or_empty(v: Option<view std.json.Value>) -> str {
+    if str_of(v) is .Some(s) { s.to_owned() } else { "" }
+}
+
+/// `v === want` for a string literal `want`.
+pub fn is_str(v: Option<view std.json.Value>, want: str) -> bool {
+    if str_of(v) is .Some(s) { s == want } else { false }
+}
+
+/// `v === undefined || v === null`.
+pub fn nullish(v: Option<view std.json.Value>) -> bool {
+    if v is .Some(x) { x is .Null } else { true }
+}
+
+/// `typeof v === "object" && v !== null`: objects and arrays.
+pub fn is_object_like(v: Option<view std.json.Value>) -> bool {
+    if v is .Some(x) { x is .Object { .. } || x is .List { .. } } else { false }
+}
+
+/// JavaScript truthiness.
+pub fn truthy(v: Option<view std.json.Value>) -> bool {
+    let .Some(x) = v else { return false }
+    match x {
+        .Null => false,
+        .Bool(b) => b,
+        .Number(n) => {
+            let f = std.num.parse_f64(n.text) ?? 0.0
+            !(f == 0.0 || f.is_nan())
+        }
+        .Str(s) => s.len() > 0,
+        _ => true,
+    }
+}
+
+/// `String(v)`, and what a template literal writes for `${v}`.
+pub fn to_js_string(v: Option<view std.json.Value>) -> str {
+    let .Some(x) = v else { return "undefined" }
+    value_string(x)
+}
+
+priv fn value_string(x: std.json.Value) -> str {
+    match x {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Number(n) => number_string(std.num.parse_f64(n.text) ?? 0.0),
+        .Str(s) => s.clone(),
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                if !(items[i] is .Null) { out.push(value_string(items[i])) }
+            }
+            out
+        }
+        .Object { .. } => "[object Object]",
+    }
+}
+
+/// `a + b` with JavaScript's coercions: numeric for numbers, booleans and
+/// `null`, string concatenation as soon as either side is a string, array or
+/// object.
+pub fn js_add(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    if is_concat_operand(a) || is_concat_operand(b) {
+        let s = value_string(a)
+        s.push(value_string(b))
+        return .Str(s)
+    }
+    num(to_number(a) + to_number(b))
+}
+
+priv fn is_concat_operand(v: std.json.Value) -> bool {
+    v is .Str(_) || v is .List { .. } || v is .Object { .. }
+}
+
+priv fn to_number(v: std.json.Value) -> f64 {
+    match v {
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Number(n) => std.num.parse_f64(n.text) ?? 0.0,
+        _ => 0.0,
+    }
+}
+
+/// `v ?? fallback`.
+pub fn or_default(v: Option<view std.json.Value>, move fallback: std.json.Value) -> std.json.Value {
+    if v is .Some(x) {
+        if !(x is .Null) { return x.to_owned() }
+    }
+    fallback
+}
+
+/// The length of `s` in UTF-16 code units, JavaScript's `String#length`.
+pub fn len16(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        n += if c >= 0x10000 { 2 } else { 1 }
+    }
+    n
+}
+
+/// `s.trim().length > 0`, with JavaScript's whitespace set.
+pub fn has_non_space(s: str) -> bool {
+    for c in s.chars() {
+        if !is_js_space(c) { return true }
+    }
+    false
+}
+
+/// ECMAScript `WhiteSpace` and `LineTerminator`, the code points `trim` strips.
+pub fn is_js_space(c: u32) -> bool {
+    if c == 0x09 || c == 0x0a || c == 0x0b || c == 0x0c || c == 0x0d || c == 0x20 { return true }
+    if c == 0xa0 || c == 0x1680 || c == 0x2028 || c == 0x2029 || c == 0x202f { return true }
+    if c == 0x205f || c == 0x3000 || c == 0xfeff { return true }
+    c >= 0x2000 && c <= 0x200a
+}
+
+/// `s.trim()` with JavaScript's whitespace set.
+pub fn js_trim(s: view str) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let seen = false
+    let at: u64 = 0
+    for c in s.chars() {
+        let w: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        if !is_js_space(c) {
+            if !seen {
+                start = at
+                seen = true
+            }
+            end = at + w
+        }
+        at += w
+    }
+    if !seen { return "" }
+    s[start..end]
+}
+
+/// An object under construction, with JavaScript's assignment semantics: a
+/// key set twice keeps its first position and takes the last value.
+pub struct Obj {
+    keys: buf<str>
+    values: buf<std.json.Value>
+}
+
+/// An empty object.
+pub fn Obj.new() -> Obj {
+    Obj { keys: std.buf.new(), values: std.buf.new() }
+}
+
+/// An object holding a copy of `v`'s own properties, as `{ ...v }` does. A
+/// spread array contributes its indexes as keys; any other value contributes
+/// nothing.
+pub fn Obj.spread(v: Option<view std.json.Value>) -> Obj {
+    let o = Obj.new()
+    let .Some(x) = v else { return o }
+    match x {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { o.set(keys[i], values[i].clone()) }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                let k: str = ""
+                std.text.push_u64(mut k, i)
+                o.set(k, items[i].clone())
+            }
+        }
+        _ => {}
+    }
+    o
+}
+
+/// `o[key] = v`.
+pub fn Obj.set(mut o: Obj, key: str, move v: std.json.Value) {
+    for i in 0..o.keys.len() {
+        if o.keys[i] == key {
+            std.buf.set(mut o.values, i, move v)
+            return
+        }
+    }
+    o.keys.push(key.clone())
+    o.values.push(move v)
+}
+
+/// `o[key] = v` where `v` might be `undefined`: an undefined member is left
+/// out, as `JSON.stringify` leaves it out.
+pub fn Obj.set_opt(mut o: Obj, key: str, move v: Option<std.json.Value>) {
+    match move v {
+        .Some(x) => o.set(key, move x),
+        .None => o.unset(key),
+    }
+}
+
+/// Copies a possibly absent property value under `key`.
+pub fn Obj.set_from(mut o: Obj, key: str, v: Option<view std.json.Value>) {
+    if v is .Some(x) { o.set(key, x.to_owned()) } else { o.unset(key) }
+}
+
+priv fn Obj.unset(mut o: Obj, key: str) {
+    let ks: buf<str> = std.buf.new()
+    let vs: buf<std.json.Value> = std.buf.new()
+    let found = false
+    for i in 0..o.keys.len() {
+        if o.keys[i] == key {
+            found = true
+        }
+    }
+    if !found { return }
+    for i in 0..o.keys.len() {
+        if o.keys[i] != key {
+            ks.push(o.keys[i].clone())
+            vs.push(std.mem.replace(mut o.values[i], .Null))
+        }
+    }
+    o.keys = ks
+    o.values = vs
+}
+
+/// The number of members.
+pub fn Obj.len(o: Obj) -> u64 {
+    o.keys.len()
+}
+
+/// The finished JSON object.
+pub fn Obj.finish(move o: Obj) -> std.json.Value {
+    .Object { keys: o.keys, values: o.values }
+}
+
+/// A JSON array of `items`.
+pub fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new()
+    for x in move items { out.push(move x) }
+    .List { items: out }
+}
+
+/// The empty JSON array.
+pub fn empty_list() -> std.json.Value {
+    .List { items: std.buf.new() }
+}

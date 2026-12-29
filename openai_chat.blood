@@ -1,0 +1,848 @@
+namespace blood_meridian.openai
+
+// OpenAI Chat Completions ⇄ Anthropic translation, ported from
+// upstream/src/proxy/openai.ts. Pure functions: no I/O. Request bodies are the
+// client's untyped JSON, so every read follows JavaScript's semantics, and a
+// read that throws in upstream fails with `JsTypeError` here.
+
+/// `OpenAiTranslationOptions` (openai.ts:110).
+@derive(Copy, Eq, Show)
+pub struct ChatOptions {
+    /// Keep append-only turns intact so Meridian can verify and resume lineage.
+    pub preserve_conversation_history: bool = false
+    /// Providers without native reasoning blocks must retain literal markup.
+    pub preserve_thinking_text: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Usage
+// ---------------------------------------------------------------------------
+
+/// `AnthropicUsage` after `mergeAnthropicUsage`: only numeric fields survive.
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    pub input_tokens: Option<f64> = .None
+    pub output_tokens: Option<f64> = .None
+    pub cache_read_input_tokens: Option<f64> = .None
+    pub cache_creation_input_tokens: Option<f64> = .None
+}
+
+/// `mergeAnthropicUsage(current, update)` (openai.ts:185): a field of `update`
+/// replaces the current one only when it is a number.
+pub fn merge_usage(current: Option<Usage>, update: std.json.Value) -> Usage {
+    let u = current ?? Usage {}
+    if number_opt(get(update, "input_tokens")) is .Some(x) { u.input_tokens = .Some(x) }
+    if number_opt(get(update, "output_tokens")) is .Some(x) { u.output_tokens = .Some(x) }
+    if number_opt(get(update, "cache_read_input_tokens")) is .Some(x) { u.cache_read_input_tokens = .Some(x) }
+    if number_opt(get(update, "cache_creation_input_tokens")) is .Some(x) { u.cache_creation_input_tokens = .Some(x) }
+    u
+}
+
+/// `totalAnthropicInputTokens` (openai.ts:197) over merged usage.
+pub fn Usage.total_input(u: Usage) -> f64 {
+    (u.input_tokens ?? 0.0) + (u.cache_read_input_tokens ?? 0.0) + (u.cache_creation_input_tokens ?? 0.0)
+}
+
+/// `totalAnthropicInputTokens` over raw response usage, with JavaScript's `+`.
+pub fn total_input_tokens(usage: Option<view std.json.Value>) -> std.json.Value {
+    let a = or_default(get_opt(usage, "input_tokens"), num_u64(0))
+    let b = or_default(get_opt(usage, "cache_read_input_tokens"), num_u64(0))
+    let c = or_default(get_opt(usage, "cache_creation_input_tokens"), num_u64(0))
+    js_add(js_add(a, b), c)
+}
+
+/// OpenAI's `usage` body for merged Anthropic usage: `prompt_tokens`,
+/// `completion_tokens`, `total_tokens`, and the cache details.
+priv fn chat_usage_from(u: Usage) -> std.json.Value {
+    let prompt = u.total_input()
+    let completion = u.output_tokens ?? 0.0
+    let details = Obj.new()
+    details.set("cached_tokens", num(u.cache_read_input_tokens ?? 0.0))
+    details.set("cache_write_tokens", num(u.cache_creation_input_tokens ?? 0.0))
+    let o = Obj.new()
+    o.set("prompt_tokens", num(prompt))
+    o.set("completion_tokens", num(completion))
+    o.set("total_tokens", num(prompt + completion))
+    o.set("prompt_tokens_details", details.finish())
+    o.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Content helpers
+// ---------------------------------------------------------------------------
+
+/// `extractOpenAiContent` (openai.ts:401).
+pub fn extract_content(content: std.json.Value) -> str fails { JsTypeError } {
+    if content is .Str(s) { return s.clone() }
+    let .List { items } = content else {
+        fail JsTypeError { message: "content.map is not a function" }
+    }
+    let out: str = ""
+    for i in 0..items.len() {
+        let p = items[i]
+        if p is .Null {
+            fail JsTypeError { message: "Cannot read properties of null (reading 'type')" }
+        }
+        let t = get(p, "type")
+        if is_str(t, "text") {
+            if str_of(get(p, "text")) is .Some(s) {
+                out.push(s)
+                continue
+            }
+        }
+        if is_str(t, "image_url") {
+            out.push("[Image attached]")
+        } else if is_str(t, "file") {
+            out.push("[Document attached]")
+        }
+    }
+    out
+}
+
+/// `parseDataUrlImage` (openai.ts:434): a base64 data URL of an image type the
+/// API accepts, as an Anthropic image block.
+pub fn parse_data_url_image(url: str) -> Option<std.json.Value> {
+    if !url.starts_with("data:image/") { return .None }
+    let at: u64 = 11
+    while at < url.len() && is_media_type_char(url.byte(at)) { at += 1 }
+    if at == 11 { return .None }
+    if !url[at..].starts_with(";base64,") { return .None }
+    let data: view str = url[at + 8..]
+    if data.len() == 0 { return .None }
+    let raw = ascii_lower(url[5..at])
+    let media = if raw == "image/jpg" { "image/jpeg" } else { raw }
+    if media != "image/jpeg" && media != "image/png" && media != "image/gif" && media != "image/webp" {
+        return .None
+    }
+    let source = Obj.new()
+    source.set("type", jstr("base64"))
+    source.set("media_type", jstr(media))
+    source.set("data", jstr(data))
+    let o = Obj.new()
+    o.set("type", jstr("image"))
+    o.set("source", source.finish())
+    .Some(o.finish())
+}
+
+priv fn is_media_type_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-'
+}
+
+/// `parseDataUrlPdf` (openai.ts:455): a base64 PDF data URL (the prefix is
+/// matched case-insensitively) as an Anthropic document block. `title` is kept
+/// when truthy.
+pub fn parse_data_url_pdf(url: str, title: Option<view std.json.Value>) -> Option<std.json.Value> {
+    let prefix = "data:application/pdf;base64,"
+    if url.len() <= prefix.len() { return .None }
+    if ascii_lower(url[0..prefix.len()]) != prefix { return .None }
+    let source = Obj.new()
+    source.set("type", jstr("base64"))
+    source.set("media_type", jstr("application/pdf"))
+    source.set("data", jstr(url[prefix.len()..]))
+    let o = Obj.new()
+    o.set("type", jstr("document"))
+    if truthy(title) { o.set_from("title", title) }
+    o.set("source", source.finish())
+    .Some(o.finish())
+}
+
+priv fn text_block(text: str) -> std.json.Value {
+    let o = Obj.new()
+    o.set("type", jstr("text"))
+    o.set("text", jstr(text))
+    o.finish()
+}
+
+/// `translateOpenAiContentToAnthropic` (openai.ts:466).
+priv fn content_blocks(content: std.json.Value) -> Vec<std.json.Value> fails { JsTypeError } {
+    if content is .Str(s) { return [text_block(s)] }
+    let .List { items } = content else {
+        fail JsTypeError { message: "content is not iterable" }
+    }
+    let parts: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let part = items[i]
+        if part is .Null {
+            fail JsTypeError { message: "Cannot read properties of null (reading 'type')" }
+        }
+        let t = get(part, "type")
+        if is_str(t, "text") {
+            if str_of(get(part, "text")) is .Some(s) {
+                parts.push(text_block(s))
+                continue
+            }
+        }
+        if is_str(t, "refusal") {
+            if str_of(get(part, "refusal")) is .Some(s) {
+                parts.push(text_block(s))
+                continue
+            }
+        }
+        if is_str(t, "image_url") {
+            if str_of(get_opt(get(part, "image_url"), "url")) is .Some(url) {
+                if parse_data_url_image(url) is .Some(img) {
+                    parts.push(img)
+                    continue
+                }
+            }
+            parts.push(text_block("[Unsupported image_url omitted: only data URLs are currently supported]"))
+            continue
+        }
+        if is_str(t, "file") {
+            let file = get(part, "file")
+            let doc: Option<std.json.Value> = .None
+            if str_of(get_opt(file, "file_data")) is .Some(data) {
+                doc = parse_data_url_pdf(data, get_opt(file, "filename"))
+            }
+            parts.push(doc ?? text_block("[Unsupported file omitted: only base64 PDF data URLs are currently supported]"))
+            continue
+        }
+        if !is_str(t, "text") {
+            parts.push(text_block("[Unsupported ${to_js_string(t)} content part omitted]"))
+        }
+    }
+    parts
+}
+
+/// The type of a block this module built.
+priv fn block_type(b: std.json.Value) -> str {
+    if str_of(get(b, "type")) is .Some(t) { t.to_owned() } else { "" }
+}
+
+/// `summarizeAnthropicContent` (openai.ts:512) over one turn's content.
+priv fn summarize(content: TurnContent) -> str {
+    match content {
+        .Text(s) => s.clone(),
+        .Blocks(blocks) => {
+            let out: str = ""
+            for b in blocks {
+                let t = block_type(b)
+                if t == "text" {
+                    out.push(str_of(get(b, "text")) ?? "")
+                } else if t == "thinking" {
+                    out.push("\n<think>\n")
+                    out.push(to_js_string(get(b, "thinking")))
+                    out.push("\n</think>\n")
+                } else if t == "tool_use" {
+                    out.push("\n<tool_call name=\"")
+                    out.push(to_js_string(get(b, "name")))
+                    out.push("\">\n")
+                    out.push(stringify_opt(get(b, "input")) ?? "undefined")
+                    out.push("\n</tool_call>\n")
+                } else if t == "tool_result" {
+                    let c = get(b, "content")
+                    if str_of(c) is .Some(s) {
+                        out.push("\n<tool_result>\n")
+                        out.push(s)
+                        out.push("\n</tool_result>\n")
+                    } else if c is .Some(.List { items }) {
+                        for j in 0..items.len() {
+                            if block_type(items[j]) == "text" {
+                                out.push("\n<tool_result>\n")
+                                out.push(to_js_string(get(items[j], "text")))
+                                out.push("\n</tool_result>\n")
+                            }
+                        }
+                    }
+                } else if t == "image" {
+                    out.push("[Image attached]")
+                } else if t == "document" {
+                    out.push("[Document attached]")
+                }
+            }
+            out
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request translation: OpenAI → Anthropic
+// ---------------------------------------------------------------------------
+
+/// An Anthropic turn's content: a plain string or a list of blocks.
+priv enum TurnContent {
+    Text(str)
+    Blocks(Vec<std.json.Value>)
+}
+
+priv struct Turn {
+    role: str
+    content: TurnContent
+}
+
+priv fn turn_value(move t: Turn) -> std.json.Value {
+    let o = Obj.new()
+    o.set("role", jstr(t.role))
+    match move t.content {
+        .Text(s) => o.set("content", jstr(s)),
+        .Blocks(blocks) => o.set("content", list(move blocks)),
+    }
+    o.finish()
+}
+
+/// `translateResponseFormat` (openai.ts:548). `.None` is `undefined`.
+priv fn response_format(format: Option<view std.json.Value>) -> Option<std.json.Value> {
+    if nullish(format) { return .None }
+    let .Some(f) = format else { return .None }
+    if !is_object_like(format) { return .Some(f.to_owned()) }
+    let t = get(f, "type")
+    if is_str(t, "text") { return .None }
+    let o = Obj.new()
+    if is_str(t, "json_schema") {
+        o.set("type", jstr("json_schema"))
+        o.set_from("schema", get_opt(get(f, "json_schema"), "schema"))
+        return .Some(o.finish())
+    }
+    o.set_from("type", t)
+    .Some(o.finish())
+}
+
+/// `translateToolChoice` (openai.ts:576).
+priv fn chat_tool_choice(choice: Option<view std.json.Value>) -> Option<std.json.Value> {
+    if is_str(choice, "auto") { return .Some(tool_choice_value("auto", .None)) }
+    if is_str(choice, "required") { return .Some(tool_choice_value("any", .None)) }
+    let .Some(c) = choice else { return .None }
+    if !(c is .Object { .. }) { return .None }
+    if !is_str(get(c, "type"), "function") { return .None }
+    let f = get(c, "function")
+    if !(f is .Some(.Object { .. })) { return .None }
+    if str_of(get_opt(f, "name")) is .Some(name) {
+        if has_non_space(name) { return .Some(tool_choice_value("tool", .Some(name))) }
+    }
+    .None
+}
+
+priv fn tool_choice_value(kind: str, name: Option<view str>) -> std.json.Value {
+    let o = Obj.new()
+    o.set("type", jstr(kind))
+    if name is .Some(n) { o.set("name", jstr(n)) }
+    o.finish()
+}
+
+/// `{ __raw: arguments }`, or the parsed arguments when they are a JSON object
+/// (openai.ts:671). `JSON.parse` coerces a non-string argument with `String()`
+/// first, and `undefined` cannot parse at all.
+priv fn tool_call_input(args: Option<view std.json.Value>) -> std.json.Value {
+    if args is .Some(a) {
+        let text = if a is .Str(s) { s.clone() } else { to_js_string(args) }
+        let parsed = parse(text) catch { std.json.Bad { .. } => .Null }
+        if parsed is .Object { .. } { return parsed }
+    }
+    let raw = Obj.new()
+    raw.set_from("__raw", args)
+    raw.finish()
+}
+
+/// The values `for (const x of v)` visits: an array's items, or a string's
+/// UTF-16 code units (each a one-unit string, which has none of the
+/// properties upstream reads). Anything else is not iterable.
+priv fn iterable_len(v: std.json.Value, what: str) -> u64 fails { JsTypeError } {
+    match v {
+        .List { items } => items.len(),
+        .Str(s) => len16(s),
+        _ => fail JsTypeError { message: "$what is not iterable" },
+    }
+}
+
+/// The item at `i` of an iterable: `.None` stands for a string's code unit.
+priv fn iterable_at(v: std.json.Value, i: u64) -> Option<view std.json.Value> from { v } {
+    if v is .List { items } { .Some(items[i]) } else { .None }
+}
+
+/// `translateOpenAiToAnthropic` (openai.ts:602). `.None` means the caller
+/// answers 400 (`messages: Field required`): there were no messages, or a
+/// tool was not a function tool.
+pub fn chat_request_to_anthropic(body: std.json.Value, options: ChatOptions) -> Option<std.json.Value> fails { JsTypeError } {
+    if body is .Null {
+        fail JsTypeError { message: "Cannot read properties of null (reading 'messages')" }
+    }
+    let messages = or_default(get(body, "messages"), empty_list())
+    let count = if messages is .List { items } {
+        items.len()
+    } else if messages is .Str(s) {
+        len16(s)
+    } else {
+        // `.length` is undefined, so not 0: the loop then throws.
+        fail JsTypeError { message: "messages is not iterable" }
+    }
+    if count == 0 { return .None }
+
+    let system_parts: Vec<str> = []
+    let turns: Vec<Turn> = []
+    for i in 0..count {
+        let msg = iterable_at(messages, i)
+        if msg is .Some(.Null) {
+            fail JsTypeError { message: "Cannot read properties of null (reading 'content')" }
+        }
+        let content = or_default(get_opt(msg, "content"), jstr(""))
+        let text = extract_content(content)?
+        let role = get_opt(msg, "role")
+        if is_str(role, "system") {
+            if text.len() > 0 { system_parts.push(text) }
+        } else if is_str(role, "tool") {
+            let block = Obj.new()
+            block.set("type", jstr("tool_result"))
+            block.set("tool_use_id", or_default(get_opt(msg, "tool_call_id"), jstr("")))
+            block.set("content", list(content_blocks(content)?))
+            let block = block.finish()
+            if turns.len() > 0 && previous_is_result_batch(turns[turns.len() - 1]) {
+                let last = turns.len() - 1
+                if turns[last].content is .Blocks(_) {
+                    push_block(mut turns[last], move block)
+                }
+            } else {
+                turns.push(Turn { role: "user", content: .Blocks([block]) })
+            }
+        } else if is_str(role, "assistant") {
+            turns.push(assistant_turn(msg, content, options)?)
+        } else {
+            turns.push(Turn { role: "user", content: .Blocks(content_blocks(content)?) })
+        }
+    }
+
+    let tools: Vec<std.json.Value> = []
+    let req_tools = or_default(get(body, "tools"), empty_list())
+    let tool_count = iterable_len(req_tools, "body.tools")?
+    for i in 0..tool_count {
+        let req_tool = iterable_at(req_tools, i)
+        if req_tool is .Some(.Null) {
+            fail JsTypeError { message: "Cannot read properties of null (reading 'type')" }
+        }
+        if !is_str(get_opt(req_tool, "type"), "function") {
+            // Other tool types than "function" are not supported.
+            return .None
+        }
+        let tool = get_strict(get_opt(req_tool, "function"), "name")?
+        let f = get_opt(req_tool, "function")
+        let t = Obj.new()
+        t.set_from("name", tool)
+        t.set("description", or_default(get_opt(f, "description"), jstr("")))
+        t.set_from("input_schema", get_opt(f, "parameters"))
+        t.set_from("strict", get_opt(f, "strict"))
+        tools.push(t.finish())
+    }
+
+    // An unkeyed request packs prior turns into system context so each request
+    // is a fresh session (see the design note at the top of openai.ts).
+    let system_prompt = std.text.join(system_parts, "\n")
+    let to_send: Vec<Turn> = []
+    if turns.len() > 1 && !options.preserve_conversation_history {
+        let lines: Vec<str> = []
+        for i in 0..turns.len() - 1 {
+            lines.push("${turns[i].role}: ${summarize(turns[i].content)}")
+        }
+        let history = std.text.join(lines, "\n")
+        let block = "<conversation_history>\n$history\n</conversation_history>\n\nContinue this conversation naturally. Respond to the user's latest message."
+        system_prompt = if system_prompt.len() > 0 { "$system_prompt\n\n$block" } else { block }
+        let last = turns.pop() catch { NotFound { .. } => Turn { role: "user", content: .Text("") } }
+        to_send.push(move last)
+    } else {
+        to_send = turns
+    }
+
+    let tool_total = tools.len()
+    let msgs: Vec<std.json.Value> = []
+    for t in move to_send { msgs.push(turn_value(move t)) }
+    let result = Obj.new()
+    result.set("model", or_default(get(body, "model"), jstr(blood_meridian.models.CANONICAL_SONNET_MODEL)))
+    result.set("messages", list(move msgs))
+    let max_tokens = or_default(get(body, "max_completion_tokens"), num_u64(8192))
+    result.set("max_tokens", or_default(get(body, "max_tokens"), max_tokens))
+    result.set("tools", list(move tools))
+    result.set("stream", or_default(get(body, "stream"), .Bool(false)))
+    if system_prompt.len() > 0 { result.set("system", jstr(system_prompt)) }
+    if tool_total > 0 {
+        if chat_tool_choice(get(body, "tool_choice")) is .Some(tc) { result.set("tool_choice", tc) }
+    }
+    if get(body, "temperature") is .Some(v) { result.set("temperature", v.to_owned()) }
+    if get(body, "top_p") is .Some(v) { result.set("top_p", v.to_owned()) }
+    if get(body, "reasoning_effort") is .Some(v) { result.set("reasoning_effort", v.to_owned()) }
+
+    // Structured output: `response_format`, or the Anthropic-shaped
+    // `output_config.format` some clients send here. Both are forwarded
+    // unvalidated; parseOutputFormat rejects bad ones at the HTTP boundary.
+    let output_config = get(body, "output_config")
+    let format: Option<std.json.Value> = response_format(get(body, "response_format"))
+    if format.is_none() {
+        if get_opt(output_config, "format") is .Some(f) { format = .Some(f.to_owned()) }
+    }
+    let effort = get_opt(output_config, "effort")
+    if effort.is_some() || format.is_some() {
+        let oc = Obj.new()
+        oc.set_from("effort", effort)
+        if move format is .Some(f) { oc.set("format", move f) }
+        result.set("output_config", oc.finish())
+    }
+    .Some(result.finish())
+}
+
+/// The previous turn is a user turn holding only tool results, so the next
+/// result joins it (openai.ts:629).
+priv fn previous_is_result_batch(t: Turn) -> bool {
+    if t.role != "user" { return false }
+    let .Blocks(blocks) = t.content else { return false }
+    if blocks.len() == 0 { return false }
+    for b in blocks {
+        if block_type(b) != "tool_result" { return false }
+    }
+    true
+}
+
+priv fn push_block(mut t: Turn, move block: std.json.Value) {
+    let taken = std.mem.replace(mut t.content, .Text(""))
+    match move taken {
+        .Blocks(blocks) => {
+            let bs = blocks
+            bs.push(move block)
+            t.content = .Blocks(bs)
+        }
+        other => {
+            t.content = other
+        }
+    }
+}
+
+/// The assistant branch of `translateOpenAiToAnthropic` (openai.ts:639).
+priv fn assistant_turn(msg: Option<view std.json.Value>, content: std.json.Value, options: ChatOptions) -> Turn fails { JsTypeError } {
+    let msg_content = content_blocks(content)?
+    let out: Vec<std.json.Value> = []
+
+    let think_text: Option<str> = .None
+    if msg_content.len() > 0 && block_type(msg_content[0]) == "text" {
+        let first = str_of(get(msg_content[0], "text")) ?? ""
+        if first.starts_with("<think>") { think_text = .Some(first.to_owned()) }
+    }
+    let end_of_think: Option<u64> = .None
+    if think_text is .Some(t) {
+        end_of_think = (try t.find("</think>")).ok()
+    }
+    let split = !options.preserve_thinking_text && end_of_think.is_some()
+    if split && think_text is .Some(first) && end_of_think is .Some(end) {
+        // Skip one optional newline after </think>, but tolerate its absence
+        // rather than dropping the first character of the answer.
+        let thinking = Obj.new()
+        thinking.set("type", jstr("thinking"))
+        thinking.set("thinking", jstr(first[7..end]))
+        out.push(thinking.finish())
+        let text_start = end + 8
+        if text_start < first.len() && first.byte(text_start) == '\n' { text_start += 1 }
+        if text_start < first.len() { out.push(text_block(first[text_start..])) }
+        for i in 1..msg_content.len() { out.push(msg_content[i].clone()) }
+    } else {
+        for b in move msg_content { out.push(move b) }
+    }
+
+    let tool_calls = get_opt(msg, "tool_calls")
+    if truthy(tool_calls) {
+        let .Some(.List { items }) = tool_calls else {
+            fail JsTypeError { message: "toolCalls.filter is not a function" }
+        }
+        for i in 0..items.len() {
+            let call = items[i]
+            if call is .Null {
+                fail JsTypeError { message: "Cannot read properties of null (reading 'type')" }
+            }
+            if !is_str(get(call, "type"), "function") { continue }
+            let f = get(call, "function")
+            let args = get_strict(f, "arguments")?
+            let b = Obj.new()
+            b.set("type", jstr("tool_use"))
+            b.set_from("id", get(call, "id"))
+            b.set_from("name", get_opt(f, "name"))
+            b.set("input", tool_call_input(args))
+            out.push(b.finish())
+        }
+    }
+
+    // A lone text block flattens to a plain string.
+    if out.len() == 1 && block_type(out[0]) == "text" {
+        let text = str_of(get(out[0], "text")) ?? ""
+        return Turn { role: "assistant", content: .Text(text.to_owned()) }
+    }
+    Turn { role: "assistant", content: .Blocks(out) }
+}
+
+// ---------------------------------------------------------------------------
+// Response translation: Anthropic → OpenAI (non-streaming)
+// ---------------------------------------------------------------------------
+
+/// `toFinishReason` (openai.ts:792).
+pub fn finish_reason(stop_reason: Option<view std.json.Value>) -> str {
+    if is_str(stop_reason, "max_tokens") { return "length" }
+    if is_str(stop_reason, "tool_use") { return "tool_calls" }
+    if is_str(stop_reason, "refusal") { return "content_filter" }
+    "stop"
+}
+
+/// The array a response's `content ?? []` names, failing as `.filter` would on
+/// anything else.
+priv fn content_list(response: std.json.Value) -> std.json.Value fails { JsTypeError } {
+    let content = or_default(get(response, "content"), empty_list())
+    if !(content is .List { .. }) {
+        fail JsTypeError { message: "contentBlocks.filter is not a function" }
+    }
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(.Null) {
+            fail JsTypeError { message: "Cannot read properties of null (reading 'type')" }
+        }
+    }
+    content
+}
+
+/// `Array#join` of `b[key]` over the blocks of one type: `null` and
+/// `undefined` join as empty strings.
+priv fn join_field(blocks: std.json.Value, kind: str, key: str) -> str {
+    let out: str = ""
+    let .List { items } = blocks else { return out }
+    for i in 0..items.len() {
+        if !is_str(get(items[i], "type"), kind) { continue }
+        let v = get(items[i], key)
+        if !nullish(v) { out.push(to_js_string(v)) }
+    }
+    out
+}
+
+/// `translateAnthropicToOpenAi` (openai.ts:806). `thinking_passthrough` is
+/// `options?.thinkingPassthrough`: only an explicit `false` strips thinking.
+pub fn chat_response_from_anthropic(response: std.json.Value, completion_id: str, model: str, created: u64, thinking_passthrough: Option<bool>) -> std.json.Value fails { JsTypeError } {
+    if response is .Null {
+        fail JsTypeError { message: "Cannot read properties of null (reading 'content')" }
+    }
+    let blocks = content_list(response)?
+    let content: str = ""
+    let tool_calls: Vec<std.json.Value> = []
+    if blocks is .List { items } {
+        for i in 0..items.len() {
+            let b = items[i]
+            let t = get(b, "type")
+            if is_str(t, "text") {
+                if str_of(get(b, "text")) is .Some(s) { content.push(s) }
+            } else if is_str(t, "tool_use") {
+                let f = Obj.new()
+                f.set_from("name", get(b, "name"))
+                if stringify_opt(get(b, "input")) is .Some(args) { f.set("arguments", jstr(args)) }
+                let call = Obj.new()
+                call.set("type", jstr("function"))
+                call.set_from("id", get(b, "id"))
+                call.set("function", f.finish())
+                tool_calls.push(call.finish())
+            }
+        }
+    }
+    let thinking = if thinking_passthrough is .Some(false) { "" } else { join_field(blocks, "thinking", "thinking") }
+
+    let usage = get(response, "usage")
+    let prompt = total_input_tokens(usage)
+    let completion = or_default(get_opt(usage, "output_tokens"), num_u64(0))
+    let total = js_add(prompt, completion)
+
+    let message = Obj.new()
+    message.set("role", jstr("assistant"))
+    message.set("content", if content.len() > 0 { jstr(content) } else { .Null })
+    if thinking.len() > 0 { message.set("reasoning_content", jstr(thinking)) }
+    if tool_calls.len() > 0 { message.set("tool_calls", list(move tool_calls)) }
+
+    let choice = Obj.new()
+    choice.set("index", num_u64(0))
+    choice.set("message", message.finish())
+    choice.set("finish_reason", jstr(finish_reason(get(response, "stop_reason"))))
+
+    let details = Obj.new()
+    details.set("cached_tokens", or_default(get_opt(usage, "cache_read_input_tokens"), num_u64(0)))
+    details.set("cache_write_tokens", or_default(get_opt(usage, "cache_creation_input_tokens"), num_u64(0)))
+    let u = Obj.new()
+    u.set("prompt_tokens", prompt)
+    u.set("completion_tokens", completion)
+    u.set("total_tokens", total)
+    u.set("prompt_tokens_details", details.finish())
+
+    let o = Obj.new()
+    o.set("id", jstr(completion_id))
+    o.set("object", jstr("chat.completion"))
+    o.set("created", num_u64(created))
+    o.set("model", jstr(model))
+    o.set("choices", list([choice.finish()]))
+    o.set("usage", u.finish())
+    o.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Stream translation: Anthropic SSE event → OpenAI SSE chunk
+// ---------------------------------------------------------------------------
+
+/// `SseTranslatorContext` (openai.ts:902). The id and clock come from the
+/// caller: upstream uses `chatcmpl-${randomUUID()}` and
+/// `Math.floor(Date.now() / 1000)`.
+pub struct ChatStreamContext {
+    pub completion_id: str
+    pub model: str
+    pub created: u64
+    /// `.Some(false)` strips thinking; `.None` and `.Some(true)` pass it through.
+    pub thinking_passthrough: Option<bool> = .None
+    pub include_usage: bool = false
+}
+
+/// `createSseTranslator` (openai.ts:930): one per completion stream.
+pub struct ChatStream {
+    ctx: ChatStreamContext
+    /// -1 until the first tool starts.
+    tool_call_index: i64
+    /// Tool-call index by Anthropic block index (a JavaScript number's text).
+    by_block: Map<str, i64>
+    last_usage: Option<Usage>
+}
+
+/// A translator for one stream.
+pub fn ChatStream.new(move ctx: ChatStreamContext) -> ChatStream {
+    ChatStream { ctx, tool_call_index: -1, by_block: Map.new(), last_usage: .None }
+}
+
+/// Translates one Anthropic SSE event to a `chat.completion.chunk`, or `.None`
+/// for an event the client never sees.
+pub fn ChatStream.translate(mut s: ChatStream, event: std.json.Value) -> Option<std.json.Value> {
+    let block_index: Option<str> = .None
+    if number_opt(get(event, "index")) is .Some(x) { block_index = .Some(number_string(x)) }
+    let event_tool_call_index = s.tool_call_index
+    let kind = get(event, "type")
+    if is_str(kind, "content_block_start") {
+        let cb = get(event, "content_block")
+        if is_str(get_opt(cb, "type"), "tool_use") && str_of(get_opt(cb, "name")).is_some() {
+            s.tool_call_index += 1
+            event_tool_call_index = s.tool_call_index
+            if block_index is .Some(k) { s.by_block.insert(k.clone(), s.tool_call_index) }
+        } else if block_index is .Some(k) {
+            // A reused block index no longer belongs to an earlier tool call.
+            let _ = s.by_block.remove(k)
+        }
+    } else if is_str(kind, "content_block_delta") && is_str(get_opt(get(event, "delta"), "type"), "input_json_delta") {
+        if block_index is .Some(k) {
+            let .Some(owner) = s.by_block.lookup(k) else { return .None }
+            event_tool_call_index = owner
+        }
+    }
+    if is_str(kind, "message_start") {
+        let usage = get_opt(get(event, "message"), "usage")
+        if truthy(usage) && usage is .Some(u) { s.last_usage = .Some(merge_usage(s.last_usage, u)) }
+    }
+    if is_str(kind, "message_delta") {
+        let usage = get(event, "usage")
+        if truthy(usage) && usage is .Some(u) { s.last_usage = .Some(merge_usage(s.last_usage, u)) }
+    }
+    chat_chunk_from_event(event, s.ctx.completion_id, s.ctx.model, s.ctx.created, event_tool_call_index, s.ctx.thinking_passthrough)
+}
+
+/// `buildUsageChunk` (openai.ts:981): the trailing usage chunk when the client
+/// asked for `stream_options.include_usage` and usage was seen.
+pub fn ChatStream.usage_chunk(s: ChatStream) -> Option<std.json.Value> {
+    if !s.ctx.include_usage { return .None }
+    let .Some(u) = s.last_usage else { return .None }
+    let o = chunk_head(s.ctx.completion_id, s.ctx.model, s.ctx.created)
+    o.set("choices", empty_list())
+    o.set("usage", chat_usage_from(u))
+    .Some(o.finish())
+}
+
+priv fn chunk_head(completion_id: str, model: str, created: u64) -> Obj {
+    let o = Obj.new()
+    o.set("id", jstr(completion_id))
+    o.set("object", jstr("chat.completion.chunk"))
+    o.set("created", num_u64(created))
+    o.set("model", jstr(model))
+    o
+}
+
+priv fn chunk(completion_id: str, model: str, created: u64, move delta: std.json.Value, move finish: std.json.Value) -> std.json.Value {
+    let choice = Obj.new()
+    choice.set("index", num_u64(0))
+    choice.set("delta", move delta)
+    choice.set("finish_reason", move finish)
+    let o = chunk_head(completion_id, model, created)
+    o.set("choices", list([choice.finish()]))
+    o.finish()
+}
+
+/// `translateAnthropicSseEvent` (openai.ts:1019): the stateless step.
+/// `tool_call_num` is the `tool_calls[].index` to emit on tool-call chunks.
+pub fn chat_chunk_from_event(event: std.json.Value, completion_id: str, model: str, created: u64, tool_call_num: i64, thinking_passthrough: Option<bool>) -> Option<std.json.Value> {
+    let kind = get(event, "type")
+    let delta = get(event, "delta")
+    let delta_type = get_opt(delta, "type")
+    if is_str(kind, "message_start") {
+        let d = Obj.new()
+        d.set("role", jstr("assistant"))
+        d.set("content", jstr(""))
+        return .Some(chunk(completion_id, model, created, d.finish(), .Null))
+    }
+    if is_str(kind, "content_block_delta") && is_str(delta_type, "text_delta") {
+        if str_of(get_opt(delta, "text")) is .Some(text) {
+            let d = Obj.new()
+            d.set("content", jstr(text))
+            return .Some(chunk(completion_id, model, created, d.finish(), .Null))
+        }
+    }
+    if is_str(kind, "content_block_start") {
+        let cb = get(event, "content_block")
+        if is_str(get_opt(cb, "type"), "tool_use") {
+            if str_of(get_opt(cb, "name")) is .Some(name) {
+                let f = Obj.new()
+                f.set("name", jstr(name))
+                f.set("arguments", jstr(""))
+                let call = Obj.new()
+                call.set("type", jstr("function"))
+                call.set("index", num_i64(tool_call_num))
+                call.set_from("id", get_opt(cb, "id"))
+                call.set("function", f.finish())
+                let d = Obj.new()
+                d.set("tool_calls", list([call.finish()]))
+                return .Some(chunk(completion_id, model, created, d.finish(), .Null))
+            }
+        }
+    }
+    if is_str(kind, "content_block_delta") && is_str(delta_type, "input_json_delta") {
+        if str_of(get_opt(delta, "partial_json")) is .Some(partial) {
+            let f = Obj.new()
+            f.set("arguments", jstr(partial))
+            let call = Obj.new()
+            call.set("index", num_i64(tool_call_num))
+            call.set("function", f.finish())
+            let d = Obj.new()
+            d.set("tool_calls", list([call.finish()]))
+            return .Some(chunk(completion_id, model, created, d.finish(), .Null))
+        }
+    }
+    if is_str(kind, "content_block_delta") && is_str(delta_type, "thinking_delta") {
+        if thinking_passthrough is .Some(false) { return .None }
+        if str_of(get_opt(delta, "thinking")) is .Some(thinking) {
+            let d = Obj.new()
+            d.set("reasoning_content", jstr(thinking))
+            return .Some(chunk(completion_id, model, created, d.finish(), .Null))
+        }
+    }
+    if is_str(kind, "message_delta") {
+        let stop = get_opt(delta, "stop_reason")
+        if truthy(stop) {
+            return .Some(chunk(completion_id, model, created, Obj.new().finish(), jstr(finish_reason(stop))))
+        }
+    }
+    .None
+}
+
+/// `translateAnthropicSseError` (openai.ts:1177): an Anthropic `error` event as
+/// OpenAI's in-band stream error, `{"error":{...upstream, message, type, code}}`.
+pub fn chat_stream_error(event: std.json.Value) -> Option<std.json.Value> {
+    if !is_str(get(event, "type"), "error") { return .None }
+    let err = get(event, "error")
+    let upstream = if truthy(err) && is_object_like(err) { Obj.spread(err) } else { Obj.new() }
+    let up_value = upstream.finish()
+    let t = str_of(get(up_value, "type")) ?? ""
+    let kind = if t.len() > 0 { t.to_owned() } else { "api_error" }
+    let m = str_of(get(up_value, "message")) ?? ""
+    let message = if m.len() > 0 { m.to_owned() } else { "Upstream stream error" }
+    let e = Obj.spread(.Some(up_value))
+    e.set("message", jstr(message))
+    e.set("type", jstr(kind))
+    e.set("code", jstr(kind))
+    let o = Obj.new()
+    o.set("error", e.finish())
+    .Some(o.finish())
+}
