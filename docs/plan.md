@@ -25,7 +25,7 @@ Each item is done when the harness shows no differences for it:
 | --- | --- | --- | --- |
 | P1 | JSON session store (`~/.cache/meridian/sessions.json` and its locks, GC, and temp-file writes), same format. Takes its paths and settings as parameters, so it doesn't wait for C1. | None. | done |
 | B1 | Add expression-index write support to bsqlite, in a local copy, so it can open Meridian's bookkeeping file for writing (see `docs/spike-findings.md`). | S2. | done |
-| P1c | Session machinery P1 deferred: the `session-gc.json` lock and transactions, the GC deletion child, turn locks, SDK process gates, deletion gates, and lineage verification (`verifyLineage`). | P1. | running |
+| P1c | Session machinery P1 deferred: the `session-gc.json` lock and transactions, the GC deletion child, turn locks, SDK process gates, deletion gates, and lineage verification (`verifyLineage`). | P1. | done |
 | P1b | SQLite bookkeeping backend (`MERIDIAN_BOOKKEEPING=sqlite`) behind the same store interface, on the patched bsqlite at `joneslloyd/blood` branch `bsqlite-expression-index`. JSON stays the default. | P1, B1. | running |
 | P7a | Telemetry store (`telemetry.db`) on bsqlite, as a storage module. | S2. | done |
 | P2 | SDK transport: translate the Python SDK's `subprocess_cli.py` and `query.py` to Blood. | S1. | done |
@@ -34,7 +34,7 @@ Each item is done when the harness shows no differences for it:
 | T2 | OpenAI translation (`openai.ts`, `openaiResponses.ts`), as pure logic. | None. | done |
 | T3 | Model catalogue and mapping (`models.ts`), as pure logic. | None. | done |
 | J1 | Merge the four copies of the JavaScript JSON helpers (`config_js`, `messages_js`, `openai_js`, `session_json`, `errors_js`, `pricing_js`, `ui_js`, and P6a's `routing_json`) into one module. | P1c, P6a, P3. | todo |
-| P4 | `/v1/messages` (Anthropic), streaming and non-streaming. | P1, P1c, P2, P3, T1, H1. | todo |
+| P4 | `/v1/messages` (Anthropic), streaming and non-streaming. | P1, P1c, P2, P3, T1, H1. | running |
 | P5 | OpenAI-compatible endpoints (`/v1/chat/completions`, Responses). | P4. | todo |
 | P6a | Profiles, routing, and rate-limit state as pure logic and file formats; login, token refresh, and usage calls excluded. | C1. | done |
 | P6 | Profiles, auth, and routing: login, token refresh, usage polling, and wiring into requests. | P4, P6a. | todo |
@@ -42,7 +42,7 @@ Each item is done when the harness shows no differences for it:
 | T4b | Server-rendered dashboard pages, as pure rendering. | C1. | done |
 | Z1 | Local time zones from the system's zoneinfo (Blood has no time-zone database), for the dashboard's reset times. | T4b. | done |
 | P7 | Telemetry and dashboard wiring into the server. Also store `LocalClock` offsets in seconds, not minutes (Z1 found pre-1900 local-mean-time offsets render 20 s off). | P4, P7a, T4a, T4b, Z1. | todo |
-| PL1 | Plugin loading (`plugins.json`) and a native Blood rewrite of `@rynfar/meridian-plugin-opencode-scrub`, byte for byte against the original. | T1. | running |
+| PL1 | Plugin loading (`plugins.json`) and a native Blood rewrite of `@rynfar/meridian-plugin-opencode-scrub`, byte for byte against the original. | T1. | done |
 | P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7, PL1. | todo |
 
 ## Phase 3: later
