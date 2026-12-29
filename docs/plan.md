@@ -43,6 +43,7 @@ Each item is done when the harness shows no differences for it:
 | Z1 | Local time zones from the system's zoneinfo (Blood has no time-zone database), for the dashboard's reset times. | T4b. | done |
 | P7 | Telemetry and dashboard wiring into the server. Also store `LocalClock` offsets in seconds, not minutes (Z1 found pre-1900 local-mean-time offsets render 20 s off). | P4, P7a, T4a, T4b, Z1. | todo |
 | PL1 | Plugin loading (`plugins.json`) and a native Blood rewrite of `@rynfar/meridian-plugin-opencode-scrub`, byte for byte against the original. | T1. | done |
+| SEC1 | Security housekeeping from an outside scan: (1) add `SECURITY.md` with how to report a vulnerability and a plain statement of what is unaudited (Blood's crypto is used for HMAC checks of OpenCode priority-attestation tokens and SHA-256 fingerprints); (2) pin the Blood toolchain in `package.blood`; (3) run the `which claude` lookup in `transport_claude_cli.blood` as an argument list, not `/bin/sh -c`; (4) document in the README why the package needs FFI and `std.os.Libc` (hard links, `fsync`/`F_FULLFSYNC`, process probes for Meridian's lock protocol; `std.sys` has none of these) and why it runs `/bin/ps` and `/bin/kill` (process-identity probes with numeric arguments only, as upstream). | P4, P1b. | todo |
 | P8 | Drop-in trial: run Blood Meridian on a spare port with real config, then propose the launchd swap to Lloyd. | P4 to P7, PL1. | todo |
 
 ## Phase 3: later
