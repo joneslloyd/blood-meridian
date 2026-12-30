@@ -372,7 +372,7 @@ test "OU:1258 OU:1313 OU:1344 fresh-snapshot observation times" {
         // A followed snapshot is bounded by the leader's upstream timeout.
         AuthClockControl.advance(60_000.0)
         let followed = OAuthUsageSnapshot { usage: blood_meridian.routing.UsageSnapshot { windows: [], extra_usage: .None, fetched_at: UNOW + 50_000.0 } }
-        let f = UsageOptions { store: .Some(u_store()), profile_id: .Some("o"), followed: .Some(followed.clone()) }
+        let f = UsageOptions { store: .Some(u_store()), profile_id: .Some("o"), followed: .Some(move followed) }
         assert fetch_oauth_usage_result(f, u_cfg(), mut st).fresh_observed_at == .Some(UNOW + 40_000.0)
         AuthClockControl.advance(60_000.0)
         assert fetch_oauth_usage_result(f, u_cfg(), mut st).fresh_observed_at.is_none()

@@ -59,16 +59,6 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      # transport_process_tests.blood runs test-fixtures/transport/fake-claude
-      # (`#!/usr/bin/env bun`) with PATH fixed to
-      # /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin, and setup-bun installs
-      # to ~/.bun/bin, which is not on it.
-      - name: Put Bun on the transport tests' fixed PATH
-        run: |
-          sudo mkdir -p /usr/local/bin
-          sudo ln -sf "$(command -v bun)" /usr/local/bin/bun
-          /usr/local/bin/bun --version
-
       - name: Check host tools
         run: |
           if ! command -v sqlite3 >/dev/null; then
@@ -109,6 +99,21 @@ jobs:
         run: |
           bun harness/setup.ts --no-build
           bun install --frozen-lockfile --cwd spikes/bsqlite/fixtures
+
+      # Upstream's SQLite bookkeeping refuses an engine without the WAL-reset
+      # fix. Bun on Linux embeds a qualified SQLite; Bun on macOS loads the
+      # system library, and macOS 15's is too old, so the SQLite parity tests
+      # select Homebrew's through upstream's test preload. The check runs
+      # upstream's own gate, so an unqualified library fails here by name.
+      - name: Select a qualified SQLite for Bun (macOS)
+        if: ${{ runner.os == 'macOS' }}
+        run: |
+          brew list --versions sqlite > /dev/null || brew install sqlite
+          lib="$(brew --prefix sqlite)/lib/libsqlite3.dylib"
+          test -f "$lib"
+          echo "MERIDIAN_TEST_SQLITE_LIBRARY=$lib" >> "$GITHUB_ENV"
+          echo 'const { bookkeepingEngineInfo } = await import(`${process.cwd()}/upstream/src/proxy/session/bookkeeping/nativeDatabase.ts`); console.log(bookkeepingEngineInfo())' > "$RUNNER_TEMP/engine.ts"
+          MERIDIAN_TEST_SQLITE_LIBRARY="$lib" bun --preload ./upstream/src/__tests__/fixtures/bookkeeping-engine-preload.mjs "$RUNNER_TEMP/engine.ts"
 
       # bsqlite comes from a git fork, which a cold package cache lacks, and
       # --frozen refuses to fetch, so fetch without it and then fail if

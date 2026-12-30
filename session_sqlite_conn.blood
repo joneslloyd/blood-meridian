@@ -558,13 +558,25 @@ priv fn BkConn.recover(mut c: BkConn) needs { std.sys.Fs, std.os.Libc } fails { 
 }
 
 /// `poison(connection)`: drop the native handle after an uncertain outcome.
-priv fn BkConn.poison(mut c: BkConn) needs { std.sys.Fs } {
+/// Answers the failure to release it, as upstream's `poison` returns its
+/// close error. The connection is poisoned either way, so `recover` closes a
+/// handle this could not release before anything uses it again.
+priv fn BkConn.poison(mut c: BkConn) -> Option<BkFailure> needs { std.sys.Fs } {
+    c.poisoned = true
     let placeholder = bsqlite.Database.open_memory_rw() catch {
-        _ => return
+        e => return .Some(bk_fail(.Failed, "cannot release the poisoned bookkeeping connection: ${bsqlite.error_text(e)}"))
     }
     let old = std.mem.replace(mut c.db, placeholder)
     bk_close(move old)
-    c.poisoned = true
+    .None
+}
+
+/// Joins a poisoning's release failure, if any, onto `why`.
+priv fn bk_with_close_failure(move why: str, close: Option<BkFailure>) -> str {
+    if close is .Some(e) {
+        return "$why; ${e.why}"
+    }
+    why
 }
 
 priv fn BkConn.assert_held(c: BkConn) fails { BkFailure } {
@@ -576,13 +588,18 @@ priv fn BkConn.assert_held(c: BkConn) fails { BkFailure } {
     }
 }
 
-priv fn BkConn.rollback(mut c: BkConn) needs { std.sys.Fs } {
+/// Rolls back an open transaction. Answers upstream's "bookkeeping rollback
+/// failed" when ROLLBACK fails, which also poisons the connection.
+priv fn BkConn.rollback(mut c: BkConn) -> Option<BkFailure> needs { std.sys.Fs } {
     if !c.db.is_in_transaction() {
-        return
+        return .None
     }
-    if (try c.db.exec("ROLLBACK")).is_err() {
-        c.poison()
+    let r = try c.db.exec("ROLLBACK")
+    if r is .Err(e) {
+        let close = c.poison()
+        return .Some(bk_fail(.Failed, bk_with_close_failure("bookkeeping rollback failed: ${bsqlite.error_text(e)}", close)))
     }
+    .None
 }
 
 priv fn BkConn.commit(mut c: BkConn) needs { std.sys.Fs } fails { BkFailure } {
@@ -593,8 +610,8 @@ priv fn BkConn.commit(mut c: BkConn) needs { std.sys.Fs } fails { BkFailure } {
             if e == bsqlite.Error.Busy {
                 fail bk_fail(.Busy, "bookkeeping COMMIT busy; callback not replayed")
             }
-            c.poison()
-            fail bk_fail(.Uncertain, "bookkeeping COMMIT outcome unknown; retain publication pins")
+            let close = c.poison()
+            fail bk_fail(.Uncertain, bk_with_close_failure("bookkeeping COMMIT outcome unknown; retain publication pins", close))
         }
     }
 }
@@ -608,7 +625,9 @@ pub fn BkConn.read<T>(mut c: BkConn, f: (mut bsqlite.Database) -> T fails E) -> 
     let settled = false
     defer {
         if !settled {
-            c.rollback()
+            // The callback's own failure is already leaving; a failed
+            // ROLLBACK has poisoned the connection, so `recover` reopens it.
+            let _rolled = c.rollback()
         }
     }
     let v = f(mut c.db)?
@@ -658,19 +677,25 @@ pub fn BkConn.write(mut c: BkConn, f: (mut bsqlite.Database) -> bool fails E) ->
         }
     }
     if budget != 0 && std.sys.Clock.now() >= deadline {
-        c.rollback()
+        if c.rollback() is .Some(e) {
+            fail e
+        }
         fail bk_fail(.Timeout, "bookkeeping admission expired")
     }
     let settled = false
     defer {
         if !settled {
-            c.rollback()
+            // The callback's own failure is already leaving; a failed
+            // ROLLBACK has poisoned the connection, so `recover` reopens it.
+            let _rolled = c.rollback()
         }
     }
     let keep = f(mut c.db)?
     settled = true
     if !keep {
-        c.rollback()
+        if c.rollback() is .Some(e) {
+            fail e
+        }
         return false
     }
     c.commit()?

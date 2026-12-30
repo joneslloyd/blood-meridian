@@ -5,6 +5,15 @@ namespace blood_meridian.session
 // Needs `bun` and `sqlite3` on PATH and upstream/node_modules, and runs from
 // the package root (or with `BLOOD_MERIDIAN_ROOT` naming it). Upstream runs
 // under a temporary HOME; nothing touches live Meridian state.
+//
+// Upstream's bookkeeping refuses a SQLite without the WAL-reset fix (3.44.6,
+// 3.50.7, 3.51.3 or later). Bun on Linux embeds a qualified one, but Bun on
+// macOS loads the system library, and older macOS releases ship an older
+// SQLite. There, set `MERIDIAN_TEST_SQLITE_LIBRARY` to the absolute path of
+// a qualified libsqlite3.dylib (Homebrew's `sqlite`, for example): every Bun
+// process here preloads upstream's own test selector,
+// `bookkeeping-engine-preload.mjs`, which loads that library, and does
+// nothing when the variable is unset.
 
 /// Steers [[SessionEnv.Stepped]].
 pub service BkStepControl {
@@ -352,7 +361,7 @@ test "bookkeeping-store-differential.test.ts: Blood runs upstream's ledger with 
         let raw = t.path()
         defer std.r#test.TempDir.close_quiet(move t)
         let out = std.path.resolve(raw)?
-        let _ = bk_sh("cd \"$1\" && BK_OUT=\"$2\" HOME=\"$2\" exec bun test ./docs/session-reference/sqlite/ledger.test.ts >/dev/null 2>&1", [root, out.clone()])?
+        let _ = bk_sh("cd \"$1\" && BK_OUT=\"$2\" HOME=\"$2\" exec bun test --preload \"$1/upstream/src/__tests__/fixtures/bookkeeping-engine-preload.mjs\" ./docs/session-reference/sqlite/ledger.test.ts >/dev/null 2>&1", [root, out.clone()])?
         let expected = std.sys.Fs.read_text(std.path.join(out, "results.jsonl"))?.lines()
         let directory = std.path.join(out, "blood")
         let db = std.path.join(directory, BK_FILENAME)
@@ -379,7 +388,7 @@ priv fn bk_upstream(root: str, home: str, args: Vec<str>) -> str needs { std.sys
     for a in args {
         all.push(a.clone())
     }
-    bk_sh("cd \"$1\" && HOME=\"$2\" && export HOME && shift 2 && exec bun docs/session-reference/sqlite/upstream.ts \"$@\"", all)?
+    bk_sh("cd \"$1\" && HOME=\"$2\" && export HOME && shift 2 && exec bun --preload ./upstream/src/__tests__/fixtures/bookkeeping-engine-preload.mjs docs/session-reference/sqlite/upstream.ts \"$@\"", all)?
 }
 
 priv fn bk_generation_of(l: SessionLookup) -> str {
@@ -499,7 +508,7 @@ test "parity: upstream's strict open accepts a directory Blood created and wrote
 }
 
 priv fn bk_gen_bookkeeping(root: str, out: str, extra_env: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let _ = bk_sh("cd \"$1/spikes/bsqlite/fixtures\" && HOME=\"$2\" env $3 bun gen-bookkeeping.ts \"$2\" >/dev/null 2>&1; test -f \"$2/sessions/session-bookkeeping.sqlite\"", [root.clone(), out.clone(), extra_env.clone()])?
+    let _ = bk_sh("cd \"$1/spikes/bsqlite/fixtures\" && HOME=\"$2\" env $3 bun --preload \"$1/upstream/src/__tests__/fixtures/bookkeeping-engine-preload.mjs\" gen-bookkeeping.ts \"$2\" >/dev/null 2>&1; test -f \"$2/sessions/session-bookkeeping.sqlite\"", [root.clone(), out.clone(), extra_env.clone()])?
 }
 
 test "parity: Blood opens a directory upstream created and wrote, including a crash-left WAL" {
@@ -601,7 +610,7 @@ test "parity: replaying upstream's recorded write sequence from Blood leaves a b
         let home = std.path.resolve(raw)?
         let trace = std.path.join(home, "trace.jsonl")
         let snap = std.path.join(home, "snap.sqlite")
-        let _ = bk_sh("cd \"$1/spikes/bsqlite/fixtures\" && HOME=\"$2\" SQL_TRACE=\"$3\" SNAPSHOT=\"$4\" bun --preload ./trace-preload.ts gen-bookkeeping.ts \"$2\" >/dev/null 2>&1", [root.clone(), home.clone(), trace.clone(), snap.clone()])?
+        let _ = bk_sh("cd \"$1/spikes/bsqlite/fixtures\" && HOME=\"$2\" SQL_TRACE=\"$3\" SNAPSHOT=\"$4\" bun --preload \"$1/upstream/src/__tests__/fixtures/bookkeeping-engine-preload.mjs\" --preload ./trace-preload.ts gen-bookkeeping.ts \"$2\" >/dev/null 2>&1", [root.clone(), home.clone(), trace.clone(), snap.clone()])?
         let expected = bk_dump(std.path.join(home, "sessions/$BK_FILENAME"))?
         let replay_dir = std.path.join(home, "replay")
         std.sys.Fs.create_dir_mode(replay_dir, 0o700)?
@@ -634,7 +643,7 @@ test "interop: a Blood process and upstream share one WAL database, writing conc
         let go = std.path.join(home, "go")
         let done = std.path.join(home, "done")
         let count: u64 = 150
-        let started: Option<str> = try bk_sh("cd \"$1\" && (HOME=\"$2\" bun docs/session-reference/sqlite/upstream.ts interop \"$3\" \"$4\" \"$5\" \"$6\" > \"$2/interop.log\" 2>&1 &) ; echo started", [root, home.clone(), dir.clone(), "$count", go.clone(), done.clone()])
+        let started: Option<str> = try bk_sh("cd \"$1\" && (HOME=\"$2\" bun --preload \"$1/upstream/src/__tests__/fixtures/bookkeeping-engine-preload.mjs\" docs/session-reference/sqlite/upstream.ts interop \"$3\" \"$4\" \"$5\" \"$6\" > \"$2/interop.log\" 2>&1 &) ; echo started", [root, home.clone(), dir.clone(), "$count", go.clone(), done.clone()])
         let r = try bk_interop_writes(mut c, go, done, count)
         let contended = c.busy_retries
         c.close()
