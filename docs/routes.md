@@ -9,7 +9,7 @@ in step.
 
 ## Summary
 
-The table has 93 routes. 12 answer as Meridian does; the other 81
+The table has 93 routes. 14 answer as Meridian does; the other 79
 answer `501` with `{"error":{"type":"not_implemented","message":"Blood Meridian has
 not ported METHOD PATTERN yet (TODO: plan task Pn)"}}`, naming the plan task
 that ports them.
@@ -141,8 +141,8 @@ registers the route; and the port status.
 | 75 | `POST` | `/plugins/reload` | Plugin management | plugins | - | JSON | server.ts:13555 | 501 placeholder, L3 |
 | 76 | `GET` | `/plugins` | Plugin management | plugins | - | HTML | server.ts:13577 | 501 placeholder, L3 |
 | 77 | `POST` | `/auth/refresh` | Refresh the OAuth token now | Anthropic OAuth | - | JSON | server.ts:13582 | 501 placeholder, P6 |
-| 78 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions, translated to Messages | Claude CLI via /v1/messages | JSON | JSON or SSE | server.ts:13614 | 501 placeholder, P5 |
-| 79 | `POST` | `/v1/responses` | OpenAI Responses (Codex), translated to Messages or ChatGPT | Claude CLI or ChatGPT | JSON | JSON or SSE | server.ts:14096 | 501 placeholder, P5 |
+| 78 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions, translated to Messages | Claude CLI via /v1/messages | JSON | JSON or SSE | server.ts:13614 | ported |
+| 79 | `POST` | `/v1/responses` | OpenAI Responses (Codex), translated to Messages or ChatGPT | Claude CLI or ChatGPT | JSON | JSON or SSE | server.ts:14096 | ported (Claude; ChatGPT models are L2w) |
 | 80 | `POST` | `/v1/images/generations` | Image generation/edit (ChatGPT only) | ChatGPT | JSON / multipart | JSON | server.ts:14097 | 501 placeholder, L2 |
 | 81 | `POST` | `/v1/images/edits` | Image generation/edit (ChatGPT only) | ChatGPT | JSON / multipart | JSON | server.ts:14098 | 501 placeholder, L2 |
 | 82 | `GET` | `/v1/models` | OpenAI-style model list | `claude auth status` (subscription) | - | JSON | server.ts:14108 | ported |

@@ -349,6 +349,9 @@ priv fn execute_turn_inner(rt: TurnRuntime, state: std.sync.Shared<std.sync.Mute
         final_error = .Some(err)
         break
     }
+    if final_error.is_none() {
+        final_error = finish_structured_output(plan, mut out, wall_ms())
+    }
     let aborted = std.sync.Shared.with_mutex(state) { s => s.turns.is_aborted(turn_id) }
     let now = wall_ms()
     if final_error is .Some(e) {
@@ -418,6 +421,9 @@ priv fn execute_turn_inner(rt: TurnRuntime, state: std.sync.Shared<std.sync.Mute
             ])
             let _ = push_stream_bytes(state, f, "event: message_delta\ndata: ${blood_meridian.adapters.js_stringify(delta)}\n\n")
         } else if out.pending_delta is .Some(d) {
+            if out.structured_frames is .Some(frames) {
+                let _ = push_stream_bytes(state, f, frames)
+            }
             let _ = push_stream_bytes(state, f, d)
         }
         let _ = push_stream_bytes(state, f, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")

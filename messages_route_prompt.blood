@@ -134,7 +134,7 @@ pub fn replay_tool_result_header(block: std.json.Value, info: Option<blood_merid
 }
 
 /// One user block as `flattenUserContentParts` renders it.
-priv fn render_user_block(b: std.json.Value, opts: SanitizeOptions, index: Map<str, blood_meridian.adapters.ToolCallInfo>, render: Option<str>) -> str {
+priv fn render_user_block(b: std.json.Value, opts: SanitizeOptions, index: Map<str, blood_meridian.adapters.ToolCallInfo>, render: Option<ReplayToolNames>) -> str {
     let t = blood_meridian.adapters.str_prop(b, "type") ?? ""
     if t == "text" {
         let text = blood_meridian.adapters.str_prop(b, "text") ?? ""
@@ -162,7 +162,7 @@ priv fn render_user_block(b: std.json.Value, opts: SanitizeOptions, index: Map<s
                         }
                     } else if it == "tool_reference" {
                         if blood_meridian.adapters.str_prop(ib, "tool_name") is .Some(n) {
-                            let shown = if render is .Some(prefix) { render_tool_name(prefix, n) } else { n }
+                            let shown = if render is .Some(names) { names.render(n) } else { n }
                             parts.push("[Tool reference: $shown]")
                         }
                     }
@@ -195,7 +195,7 @@ pub fn render_tool_name(prefix: str, name: str) -> str {
 
 /// `flattenUserContent(content, sanitizeOpts, toolIndex, renderToolName)`.
 /// `render` is the passthrough MCP prefix when replay renames tools.
-pub fn flatten_user_content(content: Option<std.json.Value>, opts: SanitizeOptions, index: Map<str, blood_meridian.adapters.ToolCallInfo>, render: Option<str>) -> str {
+pub fn flatten_user_content(content: Option<std.json.Value>, opts: SanitizeOptions, index: Map<str, blood_meridian.adapters.ToolCallInfo>, render: Option<ReplayToolNames>) -> str {
     let .Some(c) = content else { return "" }
     if c.as_str() is .Some(s) {
         return sanitize_text_content(s, opts.strip_system_reminder, opts.strip_thinking)
@@ -214,7 +214,7 @@ pub fn flatten_user_content(content: Option<std.json.Value>, opts: SanitizeOptio
 }
 
 /// `flattenAssistantContent(content, renderToolName)`.
-pub fn flatten_assistant_content(content: Option<std.json.Value>, render: Option<str>) -> str {
+pub fn flatten_assistant_content(content: Option<std.json.Value>, render: Option<ReplayToolNames>) -> str {
     let .Some(c) = content else { return "" }
     if c.as_str() is .Some(s) {
         return sanitize_assistant_text(s)
@@ -235,8 +235,8 @@ pub fn flatten_assistant_content(content: Option<std.json.Value>, render: Option
             }
         } else if t == "tool_use" {
             let name: std.json.Value = blood_meridian.adapters.prop(b, "name") ?? std.json.Value.Null
-            if render is .Some(prefix) && name.as_str() is .Some(n) {
-                name = blood_meridian.adapters.jstr(render_tool_name(prefix, n))
+            if render is .Some(names) && name.as_str() is .Some(n) {
+                name = blood_meridian.adapters.jstr(names.render(n))
             }
             let entries: Vec<(str, std.json.Value)> = []
             if blood_meridian.adapters.prop(b, "id") is .Some(id) {

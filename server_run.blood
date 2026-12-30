@@ -78,6 +78,8 @@ pub layer Meridian(state: std.sync.Shared<std.sync.Mutex<State>>, ctx: Context, 
         b.add_with_plan(.Post, "/v1/messages", ROUTE_ID_MESSAGES, http.BodyPlan.Worker {})?
         b.add_with_plan(.Post, "/messages", ROUTE_ID_MESSAGES_ALIAS, http.BodyPlan.Worker {})?
         b.add_with_plan(.Get, "/v1/models", ROUTE_ID_MODELS, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/v1/chat/completions", ROUTE_ID_CHAT_COMPLETIONS, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/v1/responses", ROUTE_ID_RESPONSES, http.BodyPlan.Worker {})?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {

@@ -229,7 +229,11 @@ pub fn run_turn_runner(rt: TurnRuntime, state: std.sync.Shared<std.sync.Mutex<St
         let job = jobs.recv() catch {
             std.sync.ChannelClosed {} => break,
         }
-        run_turn(rt, state, lifecycle, memo, handle, mut lock_ctx, plugin_transforms, move job)
+        if openai_route_of(job.req) is .Some(route) {
+            run_openai_turn(route, rt, state, lifecycle, memo, handle, mut lock_ctx, plugin_transforms, move job)
+        } else {
+            run_turn(rt, state, lifecycle, memo, handle, mut lock_ctx, plugin_transforms, move job)
+        }
     }
 }
 

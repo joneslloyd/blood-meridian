@@ -233,7 +233,7 @@ pub fn resolve_client_tool_name(name: str, prefix: str) -> str {
 }
 
 /// The prompt a query writes: a string, or structured user messages.
-pub fn build_prompt(replay: Vec<std.json.Value>, is_resume: bool, execution: Vec<std.json.Value>, opts: SanitizeOptions, render: Option<str>) -> blood_meridian.transport.PromptInput {
+pub fn build_prompt(replay: Vec<std.json.Value>, is_resume: bool, execution: Vec<std.json.Value>, opts: SanitizeOptions, render: Option<ReplayToolNames>) -> blood_meridian.transport.PromptInput {
     let messages = coalesce_trailing_system_reminders(replay)
     let multimodal = false
     for m in messages {

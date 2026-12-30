@@ -24,6 +24,10 @@ pub fn prepare_turn(rt: TurnRuntime, memo: std.sync.Shared<std.sync.Mutex<Proces
     if !server_tools.is_empty() {
         return .Done(error_reply(400, "invalid_request_error", blood_meridian.adapters.server_tool_error_message(server_tools)))
     }
+    let output_format = match body_output_format(body) {
+        .Ok(f) => f,
+        .Err(message) => return .Done(error_reply(400, "invalid_request_error", message)),
+    }
     // TODO(P4): `parseOutputFormat(body.output_config, body.tools)` and
     // structured output.
     // TODO(P6): pooled and priority routing, sticky routing.
@@ -53,9 +57,12 @@ pub fn prepare_turn(rt: TurnRuntime, memo: std.sync.Shared<std.sync.Mutex<Proces
             env_overrides.set_str(p.0, p.1)
         }
     }
-    // TODO(P4): `x-meridian-cache-ttl` and the auxiliary 5-minute pin.
+    if auxiliary {
+        env_overrides.set_str("FORCE_PROMPT_CACHING_5M", "1")
+    }
+    // TODO(P4): `x-meridian-cache-ttl`.
     let extracted_client_cwd = adapter.extract_client_working_directory(body)
-    let adapter_cwd: Option<str> = opt_or(adapter.extract_working_directory(body, rt.adapter_env), extracted_client_cwd.clone())
+    let adapter_cwd: Option<str> = opt_or(adapter.extract_working_directory(body, request_adapter_env(rt, base)), extracted_client_cwd.clone())
     let workdir_override: Option<str> = opt_or(rt.env.raw("MERIDIAN_WORKDIR"), rt.env.raw("CLAUDE_PROXY_WORKDIR"))
     let (working_directory, claimed, fell_back) = resolve_sdk_working_directory(workdir_override, adapter_cwd, rt.cwd)
     let _ = fell_back
@@ -93,12 +100,9 @@ pub fn prepare_turn(rt: TurnRuntime, memo: std.sync.Shared<std.sync.Mutex<Proces
     let execution_messages = pipeline.messages.clone()
     let execution_changed = false
     let stream: bool = pipeline.prefers_streaming ?? blood_meridian.adapters.prop_true(body, "stream")
-    let effort = normalize_effort(blood_meridian.adapters.prop(body, "effort"))
+    let effort = requested_effort(if base != "polytoken" { req.header("x-opencode-effort") } else { .None }, body)
     let thinking: Option<blood_meridian.transport.Thinking> = if blood_meridian.adapters.prop(body, "thinking") is .Some(t) { thinking_of(t) } else { .None }
     if base != "polytoken" {
-        if req.header("x-opencode-effort") is .Some(e) && !e.is_empty() {
-            effort = normalize_effort(.Some(blood_meridian.adapters.jstr(e)))
-        }
         if req.header("x-opencode-thinking") is .Some(t) {
             match blood_meridian.adapters.js_parse(t) {
                 .Some(v) => thinking = thinking_of(v),
@@ -107,6 +111,10 @@ pub fn prepare_turn(rt: TurnRuntime, memo: std.sync.Shared<std.sync.Mutex<Proces
         }
     }
     let features = blood_meridian.adapters.resolve_request_features(adapter, rt.features, request_source)
+    if zed_thinking_off(base, body) {
+        thinking = .Some(blood_meridian.transport.Thinking { kind: .Disabled })
+        effort = .None
+    }
     if effort.is_none() && !(if thinking is .Some(t) { t.kind == .Disabled } else { false }) {
         if feature_str(features, "defaultEffort") is .Some(d) {
             effort = normalize_effort(.Some(blood_meridian.adapters.jstr(d)))
@@ -152,8 +160,9 @@ pub fn prepare_turn(rt: TurnRuntime, memo: std.sync.Shared<std.sync.Mutex<Proces
     let owns_tool_loop = base == "claude-code" || (req.header("user-agent") ?? "").starts_with("claude-cli/")
     let client_driven_loop = !owns_tool_loop && agent_session_id.is_none() && last_is_tool_result
     let fingerprint = blood_meridian.adapters.conversation_fingerprint(lineage_messages, profile_scoped_cwd)
-    let durable_key: Option<str> = if profile_session_id is .Some(k) { .Some(k.clone()) } else if fingerprint.is_empty() { .None } else { .Some(fingerprint.clone()) }
-    let cause = independent_request_cause(agent_session_id.is_some(), if request_source is .Some(s) { s.starts_with("fork-") } else { false }, is_subagent, client_driven_loop, durable_key.is_some(), auxiliary)
+    let packed_chat = is_packed_chat_hop(req)
+    let durable_key: Option<str> = if profile_session_id is .Some(k) { .Some(k.clone()) } else if fingerprint.is_empty() || packed_chat { .None } else { .Some(fingerprint.clone()) }
+    let cause = with_packed_chat_cause(independent_request_cause(agent_session_id.is_some(), if request_source is .Some(s) { s.starts_with("fork-") } else { false }, is_subagent, client_driven_loop, durable_key.is_some(), auxiliary), packed_chat, agent_session_id.is_some())
     if cause == .Some("headerless-tool-result") {
         // TODO(P4): warnHeaderlessToolLoopOnce, once per process.
     }
@@ -237,7 +246,19 @@ pub fn prepare_turn(rt: TurnRuntime, memo: std.sync.Shared<std.sync.Mutex<Proces
     }
     let mcp_name = adapter.passthrough_mcp_name()
     let client_tool_prefix = "mcp__${mcp_name}__"
-    let render: Option<str> = if passthrough { .Some(client_tool_prefix.clone()) } else { .None }
+    if passthrough {
+        request_tools = sort_tools_by_name(request_tools)
+    }
+    let render: Option<ReplayToolNames> = .None
+    if passthrough {
+        let tool_names: Vec<str> = []
+        for t in request_tools {
+            if blood_meridian.adapters.str_prop(t, "name") is .Some(n) {
+                tool_names.push(n)
+            }
+        }
+        render = .Some(replay_tool_names(tool_names, client_tool_prefix))
+    }
     let prompt = build_prompt(messages_to_convert, is_resume, execution_messages, opts, render)
     let fresh_prompt = build_prompt(execution_messages, false, execution_messages, opts, render)
 
@@ -250,14 +271,14 @@ pub fn prepare_turn(rt: TurnRuntime, memo: std.sync.Shared<std.sync.Mutex<Proces
     } else {
         pipeline.setting_sources.clone() ?? []
     }
+    if !is_resume && cause == .Some("auxiliary-request") && !prompt_caching_disabled(profile_env, env_overrides) && setting_sources.is_empty() {
+        if auxiliary_replay_prompt(messages_to_convert, execution_messages, opts, render) is .Some(p) {
+            prompt = p
+        }
+    }
     let passthrough_mcp: Option<blood_meridian.transport.PassthroughMcp> = .None
     if passthrough && !request_tools.is_empty() {
-        let names: Vec<str> = []
-        for t in request_tools {
-            if blood_meridian.adapters.str_prop(t, "name") is .Some(n) {
-                names.push("$client_tool_prefix$n")
-            }
-        }
+        let names: Vec<str> = if render is .Some(r) { r.registered(request_tools) } else { [] }
         // TODO(P4): automatic tool deferral (`resolveAutoDeferDecision`).
         passthrough_mcp = .Some(blood_meridian.transport.PassthroughMcp { server_name: mcp_name.clone(), tool_names: names })
     }
@@ -331,6 +352,7 @@ pub fn prepare_turn(rt: TurnRuntime, memo: std.sync.Shared<std.sync.Mutex<Proces
         sdk_debug: feature_bool(features, "sdkDebug") ?? false,
         additional_directories: additional,
         advisor_model,
+        output_format,
     }
     .Ready(TurnPlan {
         request_id: request_id.clone(),

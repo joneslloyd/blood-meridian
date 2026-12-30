@@ -1,0 +1,707 @@
+namespace blood_meridian.server
+
+// `/v1/chat/completions` and `/v1/responses` on the Claude backend
+// (server.ts:13614-14095): parse and check the client's body, translate it
+// to an Anthropic Messages body (openai_chat.blood, openai_responses.blood),
+// run it through the `/v1/messages` turn as Meridian's in-process internal
+// hop, and translate the answer back.
+//
+// The inner hop is `run_turn` itself, called on the same runner thread with
+// a decision channel of our own. Its turn is registered under
+// `exchange | INNER_HOP_EXCHANGE_BIT` and streams into that flight, so the
+// outer response keeps the HTTP exchange's own flight. A streaming answer is
+// translated by a task forked beside the turn, which drains the inner
+// flight, writes the outer one, and aborts the inner turn when the client of
+// the outer one goes away.
+//
+// Meridian authenticates the internal hop with a per-process random token
+// in `x-meridian-internal-hop`. Here the hop is marked by a header name the
+// wire can never produce (`incoming_of` cuts names at the first `:`), which
+// gives the same guarantee: a client cannot claim the hop's exemptions.
+
+/// Which OpenAI-compatible route a request is.
+@derive(Copy, Eq, Show)
+pub enum OpenAiRoute {
+    Chat
+    Responses
+}
+
+/// The `http` route ids of the two worker routes.
+pub const ROUTE_ID_CHAT_COMPLETIONS: u32 = 4
+pub const ROUTE_ID_RESPONSES: u32 = 5
+
+/// The bit that tells an inner hop's exchange id from the HTTP exchange's.
+pub const INNER_HOP_EXCHANGE_BIT: u64 = 4_611_686_018_427_387_904
+
+/// The header that marks the internal hop. No request read off the wire
+/// carries it (see above).
+pub const INTERNAL_HOP_HEADER: str = ":meridian-internal-hop"
+
+/// `packedChatHeader`.
+pub const PACKED_CHAT_HEADER: str = "x-meridian-packed-chat"
+
+/// `suppressProxyNotesHeader`.
+pub const SUPPRESS_PROXY_NOTES_HEADER: str = "x-meridian-suppress-proxy-notes"
+
+/// `CACHE_TTL_HEADER` (cacheTtl.ts).
+pub const CACHE_TTL_HEADER: str = "x-meridian-cache-ttl"
+
+/// The route a job's request is, if it is one of the OpenAI-compatible ones.
+pub fn openai_route_of(req: Incoming) -> Option<OpenAiRoute> {
+    if req.method != "POST" {
+        return .None
+    }
+    let path = decode_path(url_pathname(req.raw_path))
+    if path == "/v1/chat/completions" {
+        return .Some(.Chat)
+    }
+    if path == "/v1/responses" {
+        return .Some(.Responses)
+    }
+    .None
+}
+
+/// Whether `req` is Meridian's own internal hop.
+pub fn is_internal_hop(req: Incoming) -> bool {
+    req.header(INTERNAL_HOP_HEADER).is_some()
+}
+
+/// `packedChat`: the internal hop of an unkeyed generic Chat Completions
+/// request, whose history is packed into one fresh prompt.
+pub fn is_packed_chat_hop(req: Incoming) -> bool {
+    is_internal_hop(req) && req.header(PACKED_CHAT_HEADER) == .Some("1")
+}
+
+/// `suppressProxyNotes`: the hop asked for no inline proxy notes.
+pub fn suppresses_proxy_notes(req: Incoming) -> bool {
+    is_internal_hop(req) && req.header(SUPPRESS_PROXY_NOTES_HEADER) == .Some("1")
+}
+
+/// `independentRequestCause` with its `packedChat` input: a packed hop with
+/// no session key is independent unless an earlier rule already said why.
+priv fn with_packed_chat_cause(move cause: Option<str>, packed_chat: bool, has_session_key: bool) -> Option<str> {
+    if cause is .Some(c) && (c == "auxiliary-request" || c == "fork-source" || c == "subagent") {
+        return cause
+    }
+    if !has_session_key && packed_chat {
+        return .Some("packed-chat")
+    }
+    cause
+}
+
+/// What the outer route needs to translate the inner hop's answer.
+pub struct InnerHop {
+    pub route: OpenAiRoute
+    /// The inner `/v1/messages` request.
+    pub req: Incoming
+    pub stream: bool
+    /// The model the client named (`CANONICAL_SONNET_MODEL` when none).
+    pub model: str
+    /// Chat: Zed's held length finish, the usage chunk, thinking passthrough.
+    pub is_zed: bool = false
+    pub include_usage: bool = false
+    pub thinking_passthrough: Option<bool> = .None
+    /// Responses: the reasoning placeholder and the tool alias table.
+    pub reasoning_requested: bool = false
+    pub tools: Option<std.json.Value> = .None
+}
+
+/// The outcome of the outer route's checks: an answer, or a hop to run.
+pub enum OuterStep {
+    Done(Reply)
+    Hop(InnerHop)
+}
+
+priv fn openai_error_reply(status: u16, t: str, message: str) -> Reply {
+    Reply.json(status, blood_meridian.errors.openai_error_body(t, message))
+}
+
+/// Hono's answer to a handler that threw.
+priv fn internal_error_reply() -> Reply {
+    Reply.text(500, "Internal Server Error")
+}
+
+priv fn parse_client_body(req: Incoming) -> Option<std.json.Value> {
+    let text = std.text.from_utf8_lossy(req.body.view_of())
+    try {
+        .Some(blood_meridian.openai.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn owned(v: Option<view std.json.Value>) -> Option<std.json.Value> {
+    match v {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn is_json_object(v: std.json.Value) -> bool {
+    v is .Object { .. }
+}
+
+priv fn client_model(body: std.json.Value) -> str {
+    if blood_meridian.openai.str_of(blood_meridian.openai.get(body, "model")) is .Some(m) {
+        if m.len() > 0 {
+            return m.to_owned()
+        }
+    }
+    blood_meridian.models.CANONICAL_SONNET_MODEL
+}
+
+priv fn hop_request(move headers: Vec<(str, str)>, body: std.json.Value) -> Incoming {
+    headers.push((INTERNAL_HOP_HEADER, "1"))
+    Incoming {
+        method: "POST",
+        raw_path: "/v1/messages",
+        query: "",
+        headers,
+        body: std.bytes.of_str(blood_meridian.openai.stringify(body)),
+    }
+}
+
+priv fn push_header(mut headers: Vec<(str, str)>, req: Incoming, name: str) {
+    if req.header(name) is .Some(v) && !v.is_empty() {
+        headers.push((name.clone(), v))
+    }
+}
+
+/// `parseOutputFormat(outputConfig, tools, dialect)` (structuredOutput.ts):
+/// the SDK output format, `.None` when none was asked for, or the 400's
+/// message.
+pub fn parse_output_format(output_config: Option<std.json.Value>, tools: Option<std.json.Value>, openai_dialect: bool) -> Result<Option<blood_meridian.transport.OutputFormat>, str> {
+    let (p_format, p_type, p_schema) = if openai_dialect {
+        ("response_format", "response_format.type", "response_format.json_schema.schema")
+    } else {
+        ("output_config.format", "output_config.format.type", "output_config.format.schema")
+    }
+    let .Some(oc) = output_config else { return .Ok(.None) }
+    if !is_json_object(oc) {
+        return .Err("output_config: Expected an object")
+    }
+    let .Some(format) = blood_meridian.openai.get(oc, "format") else { return .Ok(.None) }
+    if !is_json_object(format) {
+        return .Err("$p_format: Expected an object")
+    }
+    if !blood_meridian.openai.is_str(blood_meridian.openai.get(format, "type"), "json_schema") {
+        return .Err("$p_type: Only 'json_schema' is supported")
+    }
+    let schema: std.json.Value = owned(blood_meridian.openai.get(format, "schema")) ?? std.json.Value.Null
+    if !is_json_object(schema) {
+        return .Err("$p_schema: Expected a JSON Schema object")
+    }
+    if tools is .Some(t) && t is .List { items } && items.len() > 0 {
+        return .Err("$p_format: Cannot be combined with tools")
+    }
+    .Ok(.Some(blood_meridian.transport.OutputFormat { kind: "json_schema", schema: .Some(strip_root_schema_keyword(schema)) }))
+}
+
+/// `stripRootSchemaKeyword(schema)`: a root `$schema` dropped.
+priv fn strip_root_schema_keyword(schema: std.json.Value) -> std.json.Value {
+    if blood_meridian.openai.get(schema, "$schema").is_none() {
+        return schema.clone()
+    }
+    blood_meridian.adapters.without_prop(schema, "$schema")
+}
+
+/// The `/v1/chat/completions` checks and translation, up to the inner hop.
+pub fn prepare_chat(req: Incoming, features: std.json.Value) -> OuterStep {
+    let .Some(raw) = parse_client_body(req) else {
+        return .Done(error_reply(400, "invalid_request_error", "Request body must be valid JSON"))
+    }
+    if !is_json_object(raw) {
+        return .Done(error_reply(400, "invalid_request_error", "Request body must be a JSON object"))
+    }
+    // TODO(L2w): the ChatGPT backend's 404 for a model it serves.
+    let ua = req.header("user-agent") ?? ""
+    let agent = req.header("x-meridian-agent")
+    let is_zed = (if agent is .Some(a) { blood_meridian.adapters.js_lower(a) == "zed" } else { false }) || blood_meridian.adapters.is_zed_user_agent(.Some(ua.clone()))
+    let zed_session_id: Option<str> = if is_zed { blood_meridian.adapters.extract_zed_session_id(raw) } else { .None }
+    let jcode_session_id: Option<str> = if !is_zed && ua.starts_with("jcode/") { blood_meridian.adapters.normalize_jcode_session_id(req.header("x-jcode-session")) } else { .None }
+    let is_jcode = jcode_session_id.is_some()
+    let letta_id: Option<str> = if is_jcode || is_zed { .None } else { blood_meridian.adapters.extract_letta_conversation_id(raw) }
+    let is_letta = letta_id.is_some()
+    let adapter_name: str = if is_zed { "zed" } else if is_jcode { "jcode" } else if is_letta { "letta" } else { "openai" }
+    let header_session_id: Option<str> = if is_jcode || is_zed { .None } else { blood_meridian.adapters.openai_session_id(adapter_headers(req)) }
+    let tool_loop_session_id: Option<str> = if is_jcode || is_zed || header_session_id.is_some() { .None } else { blood_meridian.adapters.derive_tool_loop_session_id(raw) }
+    let openai_session_id: Option<str> = if header_session_id is .Some(k) { .Some(k.clone()) } else { tool_loop_session_id.clone() }
+    let options = blood_meridian.openai.ChatOptions { preserve_conversation_history: is_zed || is_jcode || is_letta || openai_session_id.is_some() }
+    let translated: Option<std.json.Value> = blood_meridian.openai.chat_request_to_anthropic(raw, options) catch {
+        blood_meridian.openai.JsTypeError { .. } => return .Done(internal_error_reply()),
+    }
+    let .Some(anthropic) = translated else {
+        return .Done(error_reply(400, "invalid_request_error", "messages: Field required"))
+    }
+    let response_format = blood_meridian.openai.get(raw, "response_format")
+    let rf_given = if response_format is .Some(v) { !(v is .Null) } else { false }
+    if rf_given {
+        let tools = blood_meridian.openai.get(anthropic, "tools")
+        let has_tools = if tools is .Some(t) && t is .List { items } { items.len() > 0 } else { false }
+        if has_tools && blood_meridian.openai.get_opt(blood_meridian.openai.get(anthropic, "output_config"), "format").is_some() {
+            let oc: std.json.Value = owned(blood_meridian.openai.get(anthropic, "output_config")) ?? std.json.Value.Null
+            let rest = blood_meridian.adapters.without_prop(oc, "format")
+            let empty = if rest is .Object { keys, .. } { keys.len() == 0 } else { true }
+            anthropic = if empty { blood_meridian.adapters.without_prop(anthropic, "output_config") } else { blood_meridian.adapters.with_prop(anthropic, "output_config", rest) }
+        }
+        let oc_now = owned(blood_meridian.openai.get(anthropic, "output_config"))
+        let tools_now = owned(blood_meridian.openai.get(anthropic, "tools"))
+        if parse_output_format(oc_now, tools_now, true) is .Err(message) {
+            return .Done(error_reply(400, "invalid_request_error", message))
+        }
+    }
+    let headers: Vec<(str, str)> = [("content-type", "application/json"), ("x-meridian-agent", adapter_name.clone())]
+    if zed_session_id is .Some(z) {
+        headers.push((blood_meridian.adapters.ZED_SESSION_HEADER, z.clone()))
+    } else if jcode_session_id is .Some(j) {
+        headers.push(("x-jcode-session", j.clone()))
+    } else if letta_id is .Some(l) {
+        headers.push((blood_meridian.adapters.LETTA_CONVERSATION_HEADER, l.clone()))
+    } else if openai_session_id.is_some() {
+        for name in ["x-opencode-session", "x-session-affinity", "x-session-id", "x-opencode-agent-mode", "x-opencode-agent-name", "user-agent"] {
+            if req.header(name) is .Some(v) {
+                headers.push((name.clone(), v))
+            }
+        }
+        if tool_loop_session_id is .Some(k) {
+            headers.retain { h => h.0 != "x-session-affinity" }
+            headers.push(("x-session-affinity", k.clone()))
+            headers.push((blood_meridian.adapters.SYNTHESIZED_SESSION_HEADER, "1"))
+        }
+    }
+    push_header(mut headers, req, "x-meridian-profile")
+    push_header(mut headers, req, CACHE_TTL_HEADER)
+    push_header(mut headers, req, "x-api-key")
+    push_header(mut headers, req, "authorization")
+    if adapter_name == "openai" && openai_session_id.is_none() {
+        headers.push((PACKED_CHAT_HEADER, "1"))
+    }
+    if rf_given && response_format is .Some(rf) && is_json_object(rf) && !blood_meridian.openai.is_str(blood_meridian.openai.get(rf, "type"), "text") {
+        headers.push((SUPPRESS_PROXY_NOTES_HEADER, "1"))
+    }
+    let stream = blood_meridian.openai.truthy(blood_meridian.openai.get(anthropic, "stream"))
+    let include_usage = blood_meridian.openai.get_opt(blood_meridian.openai.get(raw, "stream_options"), "include_usage") == .Some(std.json.Value.Bool(true))
+    let adapter_features = blood_meridian.adapters.features_for_adapter(adapter_name, features)
+    let thinking_passthrough: Option<bool> = feature_bool(adapter_features, "thinkingPassthrough")
+    .Hop(InnerHop {
+        route: .Chat,
+        req: hop_request(move headers, anthropic),
+        stream,
+        model: client_model(raw),
+        is_zed,
+        include_usage,
+        thinking_passthrough,
+    })
+}
+
+/// The `/v1/responses` checks and translation, up to the inner hop.
+pub fn prepare_responses(req: Incoming) -> OuterStep {
+    let .Some(raw) = parse_client_body(req) else {
+        return .Done(openai_error_reply(400, "invalid_request_error", "Request body must be valid JSON"))
+    }
+    if !is_json_object(raw) {
+        return .Done(openai_error_reply(400, "invalid_request_error", "Request body must be a JSON object"))
+    }
+    if blood_meridian.openai.get(raw, "input") is .Some(input) {
+        let ok = match input {
+            .Null | .Str(_) | .List { .. } => true,
+            _ => false,
+        }
+        if !ok {
+            return .Done(openai_error_reply(400, "invalid_request_error", "input: Expected a string or an array"))
+        }
+    }
+    if blood_meridian.openai.get(raw, "tools") is .Some(tools) {
+        let ok = match tools {
+            .Null | .List { .. } => true,
+            _ => false,
+        }
+        if !ok {
+            return .Done(openai_error_reply(400, "invalid_request_error", "tools: Expected an array"))
+        }
+    }
+    let translated: Option<std.json.Value> = blood_meridian.openai.responses_request_to_anthropic(raw) catch {
+        blood_meridian.openai.JsTypeError { .. } => return .Done(internal_error_reply()),
+    }
+    let .Some(anthropic) = translated else {
+        return .Done(openai_error_reply(400, "invalid_request_error", "input: Field required"))
+    }
+    if !blood_meridian.openai.truthy(blood_meridian.openai.get(anthropic, "model")) {
+        return .Done(openai_error_reply(400, "invalid_request_error", "model: Field required"))
+    }
+    let headers: Vec<(str, str)> = [("content-type", "application/json"), ("x-meridian-agent", "codex")]
+    let thread = blood_meridian.openai.codex_thread_identity(raw, req.header("x-codex-turn-metadata"))
+    if thread.session_key is .Some(k) {
+        headers.push(("x-codex-session", k.clone()))
+    }
+    if thread.request_source is .Some(s) {
+        headers.push(("x-meridian-source", s.clone()))
+    }
+    push_header(mut headers, req, "x-api-key")
+    push_header(mut headers, req, "authorization")
+    push_header(mut headers, req, "x-meridian-profile")
+    push_header(mut headers, req, CACHE_TTL_HEADER)
+    let format = blood_meridian.openai.get_opt(blood_meridian.openai.get(raw, "text"), "format")
+    if format is .Some(f) && is_json_object(f) && !blood_meridian.openai.is_str(blood_meridian.openai.get(f, "type"), "text") {
+        headers.push((SUPPRESS_PROXY_NOTES_HEADER, "1"))
+    }
+    let tools = owned(blood_meridian.openai.get(raw, "tools"))
+    .Hop(InnerHop {
+        route: .Responses,
+        req: hop_request(move headers, anthropic),
+        stream: blood_meridian.openai.truthy(blood_meridian.openai.get(anthropic, "stream")),
+        model: client_model(raw),
+        reasoning_requested: blood_meridian.openai.reasoning_requested(raw),
+        tools,
+    })
+}
+
+/// `relayInnerError(internalRes, shape)`: the inner hop's own error type and
+/// message in the route's envelope, with its drain and retry headers.
+pub fn relay_inner_error(inner: Reply, route: OpenAiRoute) -> Reply {
+    let parsed: Option<std.json.Value> = try {
+        .Some(blood_meridian.openai.parse(inner.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let inner_error: Option<std.json.Value> = if parsed is .Some(p) { owned(blood_meridian.openai.get(p, "error")) } else { .None }
+    let t: str = "upstream_error"
+    let message: str = inner.body.clone()
+    if inner_error is .Some(e) {
+        if blood_meridian.openai.str_of(blood_meridian.openai.get(e, "type")) is .Some(x) {
+            t = x.to_owned()
+        }
+        if blood_meridian.openai.str_of(blood_meridian.openai.get(e, "message")) is .Some(x) {
+            message = x.to_owned()
+        }
+    }
+    let shape: blood_meridian.errors.ErrorShape = if route == .Responses { .OpenAi } else { .Anthropic }
+    let r = Reply.json(inner.status, blood_meridian.errors.error_envelope(shape, t, message))
+    if inner.header("x-meridian-draining") is .Some(d) {
+        r = r.set("x-meridian-draining", d)
+    }
+    if inner.header("retry-after") is .Some(ra) {
+        r = r.set("Retry-After", ra)
+    }
+    r
+}
+
+priv fn is_ok_status(status: u16) -> bool {
+    status >= 200 && status < 300
+}
+
+/// The client-facing answer for a non-streamed inner reply.
+pub fn translate_inner_reply(hop: InnerHop, inner: Reply, id: str, created: u64) -> Reply {
+    if !is_ok_status(inner.status) {
+        return relay_inner_error(inner, hop.route)
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(blood_meridian.openai.parse(inner.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else { return internal_error_reply() }
+    let out: Option<std.json.Value> = try {
+        match hop.route {
+            .Chat => .Some(blood_meridian.openai.chat_response_from_anthropic(res, id, hop.model, created, hop.thinking_passthrough)?),
+            .Responses => {
+                let ctx = blood_meridian.openai.ResponsesContext {
+                    response_id: id.clone(),
+                    model: hop.model.clone(),
+                    created,
+                    reasoning_requested: hop.reasoning_requested,
+                    tool_aliases: blood_meridian.openai.tool_aliases(match hop.tools { .Some(t) => .Some(t), .None => .None })?,
+                }
+                .Some(blood_meridian.openai.responses_from_anthropic(res, ctx)?)
+            },
+        }
+    } catch {
+        blood_meridian.openai.JsTypeError { .. } => .None,
+    }
+    let .Some(body) = out else { return internal_error_reply() }
+    // TODO(P4b): copy the tool-result-withheld and compaction headers once
+    // the inner turn sets them.
+    Reply.json(200, blood_meridian.openai.stringify(body))
+}
+
+/// `chatcmpl-<uuid>` or `resp_<uuid without dashes>`.
+pub fn completion_id(route: OpenAiRoute, uuid: str) -> str {
+    match route {
+        .Chat => "chatcmpl-$uuid",
+        .Responses => "resp_${uuid.replace("-", "")}",
+    }
+}
+
+/// Runs one OpenAI-compatible request on a runner thread.
+pub fn run_openai_turn(route: OpenAiRoute, rt: TurnRuntime, state: std.sync.Shared<std.sync.Mutex<State>>, lifecycle: std.sync.Shared<std.sync.Mutex<blood_meridian.session.Lifecycle>>, memo: std.sync.Shared<std.sync.Mutex<ProcessMemo>>, handle: http.ServerHandle, mut lock_ctx: blood_meridian.session.LockContext, plugin_transforms: Vec<blood_meridian.adapters.Transform>, move job: TurnJob) needs {
+    blood_meridian.session.SessionEnv, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.tasks.Tasks
+} {
+    let TurnJob { exchange, req, decision } = move job
+    let step = match route {
+        .Chat => prepare_chat(req, rt.features),
+        .Responses => prepare_responses(req),
+    }
+    let hop: InnerHop = match move step {
+        .Done(r) => {
+            let _ = decision.send(.Reply(r))
+            decision.release()
+            return
+        },
+        .Hop(h) => h,
+    }
+    let inner_exchange = exchange | INNER_HOP_EXCHANGE_BIT
+    let ch = std.sync.Channel.new<TurnDecision>(1)
+    let inner_job = TurnJob { exchange: inner_exchange, req: hop.req.clone(), decision: ch.sink() }
+    if !hop.stream {
+        run_turn(rt, state, lifecycle, memo, handle, mut lock_ctx, plugin_transforms, move inner_job)
+        std.sync.Channel.close(ch)
+        let got = ch.recv() ?? TurnDecision.Reply(Reply.json(503, blood_meridian.errors.anthropic_error_body("overloaded_error", blood_meridian.errors.DRAIN_MESSAGE, "")))
+        let inner: Reply = match move got {
+            .Reply(r) => r,
+            .Stream { .. } => internal_error_reply(),
+        }
+        let id = completion_id(route, blood_meridian.session.SessionEnv.uuid())
+        let created = (wall_ms() / 1000).to_u64()
+        let _ = decision.send(.Reply(translate_inner_reply(hop, inner, id, created)))
+        decision.release()
+        std.sync.Channel.release(move ch)
+        return
+    }
+    let id = completion_id(route, blood_meridian.session.SessionEnv.uuid())
+    let created = (wall_ms() / 1000).to_u64()
+    scope {
+        let translator = fork {
+            relay_stream(state, handle, ch, decision, hop, exchange, inner_exchange, id, created)
+        }
+        run_turn(rt, state, lifecycle, memo, handle, mut lock_ctx, plugin_transforms, move inner_job)
+        std.sync.Channel.close(ch)
+        translator.join_ok()
+    }
+    decision.release()
+    std.sync.Channel.release(move ch)
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let _ = s.streams.remove(inner_exchange)
+    }
+}
+
+/// The streaming side: waits for the inner hop's decision, then translates
+/// its flight into the client's.
+priv fn relay_stream(state: std.sync.Shared<std.sync.Mutex<State>>, handle: http.ServerHandle, ch: std.sync.Channel<TurnDecision>, decision: std.sync.Sink<TurnDecision>, hop: InnerHop, exchange: u64, inner_exchange: u64, id: str, created: u64) needs { std.sys.Clock } {
+    let got = ch.recv() catch {
+        std.sync.ChannelClosed {} => {
+            let _ = decision.send(.Reply(internal_error_reply()))
+            return
+        },
+    }
+    let (headers, preset): (Vec<(str, str)>, Option<str>) = match move got {
+        .Reply(r) => {
+            if !is_ok_status(r.status) {
+                let _ = decision.send(.Reply(relay_inner_error(r, hop.route)))
+                return
+            }
+            ([("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache")], .Some(r.body.clone()))
+        },
+        .Stream { flight: _, headers } => (headers, .None),
+    }
+    std.sync.Shared.with_mutex(state) { mut s => s.streams.insert(exchange, StreamBuf {}) }
+    let _ = decision.send(.Stream { flight: exchange, headers })
+    let relay = StreamRelay.new(hop, id, created)
+    let reader = blood_meridian.openai.SseLineReader.new()
+    let client_gone = false
+    if preset is .Some(body) {
+        relay.feed(state, handle, exchange, mut reader, std.bytes.of_str(body))
+    } else {
+        loop {
+            let chunk = std.bytes.Bytes.new()
+            let step = pull_stream(state, inner_exchange, mut chunk)
+            if chunk.len() > 0 && !client_gone {
+                relay.feed(state, handle, exchange, mut reader, chunk.view_of())
+            }
+            if step == http.PullStep.Done {
+                break
+            }
+            if !client_gone && outer_gone(state, exchange) {
+                // The client went away: abort the inner turn as Node's
+                // `cancel` on the reader would.
+                client_gone = true
+                std.sync.Shared.with_mutex(state) { mut s =>
+                    abandon_stream(mut s, inner_exchange)
+                    let _ = s.turns.client_gone(mut s.tree, inner_exchange, blood_meridian.errors.AbortCause.ClientAbort)
+                }
+            }
+            if step == http.PullStep.Wait {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
+    }
+    if !client_gone {
+        relay.finish(state, exchange)
+    }
+    finish_stream(state, exchange)
+    if client_gone {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if s.streams.lookup(exchange) is .Some(b) && b.gone {
+                let _ = s.streams.remove(exchange)
+            }
+        }
+    }
+    handle.wake()
+}
+
+priv fn outer_gone(state: std.sync.Shared<std.sync.Mutex<State>>, flight: u64) -> bool {
+    std.sync.Shared.with_mutex(state) { s =>
+        match s.streams.lookup(flight) {
+            .Some(b) => b.gone,
+            .None => true,
+        }
+    }
+}
+
+/// The per-stream translation state of either route.
+priv struct StreamRelay {
+    route: OpenAiRoute
+    id: str
+    is_zed: bool
+    chat: Option<blood_meridian.openai.ChatStream>
+    responses: Option<blood_meridian.openai.ResponsesStream>
+    /// Zed's length finish, held until the next event.
+    held: Option<str> = .None
+    /// The stream ended through upstream's error path.
+    failed: bool = false
+}
+
+priv fn StreamRelay.new(hop: InnerHop, id: str, created: u64) -> StreamRelay {
+    match hop.route {
+        .Chat => StreamRelay {
+            route: .Chat,
+            id: id.clone(),
+            is_zed: hop.is_zed,
+            chat: .Some(blood_meridian.openai.ChatStream.new(blood_meridian.openai.ChatStreamContext {
+                completion_id: id.clone(),
+                model: hop.model.clone(),
+                created,
+                thinking_passthrough: hop.thinking_passthrough,
+                include_usage: hop.include_usage,
+            })),
+            responses: .None,
+        },
+        .Responses => {
+            let aliases = try {
+                blood_meridian.openai.tool_aliases(match hop.tools { .Some(t) => .Some(t), .None => .None })?
+            } catch {
+                blood_meridian.openai.JsTypeError { .. } => blood_meridian.openai.ToolAliases.new(),
+            }
+            StreamRelay {
+                route: .Responses,
+                id: id.clone(),
+                is_zed: false,
+                chat: .None,
+                responses: .Some(blood_meridian.openai.ResponsesStream.new(blood_meridian.openai.ResponsesContext {
+                    response_id: id.clone(),
+                    model: hop.model.clone(),
+                    created,
+                    reasoning_requested: hop.reasoning_requested,
+                    tool_aliases: aliases,
+                })),
+            }
+        },
+    }
+}
+
+priv fn relay_push(state: std.sync.Shared<std.sync.Mutex<State>>, handle: http.ServerHandle, flight: u64, frame: str) {
+    let _ = push_stream_bytes(state, flight, frame)
+    handle.wake()
+}
+
+/// Translates the complete lines in `bytes` and writes their frames.
+priv fn StreamRelay.feed(mut r: StreamRelay, state: std.sync.Shared<std.sync.Mutex<State>>, handle: http.ServerHandle, flight: u64, mut reader: blood_meridian.openai.SseLineReader, bytes: [u8]) {
+    for line in reader.feed(bytes) {
+        if r.failed {
+            return
+        }
+        match line {
+            .Comment(c) => relay_push(state, handle, flight, blood_meridian.openai.comment_frame(c)),
+            .Throw(message) => {
+                r.failed = true
+                if r.route == .Responses {
+                    relay_push(state, handle, flight, blood_meridian.openai.responses_failed_frame(r.id, message))
+                }
+            },
+            .Event(ev) => {
+                if r.route == .Responses {
+                    let out: str = ""
+                    let rs = std.mem.take(mut r.responses)
+                    if rs is .Some(st) {
+                        let next = st
+                        for e in next.translate(ev) {
+                            out.push(e.frame())
+                        }
+                        r.responses = .Some(next)
+                    }
+                    if !out.is_empty() {
+                        relay_push(state, handle, flight, out)
+                    }
+                    continue
+                }
+                if blood_meridian.openai.chat_stream_error(ev) is .Some(err) {
+                    r.held = .None
+                    relay_push(state, handle, flight, blood_meridian.openai.chat_sse_frame(err))
+                    continue
+                }
+                if std.mem.take(mut r.held) is .Some(h) {
+                    relay_push(state, handle, flight, h)
+                }
+                let cs = std.mem.take(mut r.chat)
+                let .Some(st) = cs else { continue }
+                let next = st
+                let chunk = next.translate(ev)
+                r.chat = .Some(next)
+                let .Some(c) = chunk else { continue }
+                let frame = blood_meridian.openai.chat_sse_frame(c)
+                let stop: bool = blood_meridian.openai.is_str(blood_meridian.openai.get(ev, "type"), "message_delta") && blood_meridian.openai.is_str(blood_meridian.openai.get_opt(blood_meridian.openai.get(ev, "delta"), "stop_reason"), "max_tokens")
+                if r.is_zed && stop {
+                    r.held = .Some(frame)
+                } else {
+                    relay_push(state, handle, flight, frame)
+                }
+            },
+        }
+    }
+}
+
+/// What ends a stream that closed without error.
+priv fn StreamRelay.finish(mut r: StreamRelay, state: std.sync.Shared<std.sync.Mutex<State>>, flight: u64) {
+    if r.route != .Chat || r.failed {
+        return
+    }
+    let out: str = ""
+    if std.mem.take(mut r.held) is .Some(h) {
+        out.push(h)
+    }
+    if r.chat is .Some(st) {
+        out.push(st.tail())
+    }
+    let _ = push_stream_bytes(state, flight, out)
+}
+
+test "OpenAI routes are recognised by path" {
+    let req = Incoming { method: "POST", raw_path: "/v1/chat/completions", query: "", headers: [], body: [] }
+    assert openai_route_of(req) == .Some(.Chat)
+    let r2 = Incoming { method: "POST", raw_path: "/v1/responses", query: "", headers: [], body: [] }
+    assert openai_route_of(r2) == .Some(.Responses)
+    let r3 = Incoming { method: "POST", raw_path: "/v1/messages", query: "", headers: [], body: [] }
+    assert openai_route_of(r3).is_none()
+}
+
+test "completion ids follow upstream's shapes" {
+    assert completion_id(.Chat, "a-b") == "chatcmpl-a-b"
+    assert completion_id(.Responses, "a-b-c") == "resp_abc"
+}
+
+test "parse_output_format names the dialect's fields" {
+    let oc = blood_meridian.openai.parse("{\"format\":{\"type\":\"json_object\"}}") ?? std.json.Value.Null
+    let bad = parse_output_format(.Some(oc), .None, true)
+    assert bad.err() == .Some("response_format.type: Only 'json_schema' is supported")
+    let none = parse_output_format(.None, .None, false)
+    assert none.is_ok()
+}

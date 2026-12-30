@@ -177,6 +177,11 @@ pub struct TurnOutput {
     pub streamed_tool_ids: Vec<str> = []
     pub stop_stream: bool = false
     pub client_gone: bool = false
+    /// Native structured output (openai_route_turn.blood): the result's
+    /// `structured_output`, and the synthetic stream frames that carry it.
+    pub has_structured_output: bool = false
+    pub structured_output: Option<std.json.Value> = .None
+    pub structured_frames: Option<str> = .None
 }
 
 /// `{ ...a, ...b }` over two usage objects.
@@ -223,6 +228,7 @@ pub fn observe_message(plan: TurnPlan, state: std.sync.Shared<std.sync.Mutex<Sta
             if blood_meridian.adapters.prop(m.raw, "usage") is .Some(u) {
                 out.usage = .Some(merge_usage(out.usage, u))
             }
+            observe_structured_output(plan, mut out, m.raw)
         },
         .StreamEvent => {
             if out.flight.is_some() {
@@ -301,6 +307,10 @@ priv fn observe_stream_event(plan: TurnPlan, state: std.sync.Shared<std.sync.Mut
         return
     }
     let .Some(event) = m.stream_event() else { return }
+    if plan.ctx.output_format.is_some() {
+        observe_structured_stream_event(mut out, event)
+        return
+    }
     let t = blood_meridian.adapters.str_prop(event, "type") ?? ""
     let idx: Option<u64> = if blood_meridian.adapters.prop(event, "index") is .Some(i) { i.as_u64() } else { .None }
     if t == "message_start" {

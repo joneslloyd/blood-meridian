@@ -1,0 +1,527 @@
+namespace blood_meridian.server
+
+// Parts of `handleMessages` (server.ts) that the OpenAI-compatible routes
+// reach through their internal hop and the `/v1/messages` port had not
+// needed yet: effort resolution from every source upstream reads, Zed's
+// thinking-off effort and neutral working directory, passthrough tool
+// ordering and replay aliases (passthroughTools.ts), the auxiliary replay's
+// cache breakpoint (replay.ts `layoutReplayBlocks`), and native structured
+// output (`output_config.format`). messages_route_*.blood call these.
+
+priv fn truthy_value(v: Option<std.json.Value>) -> bool {
+    let .Some(x) = v else { return false }
+    blood_meridian.openai.truthy(.Some(x))
+}
+
+/// `normalizeEffort(effortHeader || body.effort || body.reasoning_effort ||
+/// body.output_config?.effort)`, then the newest system message's
+/// `output_config.effort` (or `outputConfig.effort`) when that gave none.
+pub fn requested_effort(header: Option<str>, body: std.json.Value) -> Option<str> {
+    let pick: Option<std.json.Value> = .None
+    if header is .Some(h) && !h.is_empty() {
+        pick = .Some(blood_meridian.adapters.jstr(h))
+    } else if truthy_value(blood_meridian.adapters.prop(body, "effort")) {
+        pick = blood_meridian.adapters.prop(body, "effort")
+    } else if truthy_value(blood_meridian.adapters.prop(body, "reasoning_effort")) {
+        pick = blood_meridian.adapters.prop(body, "reasoning_effort")
+    } else if blood_meridian.adapters.prop(body, "output_config") is .Some(oc) && truthy_value(blood_meridian.adapters.prop(oc, "effort")) {
+        pick = blood_meridian.adapters.prop(oc, "effort")
+    }
+    let effort = normalize_effort(pick)
+    if effort.is_some() {
+        return effort
+    }
+    let .Some(messages) = body_messages(body) else { return .None }
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let m = messages[i].clone()
+        if !blood_meridian.adapters.prop_is(m, "role", "system") {
+            continue
+        }
+        let cfg: Option<std.json.Value> = match blood_meridian.adapters.prop(m, "output_config") {
+            .Some(c) if !(c is .Null) => .Some(c),
+            _ => blood_meridian.adapters.prop(m, "outputConfig"),
+        }
+        if cfg is .Some(c) {
+            let e = blood_meridian.adapters.prop(c, "effort")
+            if truthy_value(e) {
+                let n = normalize_effort(e)
+                if n.is_some() {
+                    return n
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Zed's OpenAI provider sends `reasoning_effort: "none"` when thinking is
+/// switched off in its agent panel.
+pub fn zed_thinking_off(base: str, body: std.json.Value) -> bool {
+    base == "zed" && blood_meridian.adapters.str_prop(body, "reasoning_effort") == .Some("none")
+}
+
+/// `neutralWorkingDirectory(root)` (cwd.ts): `<config>/workdir`, holding an
+/// empty repository skeleton so git's walk stops there. Created on first use.
+pub fn neutral_working_directory(config_dir: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.join(config_dir, "workdir")
+    let git = std.path.join(dir, ".git")
+    if !(std.sys.Fs.exists(std.path.join(git, "HEAD")) ?? false) {
+        std.sys.Fs.make_dir_all(std.path.join(git, "objects")) ?? ()
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(git, "refs"), "heads")) ?? ()
+        std.sys.Fs.make_dir_all(std.path.join(std.path.join(git, "refs"), "tags")) ?? ()
+        std.sys.write_text(std.path.join(git, "HEAD"), "ref: refs/heads/main\n") ?? ()
+        std.sys.write_text(std.path.join(git, "config"), "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n") ?? ()
+    }
+    dir
+}
+
+/// The adapter environment for one request: Zed's extractor answers the
+/// neutral directory, which only exists once it is asked for.
+/// `TurnRuntime.plugin_dir` is `<config>/plugins`, so its parent is the
+/// config directory.
+pub fn request_adapter_env(rt: TurnRuntime, base: str) -> blood_meridian.adapters.AdapterEnv needs { std.sys.Fs } {
+    let env = rt.adapter_env.clone()
+    if base == "zed" {
+        let config_dir = std.path.parent(rt.plugin_dir) ?? rt.plugin_dir.clone()
+        env.neutral_working_directory = .Some(neutral_working_directory(config_dir))
+    }
+    env
+}
+
+// ---- Tool ordering (`localeCompare`) -------------------------------------
+
+/// ICU root collation's primary order for an ASCII byte: whitespace, then
+/// punctuation and symbols in CLDR's order, then digits, then letters with
+/// case folded. Non-ASCII bytes sort after every letter, by value.
+priv fn primary_weight(c: u8) -> u64 {
+    let punct = "\t\n\u{b}\u{c}\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+    for i in 0..punct.len() {
+        if punct.byte(i) == c {
+            return i + 1
+        }
+    }
+    if c >= '0' && c <= '9' {
+        return 100 + (c - '0').to_u64()
+    }
+    if c >= 'a' && c <= 'z' {
+        return 200 + (c - 'a').to_u64()
+    }
+    if c >= 'A' && c <= 'Z' {
+        return 200 + (c - 'A').to_u64()
+    }
+    1000 + c.to_u64()
+}
+
+/// `a.localeCompare(b)` for tool names, approximated over ASCII: primary
+/// weights first, then lower case before upper case at the first byte that
+/// differs only in case.
+pub fn locale_compare(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let wa = primary_weight(a.byte(i))
+        let wb = primary_weight(b.byte(i))
+        if wa < wb {
+            return .Less
+        }
+        if wa > wb {
+            return .Greater
+        }
+    }
+    if a.len() != b.len() {
+        return if a.len() < b.len() { .Less } else { .Greater }
+    }
+    for i in 0..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb {
+            let a_lower = ca >= 'a' && ca <= 'z'
+            return if a_lower { .Less } else { .Greater }
+        }
+    }
+    .Equal
+}
+
+priv fn tool_name_of(t: std.json.Value) -> str {
+    blood_meridian.adapters.str_prop(t, "name") ?? ""
+}
+
+/// `[...tools].sort((a, b) => a.name.localeCompare(b.name))`: a stable sort.
+pub fn sort_tools_by_name(tools: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for t in tools {
+        let name = tool_name_of(t)
+        let at = out.len()
+        for i in 0..out.len() {
+            if locale_compare(name, tool_name_of(out[i])) == .Less {
+                at = i
+                break
+            }
+        }
+        out.insert(at, t.clone()) ?? ()
+    }
+    out
+}
+
+/// `createPassthroughReplayToolNameRenderer(names, serverName)`: a client
+/// tool the request registers is replayed under the name the SDK registered
+/// it with; any other name is left as it was.
+pub struct ReplayToolNames {
+    pub prefix: str
+    /// `aliasByClientName`, in insertion order.
+    pub aliases: Vec<(str, str)> = []
+}
+
+/// `buildPassthroughToolAliases(names, serverName).aliasByClientName`.
+pub fn replay_tool_names(names: Vec<str>, prefix: str) -> ReplayToolNames {
+    let ordered: Vec<str> = []
+    for n in names {
+        let at = ordered.len()
+        for i in 0..ordered.len() {
+            if locale_compare(n, ordered[i]) == .Less {
+                at = i
+                break
+            }
+        }
+        ordered.insert(at, n.clone()) ?? ()
+    }
+    let aliases: Vec<(str, str)> = []
+    let taken: Vec<str> = []
+    for n in ordered {
+        if n.starts_with(prefix) {
+            continue
+        }
+        aliases.push((n.clone(), n.clone()))
+        taken.push(n.clone())
+    }
+    for n in ordered {
+        if !n.starts_with(prefix) {
+            continue
+        }
+        let known = false
+        for a in aliases {
+            if a.0 == n {
+                known = true
+            }
+        }
+        if known {
+            continue
+        }
+        let base: str = n.clone()
+        while base.starts_with(prefix) {
+            base = base[prefix.len()..].clone()
+        }
+        if base.is_empty() {
+            base = "tool"
+        }
+        let alias = base.clone()
+        let attempt: u64 = 2
+        while taken.contains(alias) {
+            alias = "${base}_$attempt"
+            attempt += 1
+        }
+        aliases.push((n.clone(), alias.clone()))
+        taken.push(alias)
+    }
+    ReplayToolNames { prefix: prefix.clone(), aliases }
+}
+
+/// The name a replayed call to client tool `name` shows.
+pub fn ReplayToolNames.render(r: ReplayToolNames, name: str) -> str {
+    for a in r.aliases {
+        if a.0 == name {
+            return "${r.prefix}${a.1}"
+        }
+    }
+    name.clone()
+}
+
+/// The SDK names the passthrough MCP server registers, in its order.
+pub fn ReplayToolNames.registered(r: ReplayToolNames, tools: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tools {
+        if blood_meridian.adapters.str_prop(t, "name") is .Some(n) {
+            out.push(r.render(n))
+        }
+    }
+    out
+}
+
+// ---- The auxiliary replay's cache breakpoint ------------------------------
+
+/// `promptCachingDisabled(env)` (query.ts).
+pub fn prompt_caching_disabled(profile_env: blood_meridian.transport.JsEnv, overrides: blood_meridian.transport.JsEnv) -> bool {
+    for suffix in ["", "_HAIKU", "_SONNET", "_OPUS", "_FABLE", "_MYTHOS"] {
+        let name = "DISABLE_PROMPT_CACHING$suffix"
+        let v: str = overrides.get(name) ?? (profile_env.get(name) ?? "")
+        let t = blood_meridian.adapters.js_lower(blood_meridian.adapters.js_trim(v))
+        if t == "1" || t == "true" || t == "yes" || t == "on" {
+            return true
+        }
+    }
+    false
+}
+
+/// One rendered piece of replay text (`ReplayPart`).
+pub struct ReplayPart {
+    pub text: str
+    pub client_marked: bool
+}
+
+/// `flattenUserContentParts(content, ...)`.
+pub fn flatten_user_content_parts(content: Option<std.json.Value>, opts: SanitizeOptions, index: Map<str, blood_meridian.adapters.ToolCallInfo>, render: Option<ReplayToolNames>) -> Vec<ReplayPart> {
+    let .Some(c) = content else { return [ReplayPart { text: "", client_marked: false }] }
+    if c.as_str() is .Some(s) {
+        return [ReplayPart { text: sanitize_text_content(s, opts.strip_system_reminder, opts.strip_thinking), client_marked: false }]
+    }
+    if !c.is_array() {
+        return [ReplayPart { text: blood_meridian.adapters.js_string_of(.Some(c.clone())), client_marked: false }]
+    }
+    let out: Vec<ReplayPart> = []
+    for b in blood_meridian.adapters.items_of(c) {
+        let t = render_user_block(b, opts, index, render)
+        if !t.is_empty() {
+            out.push(ReplayPart { text: t, client_marked: truthy_value(blood_meridian.adapters.prop(b, "cache_control")) })
+        }
+    }
+    out
+}
+
+/// `layoutReplayBlocks(turns)` (replay.ts): the fresh replay's text split
+/// into blocks with one cache breakpoint where the prefix recurs.
+pub fn layout_replay_blocks(turns: Vec<(str, Vec<ReplayPart>)>) -> Vec<std.json.Value> {
+    let kept: Vec<(str, Vec<ReplayPart>)> = []
+    for t in turns {
+        let parts: Vec<ReplayPart> = []
+        for p in t.1 {
+            if !p.text.is_empty() {
+                parts.push(ReplayPart { text: p.text.clone(), client_marked: p.client_marked })
+            }
+        }
+        if !parts.is_empty() {
+            kept.push((t.0.clone(), parts))
+        }
+    }
+    let n = kept.len()
+    let framed = n >= 2 && kept[n - 1].0 == "user"
+    let last_assistant: Option<u64> = .None
+    for i in 0..n {
+        if kept[i].0 == "assistant" {
+            last_assistant = .Some(i)
+        }
+    }
+    let texts: Vec<str> = []
+    let turn_of: Vec<u64> = []
+    let marked: Vec<bool> = []
+    for i in 0..n {
+        let parts = kept[i].1.clone()
+        for j in 0..parts.len() {
+            let lead: str = if j > 0 { "\n" } else if i > 0 { "\n\n" } else { "" }
+            if framed && j == 0 && i == 0 {
+                lead = blood_meridian.adapters.REPLAY_CONTEXT_OPEN
+            }
+            if framed && j == 0 && i == n - 1 {
+                lead = blood_meridian.adapters.REPLAY_CONTEXT_CLOSE
+            }
+            texts.push("$lead${parts[j].text}")
+            turn_of.push(i)
+            marked.push(parts[j].client_marked)
+        }
+    }
+    let count = texts.len()
+    let after: Vec<bool> = []
+    for i in 0..count {
+        after.push(if last_assistant is .Some(la) { turn_of[i] > la } else { true })
+    }
+    let live_marked: Vec<u64> = []
+    for i in 0..count {
+        if after[i] && marked[i] && i + 1 < count {
+            live_marked.push(i)
+        }
+    }
+    let live: Option<u64> = if count > 0 && marked[count - 1] {
+        if live_marked.is_empty() { .None } else { .Some(live_marked[live_marked.len() - 1]) }
+    } else {
+        if live_marked.len() < 2 { .None } else { .Some(live_marked[live_marked.len() - 2]) }
+    }
+    let history: Option<u64> = .None
+    let history_end: Option<u64> = .None
+    for i in 0..count {
+        if !after[i] {
+            history_end = .Some(i)
+            if marked[i] {
+                history = .Some(i)
+            }
+        }
+    }
+    let marker: Option<u64> = if live.is_some() { live } else if history.is_some() { history } else { history_end }
+    let out: Vec<std.json.Value> = []
+    for i in 0..count {
+        let entries: Vec<(str, std.json.Value)> = [("type", blood_meridian.adapters.jstr("text")), ("text", blood_meridian.adapters.jstr(texts[i]))]
+        if marker == .Some(i) && i + 1 < count {
+            entries.push(("cache_control", blood_meridian.adapters.obj([("type", blood_meridian.adapters.jstr("ephemeral"))])))
+        }
+        out.push(blood_meridian.adapters.obj(entries))
+    }
+    out
+}
+
+/// An auxiliary request's fresh replay as one structured input whose blocks
+/// carry a cache breakpoint, or `.None` to keep the text prompt.
+pub fn auxiliary_replay_prompt(replay: Vec<std.json.Value>, execution: Vec<std.json.Value>, opts: SanitizeOptions, render: Option<ReplayToolNames>) -> Option<blood_meridian.transport.PromptInput> {
+    let messages = coalesce_trailing_system_reminders(replay)
+    let index = blood_meridian.adapters.build_tool_use_index(execution)
+    let turns: Vec<(str, Vec<ReplayPart>)> = []
+    for m in messages {
+        let role = blood_meridian.adapters.str_prop(m, "role") ?? ""
+        if role != "assistant" {
+            turns.push((role.clone(), flatten_user_content_parts(blood_meridian.adapters.prop(m, "content"), opts, index, render)))
+            continue
+        }
+        let content = blood_meridian.adapters.prop(m, "content")
+        let t = flatten_assistant_content(content, render)
+        let marked = false
+        if content is .Some(c) && c.is_array() {
+            for b in blood_meridian.adapters.items_of(c) {
+                if truthy_value(blood_meridian.adapters.prop(b, "cache_control")) {
+                    marked = true
+                }
+            }
+        }
+        turns.push(("assistant", if t.is_empty() { [] } else { [ReplayPart { text: "[Assistant: $t]", client_marked: marked }] }))
+    }
+    let blocks = layout_replay_blocks(turns)
+    let any = false
+    for b in blocks {
+        if blood_meridian.adapters.prop(b, "cache_control").is_some() {
+            any = true
+        }
+    }
+    if !any {
+        return .None
+    }
+    .Some(.Messages([user_message(blood_meridian.adapters.jlist(move blocks))]))
+}
+
+// ---- Native structured output ---------------------------------------------
+
+/// The message a structured-output turn fails with when the SDK gave none.
+pub const NO_STRUCTURED_OUTPUT: str = "Structured output was requested but the SDK returned no structured_output result"
+
+/// `parseOutputFormat(body.output_config, body.tools)` for `/v1/messages`.
+pub fn body_output_format(body: std.json.Value) -> Result<Option<blood_meridian.transport.OutputFormat>, str> {
+    parse_output_format(blood_meridian.adapters.prop(body, "output_config"), blood_meridian.adapters.prop(body, "tools"), false)
+}
+
+/// A `result` message's `structured_output`, when the turn asked for one.
+pub fn observe_structured_output(plan: TurnPlan, mut out: TurnOutput, raw: std.json.Value) {
+    if plan.ctx.output_format.is_none() {
+        return
+    }
+    if blood_meridian.adapters.prop(raw, "structured_output") is .Some(v) {
+        out.has_structured_output = true
+        out.structured_output = .Some(v)
+    }
+}
+
+/// A stream event of a structured-output turn: only its usage counts; the
+/// answer is synthesised once the result arrives.
+pub fn observe_structured_stream_event(mut out: TurnOutput, event: std.json.Value) {
+    let t = blood_meridian.adapters.str_prop(event, "type") ?? ""
+    if t == "message_start" {
+        if blood_meridian.adapters.prop(event, "message") is .Some(msg) && blood_meridian.adapters.prop(msg, "usage") is .Some(u) {
+            out.usage = .Some(merge_usage(out.usage, u))
+        }
+    } else if t == "message_delta" {
+        if blood_meridian.adapters.prop(event, "usage") is .Some(u) {
+            out.usage = .Some(merge_usage(out.usage, u))
+        }
+    }
+}
+
+priv fn usage_number(usage: Option<std.json.Value>, key: str) -> std.json.Value {
+    let .Some(u) = usage else { return std.json.Value.from_f64(0.0) }
+    match blood_meridian.adapters.prop(u, key) {
+        .Some(v) if !(v is .Null) => v,
+        _ => std.json.Value.from_f64(0.0),
+    }
+}
+
+/// Replaces a structured-output turn's answer with the validated JSON as one
+/// text block (and, streaming, its synthetic SSE message). Answers the error
+/// that fails the turn when the SDK returned none.
+pub fn finish_structured_output(plan: TurnPlan, mut out: TurnOutput, now_ms: i64) -> Option<str> {
+    if plan.ctx.output_format.is_none() {
+        return .None
+    }
+    if !out.has_structured_output {
+        return .Some(NO_STRUCTURED_OUTPUT)
+    }
+    let value = out.structured_output.clone() ?? std.json.Value.Null
+    let text = blood_meridian.adapters.js_stringify(value)
+    if !plan.stream {
+        out.blocks = [blood_meridian.adapters.obj([("type", blood_meridian.adapters.jstr("text")), ("text", blood_meridian.adapters.jstr(text))])]
+        return .None
+    }
+    let message: Vec<(str, std.json.Value)> = [
+        ("id", blood_meridian.adapters.jstr("msg_$now_ms")),
+        ("type", blood_meridian.adapters.jstr("message")),
+        ("role", blood_meridian.adapters.jstr("assistant")),
+        ("content", blood_meridian.adapters.jlist([])),
+    ]
+    if blood_meridian.adapters.prop(plan.body, "model") is .Some(m) {
+        message.push(("model", m))
+    }
+    message.push(("stop_reason", std.json.Value.Null))
+    message.push(("stop_sequence", std.json.Value.Null))
+    message.push(("usage", blood_meridian.adapters.obj([("input_tokens", usage_number(out.usage, "input_tokens")), ("output_tokens", std.json.Value.from_f64(0.0))])))
+    let frames: str = ""
+    frames.push(structured_frame("message_start", blood_meridian.adapters.obj([("type", blood_meridian.adapters.jstr("message_start")), ("message", blood_meridian.adapters.obj(message))])))
+    frames.push(structured_frame("content_block_start", blood_meridian.adapters.obj([("type", blood_meridian.adapters.jstr("content_block_start")), ("index", std.json.Value.from_f64(0.0)), ("content_block", blood_meridian.adapters.obj([("type", blood_meridian.adapters.jstr("text")), ("text", blood_meridian.adapters.jstr(""))]))])))
+    frames.push(structured_frame("content_block_delta", blood_meridian.adapters.obj([("type", blood_meridian.adapters.jstr("content_block_delta")), ("index", std.json.Value.from_f64(0.0)), ("delta", blood_meridian.adapters.obj([("type", blood_meridian.adapters.jstr("text_delta")), ("text", blood_meridian.adapters.jstr(text))]))])))
+    frames.push(structured_frame("content_block_stop", blood_meridian.adapters.obj([("type", blood_meridian.adapters.jstr("content_block_stop")), ("index", std.json.Value.from_f64(0.0))])))
+    out.structured_frames = .Some(frames)
+    out.message_start_emitted = true
+    let delta = blood_meridian.adapters.obj([
+        ("type", blood_meridian.adapters.jstr("message_delta")),
+        ("delta", blood_meridian.adapters.obj([("stop_reason", blood_meridian.adapters.jstr("end_turn")), ("stop_sequence", std.json.Value.Null)])),
+        ("usage", blood_meridian.adapters.obj([("output_tokens", usage_number(out.usage, "output_tokens"))])),
+    ])
+    out.pending_delta = .Some(structured_frame("message_delta", delta))
+    .None
+}
+
+priv fn structured_frame(event: str, data: std.json.Value) -> str {
+    "event: $event\ndata: ${blood_meridian.adapters.js_stringify(data)}\n\n"
+}
+
+test "effort comes from the first truthy source" {
+    let body = blood_meridian.adapters.js_parse("{\"reasoning_effort\":\"high\",\"messages\":[]}") ?? std.json.Value.Null
+    assert requested_effort(.None, body) == .Some("high")
+    assert requested_effort(.Some("low"), body) == .Some("low")
+    let sys = blood_meridian.adapters.js_parse("{\"messages\":[{\"role\":\"system\",\"output_config\":{\"effort\":\"max\"}}]}") ?? std.json.Value.Null
+    assert requested_effort(.None, sys) == .Some("max")
+}
+
+test "tool names sort as localeCompare does" {
+    assert locale_compare("shell", "apply_patch") == .Greater
+    assert locale_compare("a_b", "a-b") == .Less
+    assert locale_compare("abc", "ABC") == .Less
+    let r = replay_tool_names(["shell", "mcp__oc__x"], "mcp__oc__")
+    assert r.render("shell") == "mcp__oc__shell"
+    assert r.render("mcp__oc__x") == "mcp__oc__x"
+    assert r.render("other") == "other"
+}
+
+test "an auxiliary replay marks the end of its history" {
+    let turns: Vec<(str, Vec<ReplayPart>)> = [
+        ("user", [ReplayPart { text: "Turn 1", client_marked: false }]),
+        ("assistant", [ReplayPart { text: "[Assistant: Answer 1]", client_marked: false }]),
+        ("user", [ReplayPart { text: "Title?", client_marked: false }]),
+    ]
+    let blocks = layout_replay_blocks(turns)
+    assert blocks.len() == 3
+    assert blood_meridian.adapters.prop(blocks[1], "cache_control").is_some()
+    assert blood_meridian.adapters.prop(blocks[2], "cache_control").is_none()
+}

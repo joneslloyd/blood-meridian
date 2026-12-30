@@ -349,6 +349,7 @@ priv fn dispatch(ctx: Context, mut state: State, req: Incoming, path: str, pathn
             answer(Reply.json(200, "{\"session\":${json_str(key)},\"outcome\":\"$outcome\"}"))
         },
         .Messages | .MessagesAlias => Answer { reply: Reply.json(200, ""), turn: true },
+        .ChatCompletions | .Responses => Answer { reply: Reply.json(200, ""), turn: true },
         .Inflight => {
             if !peer_is_loopback(ctx, req) {
                 return answer(forbidden("/inflight"))
