@@ -179,6 +179,10 @@ test "the passthrough reference case sends the TS SDK's argv, env and every stdi
         let c = reference_case("passthrough-resume")?
         let ctx = reference_ctx("passthrough-resume", c)?
         ctx.claude_executable = std.path.resolve(FAKE_CLI)?
+        // The reference PATH may not contain bun (CI installs it under
+        // ~/.bun/bin). Only argv and the env names' order are compared, and
+        // PATH keeps its first position, so its value can be made portable.
+        ctx.env_overrides.set_str("PATH", fake_cli_path()?)
         ctx.env_overrides.set_str("FAKE_CLI_LOG", log)
         ctx.env_overrides.set_str("FAKE_CLI_MODE", "hooks")
         let o = build_query_options(ctx, ProcessSwitches {})?
@@ -212,6 +216,7 @@ test "the passthrough reference case sends the TS SDK's argv, env and every stdi
         want_names.push("FAKE_CLI_LOG")
         want_names.push("FAKE_CLI_MODE")
         assert str_list(spawn[0].get("envOrder")?) == want_names
+        assert blood_meridian.adapters.str_prop(spawn[0].get("env")?, "PATH") == .Some(fake_cli_path()?)
     }
 }
 
